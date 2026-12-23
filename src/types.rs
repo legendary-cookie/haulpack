@@ -1,0 +1,338 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GameId {
+    #[default]
+    Ets2,
+    Ats,
+}
+
+impl GameId {
+    pub fn docs_folder_name(&self) -> &'static str {
+        match self {
+            GameId::Ets2 => "Euro Truck Simulator 2",
+            GameId::Ats => "American Truck Simulator",
+        }
+    }
+
+    pub fn steam_app_id(&self) -> &'static str {
+        match self {
+            GameId::Ets2 => "227300",
+            GameId::Ats => "270880",
+        }
+    }
+
+    pub fn exe_name(&self) -> &'static str {
+        match self {
+            GameId::Ets2 => "eurotrucks2.exe",
+            GameId::Ats => "amtrucks.exe",
+        }
+    }
+
+    pub fn short_name(&self) -> &'static str {
+        match self {
+            GameId::Ets2 => "ETS2",
+            GameId::Ats => "ATS",
+        }
+    }
+
+    pub fn log_init_prefix(&self) -> &'static str {
+        match self {
+            GameId::Ets2 => "Euro Truck Simulator 2 init ver.",
+            GameId::Ats => "American Truck Simulator init ver.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ModSource {
+    Workshop,
+    Local,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchiveType {
+    Directory,
+    Zip,
+    Hashfs,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModInfo {
+    pub package_id: String,
+    pub display_name: String,
+    pub author: String,
+    pub version: String,
+    pub categories: Vec<String>,
+    pub compatible_versions: Vec<String>,
+    pub description: String,
+    pub source: ModSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workshop_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workshop_url: Option<String>,
+    pub file_path: String,
+    pub has_icon: bool,
+    pub archive_type: ArchiveType,
+    pub size_bytes: u64,
+    pub modified_at: String,
+    #[serde(default)]
+    pub local_mtime_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mp_optional: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workshop_updated_at: Option<u64>,
+}
+
+impl ModInfo {
+    pub fn has_pending_workshop_update(&self) -> bool {
+        if self.source != ModSource::Workshop {
+            return false;
+        }
+        let Some(remote) = self.workshop_updated_at else {
+            return false;
+        };
+        remote > 0
+            && self.local_mtime_secs > 0
+            && remote > self.local_mtime_secs.saturating_add(300)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModpackItem {
+    pub package_id: String,
+    pub display_name: String,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<ModSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workshop_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Modpack {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub game_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_profile_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub items: Vec<ModpackItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileActiveMod {
+    pub package_id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileInfo {
+    pub id: String,
+    pub hex_name: String,
+    pub decoded_name: String,
+    pub profile_name: String,
+    pub company_name: String,
+    pub storage_type: String,
+    pub profile_sii_path: String,
+    pub active_mods: Vec<ProfileActiveMod>,
+    pub mod_count: usize,
+    pub last_modified: String,
+    #[serde(default)]
+    pub is_corrupted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileConflict {
+    pub path: String,
+    pub winner_package_id: String,
+    pub overridden_package_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroup {
+    pub display_name: String,
+    pub package_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapOrderWarning {
+    pub message: String,
+    pub package_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictReport {
+    pub file_conflicts: Vec<FileConflict>,
+    pub duplicates: Vec<DuplicateGroup>,
+    pub missing_package_ids: Vec<String>,
+    pub incompatible_package_ids: Vec<String>,
+    #[serde(default)]
+    pub map_order_warnings: Vec<MapOrderWarning>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareParsedItem {
+    pub raw: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_id: Option<String>,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workshop_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workshop_url: Option<String>,
+    pub enabled: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_mod: Option<ModInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareImportPreview {
+    pub detected_format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub game_version: Option<String>,
+    pub items: Vec<ShareParsedItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupEntry {
+    pub id: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub created_at: String,
+    pub file_path: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<GameId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_sii_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GamePathOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_mod_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_workshop_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    #[serde(default)]
+    pub active_game: GameId,
+    #[serde(default)]
+    pub ets2_paths: GamePathOverrides,
+    #[serde(default)]
+    pub ats_paths: GamePathOverrides,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ets2_docs_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_mod_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_workshop_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_userdata_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemStatus {
+    pub ets2_docs_dir: Option<String>,
+    pub local_mod_dir: Option<String>,
+    pub steam_workshop_dir: Option<String>,
+    pub steam_userdata_dir: Option<String>,
+    pub ets2_version: Option<String>,
+    pub ets2_running: bool,
+    pub mod_count: usize,
+    pub profile_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyDiffResult {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub storage_type: String,
+    pub ets2_running: bool,
+    pub added: Vec<ProfileActiveMod>,
+    pub removed: Vec<ProfileActiveMod>,
+    pub reordered_count: usize,
+    pub unchanged_count: usize,
+    pub total_before: usize,
+    pub total_after: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareExportResult {
+    pub share_code: String,
+    pub text_list: String,
+    pub text_list_with_links: String,
+    pub json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyProfileResult {
+    pub applied: bool,
+    pub backup: BackupEntry,
+    pub active_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrashLogEntry {
+    pub line_number: usize,
+    pub level: String,
+    pub text: String,
+    pub matched_package_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuspectMod {
+    pub package_id: String,
+    pub display_name: String,
+    pub error_count: usize,
+    pub warning_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrashLogReport {
+    pub log_exists: bool,
+    pub crash_file_exists: bool,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub suspects: Vec<SuspectMod>,
+    pub entries: Vec<CrashLogEntry>,
+}

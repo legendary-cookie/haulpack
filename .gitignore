@@ -1,0 +1,7 @@
+/target/
+/release/
+*.tmp
+*.log
+*.corrupt.bak
+.DS_Store
+Thumbs.db
