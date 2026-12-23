@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::types::{
-    ConflictReport, DuplicateGroup, FileConflict, MapOrderWarning, ModInfo, Modpack, ModpackItem,
+    ConflictReport, DependencyHint, DuplicateGroup, FileConflict, MapOrderWarning, ModInfo,
+    Modpack, ModpackItem,
 };
 
 const GAME_ASSET_PREFIXES: &[&str] = &[
@@ -110,6 +111,7 @@ pub fn analyze_modpack(
         .collect();
 
     let map_order_warnings = detect_map_order_warnings(pack, mods_by_id);
+    let dependency_hints = detect_file_dependencies(pack, mods_by_id, internal_paths_by_pkg);
 
     ConflictReport {
         file_conflicts,
@@ -117,7 +119,144 @@ pub fn analyze_modpack(
         missing_package_ids,
         incompatible_package_ids,
         map_order_warnings,
+        dependency_hints,
     }
+}
+
+const VANILLA_TRUCK_IDS: &[&str] = &[
+    "daf.2021",
+    "daf.xd",
+    "daf.xf",
+    "daf.xf_euro6",
+    "iveco.hiway",
+    "iveco.stralis",
+    "iveco.sway",
+    "man.tgx",
+    "man.tgx_2020",
+    "man.tgx_euro6",
+    "mercedes.actros",
+    "mercedes.actros2014",
+    "renault.magnum",
+    "renault.premium",
+    "renault.t",
+    "renault.etech_t",
+    "scania.r",
+    "scania.r_2016",
+    "scania.s_2016",
+    "scania.streamline",
+    "volvo.fh16",
+    "volvo.fh16_2012",
+    "volvo.fh16_2021",
+    "volvo.fh16_2024",
+    "freightliner.cascadia2019",
+    "freightliner.cascadia2024",
+    "intnational.9900i",
+    "intnational.lonestar",
+    "intnational.lt",
+    "kenworth.t680",
+    "kenworth.t680_2022",
+    "kenworth.w900",
+    "mack.anthem",
+    "mack.pinnacle",
+    "peterbilt.389",
+    "peterbilt.579",
+    "volvo.vnl",
+    "volvo.vnl2018",
+    "westernstar.49x",
+    "westernstar.57x",
+    "westernstar.5700xe",
+];
+
+fn detect_file_dependencies(
+    pack: &Modpack,
+    mods_by_id: &HashMap<String, ModInfo>,
+    internal_paths_by_pkg: &HashMap<String, Vec<String>>,
+) -> Vec<DependencyHint> {
+    let mut providers: HashMap<String, (usize, String)> = HashMap::new();
+    let mut addon_uses: Vec<(usize, String, String)> = Vec::new();
+    let mut seen_uses: HashSet<(String, String)> = HashSet::new();
+
+    for (idx, item) in pack.items.iter().enumerate() {
+        if !item.enabled {
+            continue;
+        }
+        let Some(paths) = internal_paths_by_pkg.get(&item.package_id) else {
+            continue;
+        };
+        let mut provided_here: HashSet<String> = HashSet::new();
+        let mut used_here: HashSet<String> = HashSet::new();
+
+        for p in paths {
+            let lower = p.to_lowercase();
+            let Some(rest) = lower.strip_prefix("def/vehicle/truck/") else {
+                continue;
+            };
+            let Some((truck_id, sub)) = rest.split_once('/') else {
+                continue;
+            };
+            if truck_id.is_empty() || VANILLA_TRUCK_IDS.contains(&truck_id) {
+                continue;
+            }
+            if sub == "data.sii" || sub.starts_with("chassis/") {
+                provided_here.insert(truck_id.to_string());
+            } else if sub.starts_with("accessory/")
+                || sub.starts_with("paint_job/")
+                || sub.starts_with("interior/")
+            {
+                used_here.insert(truck_id.to_string());
+            }
+        }
+
+        for tid in &provided_here {
+            providers
+                .entry(tid.clone())
+                .or_insert((idx, item.package_id.clone()));
+        }
+        for tid in used_here {
+            if !provided_here.contains(&tid)
+                && seen_uses.insert((item.package_id.clone(), tid.clone()))
+            {
+                addon_uses.push((idx, item.package_id.clone(), tid));
+            }
+        }
+    }
+
+    let name_of = |pkg: &str| -> String {
+        mods_by_id
+            .get(pkg)
+            .map(|m| m.display_name.clone())
+            .unwrap_or_else(|| pkg.to_string())
+    };
+
+    let mut hints = Vec::new();
+    for (addon_idx, addon_pkg, truck_id) in addon_uses {
+        if hints.len() >= 15 {
+            break;
+        }
+        let addon_name = name_of(&addon_pkg);
+        match providers.get(&truck_id) {
+            None => hints.push(DependencyHint {
+                mod_package_id: addon_pkg,
+                related_package_id: None,
+                message: format!(
+                    "Missing base truck: \"{addon_name}\" modifies custom truck '{truck_id}', which is not active in this pack."
+                ),
+            }),
+            Some((prov_idx, prov_pkg)) if *prov_idx < addon_idx => {
+                let prov_name = name_of(prov_pkg);
+                hints.push(DependencyHint {
+                    mod_package_id: addon_pkg,
+                    related_package_id: Some(prov_pkg.clone()),
+                    message: format!(
+                        "Addon order: \"{addon_name}\" modifies '{truck_id}' and should load ABOVE \"{prov_name}\"."
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    hints
 }
 
 const PATCH_KEYWORDS: &[&str] = &["fix", "patch", "overwrite", "addon", "compat", "connector"];
@@ -522,5 +661,44 @@ mod tests {
                 "promods-assets"
             ]
         );
+    }
+
+    #[test]
+    fn detects_missing_custom_truck_and_addon_below_base_truck() {
+        let mut paths = HashMap::new();
+        paths.insert(
+            "rjl_addon".into(),
+            vec!["def/vehicle/truck/scania.rjl/accessory/exhaust/pipe.sii".into()],
+        );
+        let pack_missing = Modpack {
+            id: "1".into(),
+            name: "T".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![mk_item("rjl_addon", "RJL Exhaust Addon")],
+        };
+        let rep1 = analyze_modpack(&pack_missing, &HashMap::new(), &paths, None);
+        assert_eq!(rep1.dependency_hints.len(), 1);
+        assert!(rep1.dependency_hints[0]
+            .message
+            .contains("Missing base truck"));
+
+        paths.insert(
+            "rjl_base".into(),
+            vec!["def/vehicle/truck/scania.rjl/data.sii".into()],
+        );
+        let pack_wrong_order = Modpack {
+            items: vec![
+                mk_item("rjl_base", "Scania RJL"),
+                mk_item("rjl_addon", "RJL Exhaust Addon"),
+            ],
+            ..pack_missing
+        };
+        let rep2 = analyze_modpack(&pack_wrong_order, &HashMap::new(), &paths, None);
+        assert_eq!(rep2.dependency_hints.len(), 1);
+        assert!(rep2.dependency_hints[0].message.contains("Addon order"));
     }
 }

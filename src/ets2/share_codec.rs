@@ -19,6 +19,10 @@ struct CompactShareItem {
     e: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     w: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    v: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    o: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,7 +42,10 @@ fn package_id_to_workshop_id(package_id: &str) -> Option<String> {
     u64::from_str_radix(hex, 16).ok().map(|n| n.to_string())
 }
 
-pub fn export_share_code(pack: &Modpack) -> Result<String, String> {
+pub fn export_share_code(
+    pack: &Modpack,
+    mods_by_id: &HashMap<String, ModInfo>,
+) -> Result<String, String> {
     let payload = CompactSharePayload {
         v: 1,
         n: pack.name.clone(),
@@ -46,11 +53,21 @@ pub fn export_share_code(pack: &Modpack) -> Result<String, String> {
         m: pack
             .items
             .iter()
-            .map(|item| CompactShareItem {
-                p: item.package_id.clone(),
-                d: item.display_name.clone(),
-                e: if item.enabled { 1 } else { 0 },
-                w: item.workshop_id.clone(),
+            .map(|item| {
+                let info = mods_by_id.get(&item.package_id);
+                let version = info
+                    .map(|m| m.version.clone())
+                    .or_else(|| item.version.clone())
+                    .filter(|s| !s.trim().is_empty());
+                let mp_optional = info.and_then(|m| m.mp_optional);
+                CompactShareItem {
+                    p: item.package_id.clone(),
+                    d: item.display_name.clone(),
+                    e: if item.enabled { 1 } else { 0 },
+                    w: item.workshop_id.clone(),
+                    v: version,
+                    o: mp_optional,
+                }
             })
             .collect(),
     };
@@ -97,6 +114,13 @@ pub fn export_readable_text(
     }
 
     lines.join("\n")
+}
+
+fn versions_match(expected: &str, actual: &str) -> bool {
+    let norm = |s: &str| s.trim().trim_start_matches(['v', 'V']).to_lowercase();
+    let e = norm(expected);
+    let a = norm(actual);
+    e.is_empty() || a.is_empty() || e == a
 }
 
 fn match_mod<'a>(
@@ -167,6 +191,10 @@ pub fn parse_shared_load_order(
             .map(|entry| {
                 let ws_id = entry.w.or_else(|| package_id_to_workshop_id(&entry.p));
                 let matched = match_mod(all_mods, Some(&entry.p), ws_id.as_deref(), Some(&entry.d));
+                let version_mismatch = match (matched, entry.v.as_deref()) {
+                    (Some(m), Some(exp)) => !versions_match(exp, &m.version),
+                    _ => false,
+                };
                 ShareParsedItem {
                     raw: format!("{}|{}", entry.p, entry.d),
                     package_id: Some(matched.map(|m| m.package_id.clone()).unwrap_or(entry.p)),
@@ -182,6 +210,9 @@ pub fn parse_shared_load_order(
                         "missing".into()
                     },
                     matched_mod: matched.cloned(),
+                    expected_version: entry.v,
+                    version_mismatch,
+                    mp_optional: entry.o,
                 }
             })
             .collect();
@@ -245,6 +276,9 @@ pub fn parse_shared_load_order(
                                 "missing".into()
                             },
                             matched_mod: matched.cloned(),
+                            expected_version: None,
+                            version_mismatch: false,
+                            mp_optional: None,
                         }
                     })
                     .collect();
@@ -296,6 +330,9 @@ pub fn parse_shared_load_order(
                         "missing".into()
                     },
                     matched_mod: matched.cloned(),
+                    expected_version: None,
+                    version_mismatch: false,
+                    mp_optional: None,
                 }
             })
             .collect();
@@ -394,6 +431,9 @@ pub fn parse_shared_load_order(
                 "missing".into()
             },
             matched_mod: matched.cloned(),
+            expected_version: None,
+            version_mismatch: false,
+            mp_optional: None,
         });
     }
 
@@ -451,11 +491,20 @@ mod tests {
             }],
         };
 
-        let code = export_share_code(&pack).unwrap();
+        let mut mods_map = HashMap::new();
+        mods_map.insert(mods[0].package_id.clone(), mods[0].clone());
+        let code = export_share_code(&pack, &mods_map).unwrap();
         assert!(code.starts_with("HAULPACK1:"));
         let preview = parse_shared_load_order(&code, &mods).unwrap();
         assert_eq!(preview.detected_format, "haulpack1");
         assert_eq!(preview.items.len(), 1);
         assert_eq!(preview.items[0].status, "matched");
+        assert!(!preview.items[0].version_mismatch);
+
+        // Version mismatch check
+        let mut older_mods = mods.clone();
+        older_mods[0].version = "3.2".into();
+        let mismatch_preview = parse_shared_load_order(&code, &older_mods).unwrap();
+        assert!(mismatch_preview.items[0].version_mismatch);
     }
 }

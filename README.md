@@ -7,7 +7,7 @@ Download the latest portable `HaulPack.exe` from [GitHub Releases](https://githu
 
 ## Key Features
 - **Modpack & Load Order Workspace:** Drag-and-drop reordering with live insertion bar, `Ctrl+Z` / `Ctrl+Y` Undo/Redo, multi-select batch actions, right-click context menu, per-mod personal notes, and 1-click **Auto-Sort**.
-- **1-Click Share & Paste (Convoy-Ready):** Export compact `HAULPACK1:...` share codes, Discord/Reddit numbered lists, or `.haulpack.json`. Paste any format (including raw `profile.sii` or a **Steam Workshop Collection URL**) to preview matched/missing mods and **Copy Missing Links** for friends.
+- **1-Click Share & Paste (Convoy-Ready):** Export compact `HAULPACK1:...` share codes (with mod version & `mp_mod_optional` verification), Discord/Reddit numbered lists, or `.haulpack.json`. Paste any format (including raw `profile.sii` or a **Steam Workshop Collection URL**) to preview matched/missing mods, check **Convoy Ready** version alignment, and copy a **Convoy Checklist** for friends.
 - **Live Steam Workshop Metadata & Update Indicator:** Automatically resolves official Workshop titles and last-updated dates in the background via Steam's public API, and badges mods with pending Steam updates.
 - **ProMods & Map-Combo Validator:** Detects out-of-order ProMods packages (`Def -> Map -> Models -> Media -> Assets`), map backgrounds below maps, and patches/overwrites placed below their base mod, with 1-click **Fix Suggested Order**.
 - **Downloads Folder Watcher:** Automatically detects `.scs`, `.zip`, `.7z`, and `.rar` mods (including nested `.scs` bundles) in your Downloads folder for 1-click install or in-place update.

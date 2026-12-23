@@ -340,6 +340,11 @@ pub fn render_paste_modal(
                     .iter()
                     .filter(|i| i.status == "missing")
                     .collect();
+                let missing_required = missing
+                    .iter()
+                    .filter(|i| i.mp_optional != Some(true))
+                    .count();
+                let mismatch_count = prev.items.iter().filter(|i| i.version_mismatch).count();
 
                 ui.horizontal(|ui| {
                     pill_badge(
@@ -349,6 +354,9 @@ pub fn render_paste_modal(
                         TEAL_DIM,
                         TEAL,
                     );
+                    if missing_required == 0 && mismatch_count == 0 {
+                        pill_badge(ui, "Convoy Ready", TEAL, TEAL_DIM, TEAL);
+                    }
                     ui.label(
                         egui::RichText::new(format!("{matched} matched"))
                             .color(TEXT_PRIMARY)
@@ -356,7 +364,14 @@ pub fn render_paste_modal(
                     );
                     if !missing.is_empty() {
                         ui.label(
-                            egui::RichText::new(format!("{} missing locally", missing.len()))
+                            egui::RichText::new(format!("{} missing", missing.len()))
+                                .color(AMBER)
+                                .strong(),
+                        );
+                    }
+                    if mismatch_count > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("{mismatch_count} version mismatch"))
                                 .color(AMBER)
                                 .strong(),
                         );
@@ -386,6 +401,36 @@ pub fn render_paste_modal(
                                 }
                             }
                         }
+                        if (missing_required > 0 || mismatch_count > 0)
+                            && ui.add(subtle_button("Copy Convoy Checklist")).clicked()
+                        {
+                            let mut lines = vec!["HaulPack Convoy Checklist:".to_string()];
+                            for it in &prev.items {
+                                if it.status == "missing" && it.mp_optional != Some(true) {
+                                    let url = it.workshop_url.as_deref().unwrap_or("");
+                                    lines.push(format!("- [MISSING] {} {url}", it.display_name));
+                                } else if it.version_mismatch {
+                                    let exp = it.expected_version.as_deref().unwrap_or("?");
+                                    let act = it
+                                        .matched_mod
+                                        .as_ref()
+                                        .map(|m| m.version.as_str())
+                                        .unwrap_or("?");
+                                    lines.push(format!(
+                                        "- [VERSION] {}: have v{act}, need v{exp}",
+                                        it.display_name
+                                    ));
+                                }
+                            }
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                if cb.set_text(lines.join("\n")).is_ok() {
+                                    action = Some(ModalAction::Notify(
+                                        "Copied Convoy checklist to clipboard".into(),
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
                     });
                 });
 
@@ -408,8 +453,25 @@ pub fn render_paste_modal(
                                         );
                                         if item.status == "matched" {
                                             pill_badge(ui, "OK", TEAL, TEAL_DIM, TEAL);
+                                        } else if item.mp_optional == Some(true) {
+                                            quiet_badge(ui, "OPTIONAL");
                                         } else {
                                             pill_badge(ui, "MISSING", AMBER, AMBER_DIM, AMBER);
+                                        }
+                                        if item.version_mismatch {
+                                            let exp = item.expected_version.as_deref().unwrap_or("?");
+                                            let act = item
+                                                .matched_mod
+                                                .as_ref()
+                                                .map(|m| m.version.as_str())
+                                                .unwrap_or("?");
+                                            pill_badge(
+                                                ui,
+                                                &format!("v{act} != v{exp}"),
+                                                AMBER,
+                                                AMBER_DIM,
+                                                AMBER,
+                                            );
                                         }
                                         ui.label(
                                             egui::RichText::new(&item.display_name)
@@ -810,6 +872,30 @@ pub fn render_conflict_modal(
                                 .show(ui, |ui| {
                                     ui.label(
                                         egui::RichText::new(&w.message).size(12.0).color(AMBER),
+                                    );
+                                });
+                        }
+                        ui.add_space(6.0);
+                    }
+
+                    if !rep.dependency_hints.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Dependency Hints ({})",
+                                rep.dependency_hints.len()
+                            ))
+                            .color(AMBER)
+                            .strong(),
+                        );
+                        for h in &rep.dependency_hints {
+                            egui::Frame::NONE
+                                .fill(AMBER_DIM)
+                                .stroke(Stroke::new(1.0, AMBER))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&h.message).size(12.0).color(AMBER),
                                     );
                                 });
                         }

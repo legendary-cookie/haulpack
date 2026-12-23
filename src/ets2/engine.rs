@@ -430,6 +430,7 @@ impl Engine {
             })
             .collect();
 
+        // ETS2/ATS natively loads plaintext SiiNunit profile.sii files.
         let rewritten = rewrite_profile_active_mods(&dec.text, &enabled_mods)?;
         let tmp = sii_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
         fs::write(&tmp, rewritten).map_err(|e| e.to_string())?;
@@ -497,12 +498,14 @@ impl Engine {
         };
 
         if target_sii_path.is_file() {
-            let _ = self.store.create_backup(
-                self.paths.active_game,
-                &backup.profile_id,
-                &format!("{} (Pre-Restore)", backup.profile_name),
-                &target_sii_path,
-            );
+            self.store
+                .create_backup(
+                    self.paths.active_game,
+                    &backup.profile_id,
+                    &format!("{} (Pre-Restore)", backup.profile_name),
+                    &target_sii_path,
+                )
+                .map_err(|e| format!("Pre-restore safety backup failed (restore aborted): {e}"))?;
         }
 
         let tmp = target_sii_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
@@ -528,7 +531,7 @@ impl Engine {
 
     pub fn export_share(&self, pack: &Modpack) -> Result<ShareExportResult, String> {
         Ok(ShareExportResult {
-            share_code: export_share_code(pack)?,
+            share_code: export_share_code(pack, &self.mods_by_id)?,
             text_list: export_readable_text(pack, &self.mods_by_id, false),
             text_list_with_links: export_readable_text(pack, &self.mods_by_id, true),
             json: serde_json::to_string_pretty(pack).map_err(|e| e.to_string())?,

@@ -181,6 +181,15 @@ pub struct MapOrderWarning {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DependencyHint {
+    pub mod_package_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_package_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConflictReport {
     pub file_conflicts: Vec<FileConflict>,
     pub duplicates: Vec<DuplicateGroup>,
@@ -188,6 +197,8 @@ pub struct ConflictReport {
     pub incompatible_package_ids: Vec<String>,
     #[serde(default)]
     pub map_order_warnings: Vec<MapOrderWarning>,
+    #[serde(default)]
+    pub dependency_hints: Vec<DependencyHint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +216,12 @@ pub struct ShareParsedItem {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_mod: Option<ModInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<String>,
+    #[serde(default)]
+    pub version_mismatch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mp_optional: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

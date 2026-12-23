@@ -11,6 +11,65 @@ use crate::ets2::discovery::hidden_command;
 use crate::types::ModInfo;
 
 const MAX_EXTRACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_TOTAL_EXTRACT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+pub fn parse_tar_verbose_listing(
+    stdout: &str,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<(String, u64)>, String> {
+    let mut entries = Vec::new();
+    let mut total: u64 = 0;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let first_ch = line.chars().next().unwrap_or(' ');
+        if matches!(first_ch, 'l' | 'h' | 'b' | 'c' | 'p') || line.contains(" -> ") {
+            return Err(format!("Blocked unsafe archive link/device entry: {line}"));
+        }
+        if first_ch == 'd' {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 6 {
+            continue;
+        }
+        let name = tokens.last().copied().unwrap_or("").replace('\\', "/");
+        if name.is_empty()
+            || name.contains("..")
+            || name.contains(':')
+            || name.starts_with('/')
+            || name.ends_with('/')
+        {
+            continue;
+        }
+        if !name.to_lowercase().ends_with(".scs") {
+            continue;
+        }
+        // bsdtar -tvf: perms links owner group size month day time/year name
+        let size = tokens[4]
+            .parse::<u64>()
+            .ok()
+            .ok_or_else(|| format!("Could not determine archive entry size for {name}"))?;
+        if size > max_file_bytes {
+            return Err(format!(
+                "Archive entry {name} ({size} bytes) exceeds per-file extraction limit."
+            ));
+        }
+        total = total.saturating_add(size);
+        if total > max_total_bytes {
+            return Err(format!(
+                "Archive aggregate size ({total} bytes) exceeds extraction limit."
+            ));
+        }
+        entries.push((name, size));
+    }
+
+    Ok(entries)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadKind {
@@ -218,6 +277,26 @@ pub fn install_download_candidate(
         DownloadKind::ZipWithScs(entries) => {
             let file = File::open(&cand.file_path).map_err(|e| e.to_string())?;
             let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+            let mut declared_total: u64 = 0;
+            for entry_path in entries {
+                let zf = archive.by_name(entry_path).map_err(|e| e.to_string())?;
+                if zf
+                    .unix_mode()
+                    .map(|m| (m & 0o170000) == 0o120000)
+                    .unwrap_or(false)
+                {
+                    return Err(format!("Blocked symlink entry in ZIP: {entry_path}"));
+                }
+                if zf.size() > MAX_EXTRACT_BYTES {
+                    return Err(format!(
+                        "Archive entry {entry_path} exceeds 4 GiB extraction limit."
+                    ));
+                }
+                declared_total = declared_total.saturating_add(zf.size());
+                if declared_total > MAX_TOTAL_EXTRACT_BYTES {
+                    return Err("ZIP aggregate extraction size exceeds 8 GiB limit.".into());
+                }
+            }
             for entry_path in entries {
                 let Some(base_name) = Path::new(entry_path).file_name().and_then(|s| s.to_str())
                 else {
@@ -263,6 +342,18 @@ pub fn install_download_candidate(
             }
         }
         DownloadKind::ArchiveWithScs(entries) => {
+            let list_out = hidden_command("tar")
+                .arg("-tvf")
+                .arg(&cand.file_path)
+                .output()
+                .map_err(|e| format!("Failed to inspect archive with tar.exe: {e}"))?;
+            if !list_out.status.success() {
+                let err = String::from_utf8_lossy(&list_out.stderr);
+                return Err(format!("Failed to inspect archive: {}", err.trim()));
+            }
+            let stdout = String::from_utf8_lossy(&list_out.stdout);
+            parse_tar_verbose_listing(&stdout, MAX_EXTRACT_BYTES, MAX_TOTAL_EXTRACT_BYTES)?;
+
             let extract_dir = local_mod_dir.join(format!(".hp_extract_{}", Uuid::new_v4()));
             fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
             let out = hidden_command("tar")
@@ -390,5 +481,18 @@ mod tests {
         let installed = install_download_candidate(bundle, mod_dir.path()).unwrap();
         assert_eq!(installed, vec!["promods-def-v270".to_string()]);
         assert!(mod_dir.path().join("promods-def-v270.scs").is_file());
+    }
+
+    #[test]
+    fn tar_verbose_listing_rejects_symlinks_and_oversized_aggregates() {
+        let valid = "-rw-r--r--  0 0      0        12345 Dec 23 12:00 nested/mod.scs\n";
+        let parsed = parse_tar_verbose_listing(valid, 100_000, 100_000).unwrap();
+        assert_eq!(parsed, vec![("nested/mod.scs".to_string(), 12345)]);
+
+        let symlink = "lrwxrwxrwx  0 0      0            0 Dec 23 12:00 bad.scs -> /etc/passwd\n";
+        assert!(parse_tar_verbose_listing(symlink, 100_000, 100_000).is_err());
+
+        let too_big = "-rw-r--r--  0 0      0          600 Dec 23 12:00 a.scs\n-rw-r--r--  0 0      0          600 Dec 23 12:00 b.scs\n";
+        assert!(parse_tar_verbose_listing(too_big, 1000, 1000).is_err());
     }
 }

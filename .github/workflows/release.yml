@@ -6,6 +6,9 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -27,9 +30,13 @@ jobs:
           cargo build --release
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\haulpack.exe dist\HaulPack.exe -Force
+          $hash = (Get-FileHash dist\HaulPack.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  HaulPack.exe" | Out-File -FilePath dist\HaulPack.exe.sha256 -Encoding ascii
 
       - name: Upload Release Asset
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist\HaulPack.exe
+          files: |
+            dist\HaulPack.exe
+            dist\HaulPack.exe.sha256

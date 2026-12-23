@@ -1014,7 +1014,7 @@ impl eframe::App for HaulPackApp {
                             let order_warn_cnt = self
                                 .conflicts
                                 .as_ref()
-                                .map(|c| c.map_order_warnings.len())
+                                .map(|c| c.map_order_warnings.len() + c.dependency_hints.len())
                                 .unwrap_or(0);
                             let missing_cnt = self
                                 .conflicts
