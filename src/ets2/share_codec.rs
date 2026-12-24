@@ -236,9 +236,9 @@ fn evaluate_item_verification(
         _ => false,
     };
 
-    // Only full SHA-256 content hashes + known matching versions qualify as fully verified
-    let unverified =
-        mp_optional != Some(true) && (exp_v.is_none() || act_v.is_none() || !full_fp_verified);
+    // Exact full SHA-256 content match qualifies as verified even if manifest version is blank.
+    // Without a matching full SHA-256 hash, required mods stay unverified (PartiallyVerified).
+    let unverified = !full_fp_verified && mp_optional != Some(true);
 
     (version_mismatch, fingerprint_mismatch, unverified)
 }
@@ -307,6 +307,54 @@ fn finalize_preview(
     }
 }
 
+fn strip_list_rank_prefix(line: &str) -> String {
+    let t = line.trim_start();
+    // Bullet prefixes: "* ", "• ", "- "
+    if let Some(rest) = t.strip_prefix(['*', '•']) {
+        if rest.starts_with(char::is_whitespace) {
+            return rest.trim_start().to_string();
+        }
+    }
+    if let Some(rest) = t.strip_prefix("- ") {
+        return rest.trim_start().to_string();
+    }
+    // Hash-rank prefixes: "#01 ", "#1. ", "#1) "
+    if let Some(after_hash) = t.strip_prefix('#') {
+        let digits_len = after_hash
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len > 0 {
+            let after_digits = &after_hash[digits_len..];
+            if after_digits.starts_with(char::is_whitespace) {
+                return after_digits.trim_start().to_string();
+            }
+            if let Some(rest) = after_digits
+                .strip_prefix(['.', ')', ':'])
+                .or_else(|| after_digits.strip_prefix(" -"))
+            {
+                if rest.starts_with(char::is_whitespace) {
+                    return rest.trim_start().to_string();
+                }
+            }
+        }
+    }
+    // Numbered list prefixes: "1. ", "1) ", "1: ", "1 - " (NOT "2024 Mod" or "18-Speed")
+    let digits_len = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len > 0 && digits_len <= 4 {
+        let after_digits = &t[digits_len..];
+        if let Some(rest) = after_digits.strip_prefix(['.', ')', ':']) {
+            if rest.starts_with(char::is_whitespace) {
+                return rest.trim_start().to_string();
+            }
+        }
+        if let Some(rest) = after_digits.strip_prefix(" - ") {
+            return rest.trim_start().to_string();
+        }
+    }
+    t.to_string()
+}
+
 pub fn parse_shared_load_order(
     raw_input: &str,
     all_mods: &[ModInfo],
@@ -327,8 +375,12 @@ pub fn parse_shared_load_order(
     }
 
     if let Some(encoded) = trimmed.strip_prefix("HAULPACK1:") {
+        let compact: String = encoded
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
         let bytes = URL_SAFE_NO_PAD
-            .decode(encoded.trim())
+            .decode(compact)
             .map_err(|e| format!("Invalid HAULPACK1 share code: {e}"))?;
         let mut decoder = DeflateDecoder::new(&bytes[..]).take(MAX_SHARE_DECODE_BYTES + 1);
         let mut decoded_bytes = Vec::new();
@@ -342,6 +394,12 @@ pub fn parse_shared_load_order(
             .map_err(|e| format!("Invalid UTF-8 in HAULPACK1 share code: {e}"))?;
         let payload: CompactSharePayload =
             serde_json::from_str(&json_str).map_err(|e| format!("Invalid share payload: {e}"))?;
+        if payload.v != 1 {
+            return Err(format!(
+                "Unsupported HAULPACK share code version: v{} (expected v1).",
+                payload.v
+            ));
+        }
 
         let items = payload
             .m
@@ -356,13 +414,17 @@ pub fn parse_shared_load_order(
                     false,
                 );
                 let enabled = entry.e == 1;
+                let effective_optional = match matched {
+                    Some(m) => m.mp_optional,
+                    None => entry.o,
+                };
                 let (version_mismatch, fingerprint_mismatch, unverified) =
                     evaluate_item_verification(
                         matched,
                         entry.v.as_deref(),
                         entry.f.as_deref(),
                         enabled,
-                        entry.o,
+                        effective_optional,
                     );
                 ShareParsedItem {
                     raw: format!("{}|{}", entry.p, entry.d),
@@ -384,7 +446,7 @@ pub fn parse_shared_load_order(
                     expected_fingerprint: entry.f,
                     fingerprint_mismatch,
                     unverified,
-                    mp_optional: entry.o,
+                    mp_optional: effective_optional,
                 }
             })
             .collect();
@@ -449,13 +511,17 @@ pub fn parse_shared_load_order(
                             Some(&name),
                             allow_name_fallback,
                         );
+                        let effective_optional = match matched {
+                            Some(m) => m.mp_optional,
+                            None => mp_optional,
+                        };
                         let (version_mismatch, fingerprint_mismatch, unverified) =
                             evaluate_item_verification(
                                 matched,
                                 expected_version.as_deref(),
                                 expected_fingerprint.as_deref(),
                                 enabled,
-                                mp_optional,
+                                effective_optional,
                             );
                         ShareParsedItem {
                             raw: entry.to_string(),
@@ -479,7 +545,7 @@ pub fn parse_shared_load_order(
                             expected_fingerprint,
                             fingerprint_mismatch,
                             unverified,
-                            mp_optional,
+                            mp_optional: effective_optional,
                         }
                     })
                     .collect();
@@ -595,12 +661,7 @@ pub fn parse_shared_load_order(
         let package_id =
             pkg_from_line.or_else(|| ws_id.as_deref().and_then(workshop_id_to_package_id));
 
-        let mut cleaned = line.to_string();
-        cleaned = cleaned
-            .trim_start_matches('#')
-            .trim_start_matches(|c: char| c.is_ascii_digit())
-            .trim_start_matches(['.', ')', ':', '-', '*', '•', ' '])
-            .to_string();
+        let mut cleaned = strip_list_rank_prefix(line);
         cleaned = cleaned
             .replace("[ON]", "")
             .replace("[OFF]", "")
@@ -780,9 +841,16 @@ mod tests {
         assert_eq!(fp_bad.convoy_readiness, ConvoyReadiness::NotReady);
         assert!(fp_bad.items[0].fingerprint_mismatch);
 
-        // 4. Unknown local version => PartiallyVerified (never false Ready!)
+        // 4. Blank local version WITH matching full sha256 => Ready (hash is authoritative)
         let mut unknown_ver = mods.clone();
         unknown_ver[0].version = String::new();
+        let verified_blank_ver =
+            parse_shared_load_order(&code, &unknown_ver, GameId::Ets2, Some("1.58.1")).unwrap();
+        assert_eq!(verified_blank_ver.convoy_readiness, ConvoyReadiness::Ready);
+        assert_eq!(verified_blank_ver.unverified_count, 0);
+
+        // 4b. Blank local version WITHOUT full sha256 => PartiallyVerified (never false Ready!)
+        unknown_ver[0].content_fingerprint = Some("q1:abcdef0123456789".into());
         let partial =
             parse_shared_load_order(&code, &unknown_ver, GameId::Ets2, Some("1.58.1")).unwrap();
         assert_eq!(partial.convoy_readiness, ConvoyReadiness::PartiallyVerified);
@@ -809,5 +877,105 @@ mod tests {
         let comp = enc.finish().unwrap();
         let code = format!("HAULPACK1:{}", URL_SAFE_NO_PAD.encode(comp));
         assert!(parse_shared_load_order(&code, &[], GameId::Ets2, None).is_err());
+    }
+
+    #[test]
+    fn verified_sha256_marks_blank_version_ready_and_strips_whitespace() {
+        let fp = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let m1 = sample_mod(
+            "mod_workshop_package.00000000267A5DC4",
+            "NoVer Mod",
+            "",
+            Some(fp),
+        );
+        let pack = Modpack {
+            id: "p1".into(),
+            game: GameId::Ets2,
+            name: "Convoy".into(),
+            description: String::new(),
+            game_version: Some("1.58".into()),
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: m1.package_id.clone(),
+                display_name: m1.display_name.clone(),
+                enabled: true,
+                source: Some(ModSource::Workshop),
+                workshop_id: m1.workshop_id.clone(),
+                version: None,
+                note: None,
+            }],
+        };
+        let mut map = HashMap::new();
+        map.insert(m1.package_id.clone(), m1.clone());
+        let code = export_share_code(&pack, &map).unwrap();
+        // Inject internal newline/spaces like Discord/email wrapping
+        let wrapped = format!(
+            "HAULPACK1:\n  {}\n  {}",
+            &code["HAULPACK1:".len()..code.len() - 4],
+            &code[code.len() - 4..]
+        );
+        let prev = parse_shared_load_order(&wrapped, &[m1], GameId::Ets2, Some("1.58.1")).unwrap();
+        assert_eq!(prev.convoy_readiness, ConvoyReadiness::Ready);
+        assert_eq!(prev.unverified_count, 0);
+        assert!(!prev.items[0].unverified);
+    }
+
+    #[test]
+    fn plain_text_list_preserves_leading_digits_in_mod_names() {
+        let input = "\
+#01 [ON] 2024 Realistic Graphics\n\
+2. 18-Speed Transmission\n\
+3) Better Rain\n\
+4: Night Sky\n\
+5 - Horn Pack\n\
+2025 Sound Mod\n";
+        let prev = parse_shared_load_order(input, &[], GameId::Ets2, None).unwrap();
+        let names: Vec<&str> = prev.items.iter().map(|i| i.display_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "2024 Realistic Graphics",
+                "18-Speed Transmission",
+                "Better Rain",
+                "Night Sky",
+                "Horn Pack",
+                "2025 Sound Mod",
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_share_payload_version_and_respects_local_mp_optional() {
+        let bad_payload = r#"{"v":99,"n":"Future","m":[]}"#;
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(bad_payload.as_bytes()).unwrap();
+        let code = format!(
+            "HAULPACK1:{}",
+            URL_SAFE_NO_PAD.encode(enc.finish().unwrap())
+        );
+        assert!(parse_shared_load_order(&code, &[], GameId::Ets2, None).is_err());
+
+        // Sender claims optional=true, local mod says optional=false => must NOT treat as optional!
+        let fp = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut local_mod = sample_mod(
+            "mod_workshop_package.0000000000000001",
+            "Req",
+            "1.0",
+            Some(fp),
+        );
+        local_mod.mp_optional = Some(false);
+        let payload = r#"{"v":1,"gid":"ets2","n":"T","g":"1.58","m":[{"p":"mod_workshop_package.0000000000000001","d":"Req","e":1,"v":"1.0","o":true,"f":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}"#;
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload.as_bytes()).unwrap();
+        let code = format!(
+            "HAULPACK1:{}",
+            URL_SAFE_NO_PAD.encode(enc.finish().unwrap())
+        );
+        let prev =
+            parse_shared_load_order(&code, &[local_mod], GameId::Ets2, Some("1.58")).unwrap();
+        assert_eq!(prev.items[0].mp_optional, Some(false));
+        assert_eq!(prev.convoy_readiness, ConvoyReadiness::NotReady);
     }
 }

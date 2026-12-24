@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::types::GameId;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopMeta {
@@ -13,6 +15,8 @@ pub struct WorkshopMeta {
     pub time_updated: u64,
     pub file_size: u64,
     pub fetched_at: u64,
+    #[serde(default)]
+    pub consumer_app_id: u64,
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -88,6 +92,14 @@ pub fn parse_published_file_details_json(
             })
             .unwrap_or(0);
 
+        let consumer_app_id = item
+            .get("consumer_app_id")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .unwrap_or(0);
+
         out.insert(
             id.to_string(),
             WorkshopMeta {
@@ -95,6 +107,7 @@ pub fn parse_published_file_details_json(
                 time_updated,
                 file_size,
                 fetched_at: now_secs,
+                consumer_app_id,
             },
         );
     }
@@ -153,8 +166,8 @@ pub fn extract_workshop_id_from_url(input: &str) -> Option<String> {
     if trimmed.lines().count() != 1 || !trimmed.contains("steamcommunity.com") {
         return None;
     }
-    let idx = trimmed.find("id=")?;
-    let rest = &trimmed[idx + 3..];
+    let idx = trimmed.find("?id=").or_else(|| trimmed.find("&id="))?;
+    let rest = &trimmed[idx + 4..];
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.len() >= 5 {
         Some(digits)
@@ -191,6 +204,7 @@ pub fn parse_collection_details_json(body: &str) -> Vec<String> {
 
 pub fn fetch_workshop_collection(
     collection_id: &str,
+    expected_game: GameId,
 ) -> Result<(String, Vec<(String, String)>), String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
@@ -215,6 +229,19 @@ pub fn fetch_workshop_collection(
     all_ids.push(collection_id.to_string());
     all_ids.extend(child_ids.iter().cloned());
     let meta = fetch_workshop_metadata(&all_ids);
+
+    if let Ok(expected_app) = expected_game.steam_app_id().parse::<u64>() {
+        if let Some(col_meta) = meta.get(collection_id) {
+            if col_meta.consumer_app_id != 0 && col_meta.consumer_app_id != expected_app {
+                return Err(format!(
+                    "This Workshop Collection belongs to Steam AppID {}, not {} ({}). Switch games before importing.",
+                    col_meta.consumer_app_id,
+                    expected_game.short_name(),
+                    expected_app
+                ));
+            }
+        }
+    }
 
     let collection_title = meta
         .get(collection_id)
@@ -244,6 +271,18 @@ mod tests {
                 "https://steamcommunity.com/sharedfiles/filedetails/?id=2950904973"
             ),
             Some("2950904973".into())
+        );
+        assert_eq!(
+            extract_workshop_id_from_url(
+                "https://steamcommunity.com/sharedfiles/filedetails/?searchtext=truck&id=2950904973"
+            ),
+            Some("2950904973".into())
+        );
+        assert_eq!(
+            extract_workshop_id_from_url(
+                "https://steamcommunity.com/workshop/browse/?searchid=2950904973"
+            ),
+            None
         );
         assert_eq!(extract_workshop_id_from_url("not a url"), None);
 

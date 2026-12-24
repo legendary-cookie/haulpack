@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -134,10 +135,34 @@ fn parse_library_folders_vdf(vdf_path: &Path) -> Vec<PathBuf> {
     libs
 }
 
-fn read_lossy_utf8(path: &Path) -> Option<String> {
-    fs::read(path)
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+fn read_head_lossy_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn dir_has_workshop_item(ws_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(ws_dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && ent.path().is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_numeric_version_key(ver: &str) -> Vec<u64> {
+    ver.split('.')
+        .map(|seg| {
+            let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().unwrap_or(0)
+        })
+        .collect()
 }
 
 pub fn detect_ets2_version(ets2_docs_dir: Option<&Path>, game: GameId) -> Option<String> {
@@ -148,8 +173,7 @@ pub fn detect_ets2_version(ets2_docs_dir: Option<&Path>, game: GameId) -> Option
 
     let log_path = docs.join("game.log.txt");
     if log_path.exists() {
-        if let Some(content) = read_lossy_utf8(&log_path) {
-            let head: String = content.chars().take(4096).collect();
+        if let Some(head) = read_head_lossy_utf8(&log_path, 65_536) {
             let prefix = game.log_init_prefix();
             if let Some(idx) = head.find(prefix) {
                 let after = &head[idx + prefix.len()..];
@@ -174,7 +198,7 @@ pub fn detect_ets2_version(ets2_docs_dir: Option<&Path>, game: GameId) -> Option
                 }
             }
         }
-        versions.sort();
+        versions.sort_by_key(|v| parse_numeric_version_key(v));
         if let Some(last) = versions.pop() {
             return Some(last);
         }
@@ -252,6 +276,7 @@ pub fn discover_ets2_paths(settings: &AppSettings) -> DiscoveredPaths {
         .map(PathBuf::from)
         .filter(|p| p.exists());
 
+    let mut empty_ws_fallback: Option<PathBuf> = None;
     for steam_dir in find_steam_install_dirs() {
         if steam_userdata_dir.is_none() {
             let ud = steam_dir.join("userdata");
@@ -266,8 +291,13 @@ pub fn discover_ets2_paths(settings: &AppSettings) -> DiscoveredPaths {
                 .join("content")
                 .join(app_id);
             if direct_ws.exists() {
-                steam_workshop_dir = Some(direct_ws);
-            } else {
+                if dir_has_workshop_item(&direct_ws) {
+                    steam_workshop_dir = Some(direct_ws);
+                } else if empty_ws_fallback.is_none() {
+                    empty_ws_fallback = Some(direct_ws);
+                }
+            }
+            if steam_workshop_dir.is_none() {
                 let vdf = steam_dir.join("steamapps").join("libraryfolders.vdf");
                 if vdf.exists() {
                     for lib in parse_library_folders_vdf(&vdf) {
@@ -277,13 +307,20 @@ pub fn discover_ets2_paths(settings: &AppSettings) -> DiscoveredPaths {
                             .join("content")
                             .join(app_id);
                         if ws.exists() {
-                            steam_workshop_dir = Some(ws);
-                            break;
+                            if dir_has_workshop_item(&ws) {
+                                steam_workshop_dir = Some(ws);
+                                break;
+                            } else if empty_ws_fallback.is_none() {
+                                empty_ws_fallback = Some(ws);
+                            }
                         }
                     }
                 }
             }
         }
+    }
+    if steam_workshop_dir.is_none() {
+        steam_workshop_dir = empty_ws_fallback;
     }
 
     let ets2_version = detect_ets2_version(ets2_docs_dir.as_deref(), game);
@@ -321,13 +358,26 @@ fn read_profile_dir(
             .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
             .unwrap_or_default();
 
-        let parsed = fs::read(&sii_path)
-            .ok()
-            .and_then(|bytes| decrypt_sii_bytes(&bytes).ok())
-            .map(|dec| parse_profile_sii(&dec.text));
+        let read_res = match fs::read(&sii_path) {
+            Ok(bytes) => decrypt_sii_bytes(&bytes)
+                .map(|dec| parse_profile_sii(&dec.text))
+                .map_err(|e| {
+                    if e.contains("BSII") {
+                        ("Binary BSII".to_string(), e)
+                    } else {
+                        ("Corrupted".to_string(), e)
+                    }
+                }),
+            Err(io_err) => {
+                let is_locked = io_err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(io_err.raw_os_error(), Some(32) | Some(33));
+                let tag = if is_locked { "Locked" } else { "Unreadable" };
+                Err((tag.to_string(), io_err.to_string()))
+            }
+        };
 
-        match parsed {
-            Some(parsed) => {
+        match read_res {
+            Ok(parsed) => {
                 out.push(ProfileInfo {
                     id: format!("{game_tag}:{id_prefix}:{hex_name}"),
                     hex_name,
@@ -344,14 +394,15 @@ fn read_profile_dir(
                     active_mods: parsed.active_mods,
                     last_modified,
                     is_corrupted: false,
+                    unreadable_reason: None,
                 });
             }
-            None => {
+            Err((tag, reason)) => {
                 out.push(ProfileInfo {
                     id: format!("{game_tag}:{id_prefix}:{hex_name}"),
                     hex_name,
                     decoded_name: decoded_name.clone(),
-                    profile_name: format!("{decoded_name} (Corrupted)"),
+                    profile_name: format!("{decoded_name} ({tag})"),
                     company_name: String::new(),
                     storage_type: storage_type.to_string(),
                     profile_sii_path: sii_path.to_string_lossy().into_owned(),
@@ -359,6 +410,7 @@ fn read_profile_dir(
                     active_mods: Vec::new(),
                     last_modified,
                     is_corrupted: true,
+                    unreadable_reason: Some(reason),
                 });
             }
         }
@@ -445,8 +497,18 @@ pub fn collect_known_workshop_titles(paths: &DiscoveredPaths) -> HashMap<String,
         }
 
         let log_path = docs.join("game.log.txt");
-        if let Some(log_txt) = read_lossy_utf8(&log_path) {
-            for line in log_txt.lines() {
+        if let Ok(file) = File::open(&log_path) {
+            let mut reader = BufReader::with_capacity(65_536, file);
+            let mut raw_line = Vec::with_capacity(512);
+            loop {
+                raw_line.clear();
+                let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&raw_line);
                 if let Some(idx) = line.find("[mods] Active workshop mod ID ") {
                     let rest = &line[idx + "[mods] Active workshop mod ID ".len()..];
                     let id_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -556,5 +618,39 @@ mod tests {
             discovered.ets2_docs_dir.as_deref(),
             Some(ets2_docs.as_path())
         );
+    }
+
+    #[test]
+    fn sorts_steam_profile_bak_versions_numerically() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("steam_profiles(1.9.1).bak")).unwrap();
+        fs::create_dir_all(tmp.path().join("steam_profiles(1.58.1.4s).bak")).unwrap();
+        fs::create_dir_all(tmp.path().join("steam_profiles(1.50.0).bak")).unwrap();
+        assert_eq!(
+            detect_ets2_version(Some(tmp.path()), GameId::Ets2),
+            Some("1.58.1.4s".into())
+        );
+    }
+
+    #[test]
+    fn distinguishes_bsii_profile_from_corrupted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prof_dir = tmp.path().join("profiles").join("54657374");
+        fs::create_dir_all(&prof_dir).unwrap();
+        fs::write(prof_dir.join("profile.sii"), b"BSII\x01\x00\x00\x00dummy").unwrap();
+
+        let paths = DiscoveredPaths {
+            active_game: GameId::Ets2,
+            ets2_docs_dir: Some(tmp.path().to_path_buf()),
+            local_mod_dir: None,
+            steam_workshop_dir: None,
+            steam_userdata_dir: None,
+            ets2_version: None,
+        };
+        let profiles = discover_profiles(&paths);
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].is_corrupted);
+        assert!(profiles[0].profile_name.contains("Binary BSII"));
+        assert!(profiles[0].unreadable_reason.is_some());
     }
 }

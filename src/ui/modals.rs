@@ -101,6 +101,7 @@ pub enum ModalAction {
     SwitchGame(GameId),
     CancelShareHashing,
     CancelPasteVerify,
+    RecheckApplyStatus,
 }
 
 pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> Option<ModalAction> {
@@ -214,17 +215,38 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
                     .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(amber_button("Copy to Clipboard")).clicked() {
-                        if let Ok(mut cb) = arboard::Clipboard::new() {
-                            if cb.set_text(display_text.clone()).is_ok() {
+                    let has_export = state.export_data.is_some();
+                    if ui
+                        .add_enabled(has_export, amber_button("Copy to Clipboard"))
+                        .clicked()
+                    {
+                        match arboard::Clipboard::new() {
+                            Ok(mut cb) => match cb.set_text(display_text.clone()) {
+                                Ok(()) => {
+                                    action = Some(ModalAction::Notify(
+                                        "Copied load order to clipboard!".into(),
+                                        false,
+                                    ));
+                                }
+                                Err(e) => {
+                                    action = Some(ModalAction::Notify(
+                                        format!("Clipboard copy failed: {e}"),
+                                        true,
+                                    ));
+                                }
+                            },
+                            Err(e) => {
                                 action = Some(ModalAction::Notify(
-                                    "Copied load order to clipboard!".into(),
-                                    false,
+                                    format!("Clipboard unavailable: {e}"),
+                                    true,
                                 ));
                             }
                         }
                     }
-                    if state.tab == ShareTab::Json && ui.add(subtle_button("Save .json")).clicked()
+                    if state.tab == ShareTab::Json
+                        && ui
+                            .add_enabled(has_export, subtle_button("Save .json"))
+                            .clicked()
                     {
                         let slug: String = state
                             .pack_name
@@ -265,7 +287,7 @@ pub fn render_paste_modal(
     }
     modal_backdrop(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.open = false;
+        *state = PasteModalState::default();
         return None;
     }
     let mut action: Option<ModalAction> = None;
@@ -765,10 +787,9 @@ pub fn render_paste_modal(
             });
         });
 
-    if close_now {
-        keep_open = false;
+    if close_now || !keep_open {
+        *state = PasteModalState::default();
     }
-    state.open = keep_open;
     action
 }
 
@@ -846,14 +867,24 @@ pub fn render_apply_modal(
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{game_short_name} is currently running! Close the game before applying."
-                                ))
-                                .size(12.0)
-                                .color(AMBER)
-                                .strong(),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{game_short_name} is currently running! Close the game before applying."
+                                    ))
+                                    .size(12.0)
+                                    .color(AMBER)
+                                    .strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.add(subtle_button("Re-check Game Status")).clicked() {
+                                            action = Some(ModalAction::RecheckApplyStatus);
+                                        }
+                                    },
+                                );
+                            });
                         });
                 }
 
@@ -1109,13 +1140,19 @@ pub fn render_conflict_modal(
                         ui.add_space(6.0);
                     }
 
+                    let conflict_heading = if rep.total_file_conflicts > rep.file_conflicts.len() {
+                        format!(
+                            "Overlapping Game Files (showing {} of {})",
+                            rep.file_conflicts.len(),
+                            rep.total_file_conflicts
+                        )
+                    } else {
+                        format!("Overlapping Game Files ({})", rep.file_conflicts.len())
+                    };
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Overlapping Game Files ({})",
-                            rep.file_conflicts.len()
-                        ))
-                        .color(TEXT_PRIMARY)
-                        .strong(),
+                        egui::RichText::new(conflict_heading)
+                            .color(TEXT_PRIMARY)
+                            .strong(),
                     );
                     if rep.file_conflicts.is_empty() {
                         ui.label(
@@ -1476,6 +1513,7 @@ pub fn render_downloads_modal(
     ctx: &egui::Context,
     open: &mut bool,
     downloads: &[DownloadCandidate],
+    scanning: bool,
 ) -> Option<ModalAction> {
     if !*open {
         return None;
@@ -1502,7 +1540,7 @@ pub fn render_downloads_modal(
                         .size(12.0)
                         .color(TEXT_MUTED),
                 );
-                if !downloads.is_empty() {
+                if !scanning && !downloads.is_empty() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(amber_button("Install All")).clicked() {
                             action = Some(ModalAction::InstallAllDownloads);
@@ -1510,6 +1548,16 @@ pub fn render_downloads_modal(
                     });
                 }
             });
+
+            if scanning {
+                ui.label(
+                    egui::RichText::new("Scanning Downloads...")
+                        .size(12.5)
+                        .color(AMBER)
+                        .strong(),
+                );
+                return;
+            }
 
             if downloads.is_empty() {
                 ui.label(

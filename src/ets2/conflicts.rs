@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::ets2::sii_parser::version_pattern_matches;
 use crate::types::{
     ConflictReport, DependencyHint, DuplicateGroup, FileConflict, MapOrderWarning, ModInfo,
     Modpack, ModpackItem,
@@ -37,16 +38,10 @@ pub fn analyze_modpack(
     let mut name_to_ids: HashMap<String, Vec<String>> = HashMap::new();
     let mut path_owners: HashMap<String, Vec<String>> = HashMap::new();
 
-    let target_major_minor = game_version.map(|v| {
-        let parts: Vec<&str> = v.split('.').collect();
-        if parts.len() >= 2 {
-            format!("{}.{}", parts[0], parts[1])
-        } else {
-            v.to_string()
-        }
-    });
-
     for item in &pack.items {
+        if !item.enabled {
+            continue;
+        }
         let Some(mod_info) = mods_by_id.get(&item.package_id) else {
             missing_package_ids.push(item.package_id.clone());
             continue;
@@ -58,19 +53,15 @@ pub fn analyze_modpack(
             .or_default()
             .push(mod_info.package_id.clone());
 
-        if let Some(ref mm) = target_major_minor {
+        if let Some(gv) = game_version {
             if !mod_info.compatible_versions.is_empty()
                 && !mod_info
                     .compatible_versions
                     .iter()
-                    .any(|v| v.starts_with(mm))
+                    .any(|pat| version_pattern_matches(pat, gv))
             {
                 incompatible_package_ids.push(mod_info.package_id.clone());
             }
-        }
-
-        if !item.enabled {
-            continue;
         }
 
         if let Some(paths) = internal_paths_by_pkg.get(&item.package_id) {
@@ -79,7 +70,7 @@ pub fn analyze_modpack(
                     continue;
                 }
                 path_owners
-                    .entry(p.clone())
+                    .entry(p.to_lowercase())
                     .or_default()
                     .push(item.package_id.clone());
             }
@@ -96,6 +87,7 @@ pub fn analyze_modpack(
         })
         .collect();
     file_conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+    let total_file_conflicts = file_conflicts.len();
     file_conflicts.truncate(300);
 
     let duplicates: Vec<DuplicateGroup> = name_to_ids
@@ -122,6 +114,7 @@ pub fn analyze_modpack(
 
     ConflictReport {
         file_conflicts,
+        total_file_conflicts,
         duplicates,
         missing_package_ids,
         incompatible_package_ids,
@@ -134,6 +127,7 @@ const VANILLA_TRUCK_IDS: &[&str] = &[
     "daf.2021",
     "daf.xd",
     "daf.xf",
+    "daf.xf_electric",
     "daf.xf_euro6",
     "iveco.hiway",
     "iveco.stralis",
@@ -150,11 +144,14 @@ const VANILLA_TRUCK_IDS: &[&str] = &[
     "scania.r",
     "scania.r_2016",
     "scania.s_2016",
+    "scania.s_2024e",
     "scania.streamline",
     "volvo.fh16",
     "volvo.fh16_2012",
     "volvo.fh16_2021",
     "volvo.fh16_2024",
+    "volvo.fh_2021",
+    "volvo.fh_2024",
     "freightliner.cascadia2019",
     "freightliner.cascadia2024",
     "intnational.9900i",
@@ -183,7 +180,12 @@ const VANILLA_TRAILER_PREFIXES: &[&str] = &[
     "tirsan.",
     "kassbohrer.",
     "koegel.",
+    "kogel.",
     "schmitz.",
+    "lodeking.",
+    "prestige.",
+    "fontaine.",
+    "wabash.",
 ];
 
 fn is_vanilla_trailer(id: &str) -> bool {
@@ -336,7 +338,13 @@ fn promods_tier(name_lower: &str, pkg_lower: &str) -> Option<u8> {
         Some(1)
     } else if contains_word(&combined, &["map"]) && !contains_word(&combined, &["background"]) {
         Some(2)
-    } else if contains_word(&combined, &["model", "models"]) {
+    } else if contains_word(&combined, &["model", "models"])
+        || combined.split(|c: char| !c.is_alphanumeric()).any(|tok| {
+            tok.strip_prefix("model")
+                .map(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(false)
+        })
+    {
         Some(3)
     } else if contains_word(&combined, &["media"]) {
         Some(4)
@@ -480,11 +488,11 @@ fn get_priority_bucket(item: &ModpackItem, mod_info: Option<&ModInfo>) -> u8 {
         .map(|m| m.categories.iter().map(|c| c.to_lowercase()).collect())
         .unwrap_or_default();
 
-    if contains_word(
-        &name,
-        &["fix", "patch", "overwrite", "addon", "compat", "connector"],
-    ) {
+    if contains_word(&name, &["fix", "patch", "overwrite", "addon", "compat"]) {
         return 0;
+    }
+    if contains_word(&name, &["connector"]) {
+        return 8;
     }
     if cats.iter().any(|c| c == "ui")
         || contains_word(&name, &["ui", "hud", "waze", "navigation", "mirror"])
@@ -522,7 +530,7 @@ fn get_priority_bucket(item: &ModpackItem, mod_info: Option<&ModInfo>) -> u8 {
     if cats.iter().any(|c| c == "map")
         || contains_word(&name, &["promods", "map", "roextended", "rusmap"])
     {
-        return 8;
+        return 9;
     }
     4
 }
@@ -588,7 +596,7 @@ pub fn auto_sort_mods(
                 .map(|m| m.display_name.to_lowercase())
                 .unwrap_or_else(|| item.display_name.to_lowercase());
             let bucket = get_priority_bucket(item, info);
-            let sub = if bucket == 8 {
+            let sub = if bucket == 9 {
                 if name_lower.contains("background") && name_lower.contains("map") {
                     0
                 } else if let Some(tier) =
@@ -646,9 +654,11 @@ pub fn auto_sort_mods(
             heap.push(std::cmp::Reverse(i));
         }
     }
+    let mut included = vec![false; n];
     let mut order = Vec::with_capacity(n);
     while let Some(std::cmp::Reverse(u)) = heap.pop() {
         order.push(u);
+        included[u] = true;
         for &v in &adj[u] {
             indeg[v] -= 1;
             if indeg[v] == 0 {
@@ -658,7 +668,12 @@ pub fn auto_sort_mods(
     }
 
     if order.len() != n {
-        return sorted;
+        // Still apply topological order to acyclic nodes; append cyclic remainder in bucket order
+        for (i, &inc) in included.iter().enumerate() {
+            if !inc {
+                order.push(i);
+            }
+        }
     }
     order.into_iter().map(|i| sorted[i].clone()).collect()
 }
@@ -874,5 +889,121 @@ mod tests {
         assert!(rep3.dependency_hints[0]
             .message
             .contains("Missing base custom trailer"));
+    }
+
+    #[test]
+    fn case_insensitive_conflicts_connector_bucket_model1_and_partial_cycle_sort() {
+        // 1. Case-insensitive path conflicts + disabled excluded from missing/duplicates
+        let mut mods = HashMap::new();
+        for id in ["a", "b"] {
+            mods.insert(
+                id.into(),
+                ModInfo {
+                    package_id: id.into(),
+                    display_name: id.to_uppercase(),
+                    author: "A".into(),
+                    version: "1.0".into(),
+                    categories: vec![],
+                    compatible_versions: vec![],
+                    description: String::new(),
+                    source: ModSource::Local,
+                    workshop_id: None,
+                    workshop_url: None,
+                    file_path: format!("/{id}"),
+                    has_icon: false,
+                    archive_type: ArchiveType::Zip,
+                    size_bytes: 1,
+                    modified_at: String::new(),
+                    local_mtime_secs: 0,
+                    mp_optional: None,
+                    workshop_updated_at: None,
+                    content_fingerprint: None,
+                },
+            );
+        }
+        let mut paths = HashMap::new();
+        paths.insert("a".into(), vec!["def/world/Flare.sii".into()]);
+        paths.insert("b".into(), vec!["def/world/flare.sii".into()]);
+        let mut disabled_missing = mk_item("missing_disabled", "Missing Disabled");
+        disabled_missing.enabled = false;
+        let pack = Modpack {
+            id: "1".into(),
+            game: crate::types::GameId::Ets2,
+            name: "T".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![mk_item("a", "A"), mk_item("b", "B"), disabled_missing],
+        };
+        let rep = analyze_modpack(&pack, &mods, &paths, None);
+        assert_eq!(rep.total_file_conflicts, 1);
+        assert!(rep.missing_package_ids.is_empty());
+
+        // 2. ProMods model1/model2 recognition + connector placed right above maps (not above UI)
+        assert_eq!(
+            promods_tier("promods model 1 package", "promods-model1-v270"),
+            Some(3)
+        );
+        assert_eq!(
+            promods_tier("promods media package", "promods-media-v270"),
+            Some(4)
+        );
+        let sorted = auto_sort_mods(
+            &[
+                mk_item("pm_map", "ProMods Map Package"),
+                mk_item("conn", "ProMods RusMap Connector"),
+                mk_item("ui", "Waze Navigation HUD"),
+            ],
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let ids: Vec<&str> = sorted.iter().map(|i| i.package_id.as_str()).collect();
+        assert_eq!(ids, vec!["ui", "conn", "pm_map"]);
+
+        // 3. Cycle among 2 mods must NOT discard topological ordering of acyclic addon/base mods
+        let mut cyc_paths = HashMap::new();
+        cyc_paths.insert(
+            "cyc_a".into(),
+            vec![
+                "def/vehicle/truck/cyc.a/data.sii".into(),
+                "def/vehicle/truck/cyc.b/accessory/x.sii".into(),
+            ],
+        );
+        cyc_paths.insert(
+            "cyc_b".into(),
+            vec![
+                "def/vehicle/truck/cyc.b/data.sii".into(),
+                "def/vehicle/truck/cyc.a/accessory/y.sii".into(),
+            ],
+        );
+        cyc_paths.insert(
+            "good_base".into(),
+            vec!["def/vehicle/truck/good.t/data.sii".into()],
+        );
+        cyc_paths.insert(
+            "good_addon".into(),
+            vec!["def/vehicle/truck/good.t/accessory/pipe.sii".into()],
+        );
+        let res = auto_sort_mods(
+            &[
+                mk_item("good_base", "Good Base"),
+                mk_item("good_addon", "Good Addon"),
+                mk_item("cyc_a", "Cycle A"),
+                mk_item("cyc_b", "Cycle B"),
+            ],
+            &HashMap::new(),
+            &cyc_paths,
+        );
+        let pos_addon = res
+            .iter()
+            .position(|i| i.package_id == "good_addon")
+            .unwrap();
+        let pos_base = res
+            .iter()
+            .position(|i| i.package_id == "good_base")
+            .unwrap();
+        assert!(pos_addon < pos_base);
     }
 }

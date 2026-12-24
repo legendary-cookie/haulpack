@@ -247,7 +247,7 @@ pub fn render_load_order(
         return action;
     }
 
-    let mut drop_target_idx: Option<usize> = None;
+    let mut drop_target: Option<(usize, bool)> = None;
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let pointer_released = ui.input(|i| i.pointer.any_released());
 
@@ -636,11 +636,12 @@ pub fn render_load_order(
                 if state.dragging_idx.is_some() && !is_filtered {
                     if let Some(pos) = pointer_pos {
                         if frame_resp.response.rect.contains(pos) {
-                            drop_target_idx = Some(idx);
-                            let y = if pos.y < frame_resp.response.rect.center().y {
-                                frame_resp.response.rect.top()
-                            } else {
+                            let insert_after = pos.y >= frame_resp.response.rect.center().y;
+                            drop_target = Some((idx, insert_after));
+                            let y = if insert_after {
                                 frame_resp.response.rect.bottom()
+                            } else {
+                                frame_resp.response.rect.top()
                             };
                             ui.painter().line_segment(
                                 [
@@ -688,8 +689,19 @@ pub fn render_load_order(
     }
 
     if pointer_released {
-        if let (Some(from), Some(to)) = (state.dragging_idx, drop_target_idx) {
-            if from != to && from < items.len() && to < items.len() {
+        if let (Some(from), Some((target_idx, insert_after))) = (state.dragging_idx, drop_target) {
+            let raw_insert = if insert_after {
+                target_idx + 1
+            } else {
+                target_idx
+            };
+            let adjusted = if from < raw_insert {
+                raw_insert.saturating_sub(1)
+            } else {
+                raw_insert
+            };
+            let to = adjusted.min(items.len().saturating_sub(1));
+            if from != to && from < items.len() {
                 let mut next = items.to_vec();
                 let moved = next.remove(from);
                 next.insert(to, moved);

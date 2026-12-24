@@ -268,8 +268,10 @@ pub fn render_profiles_view(
     if profiles.is_empty() {
         card_frame().show(ui, |ui| {
             ui.label(
-                egui::RichText::new("No ETS2 profiles detected. Check your paths in Settings.")
-                    .color(TEXT_MUTED),
+                egui::RichText::new(format!(
+                    "No {game_short_name} profiles detected. Check your paths in Settings."
+                ))
+                .color(TEXT_MUTED),
             );
         });
     } else {
@@ -308,14 +310,32 @@ pub fn render_profiles_view(
                         );
                         ui.add_space(6.0);
                         if p.is_corrupted {
-                            pill_badge(ui, "Corrupted profile.sii", CRIMSON, CRIMSON_DIM, CRIMSON);
-                            ui.label(
-                                egui::RichText::new(
-                                    "Restore a backup below to recover this profile.",
-                                )
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                            );
+                            let badge_text = if p
+                                .unreadable_reason
+                                .as_deref()
+                                .map(|r| r.contains("BSII"))
+                                .unwrap_or(false)
+                            {
+                                "Binary BSII profile.sii"
+                            } else if p
+                                .unreadable_reason
+                                .as_deref()
+                                .map(|r| {
+                                    r.to_lowercase().contains("lock")
+                                        || r.to_lowercase().contains("denied")
+                                })
+                                .unwrap_or(false)
+                            {
+                                "Locked profile.sii"
+                            } else {
+                                "Corrupted profile.sii"
+                            };
+                            pill_badge(ui, badge_text, CRIMSON, CRIMSON_DIM, CRIMSON);
+                            let hint = p
+                                .unreadable_reason
+                                .as_deref()
+                                .unwrap_or("Restore a backup below to recover this profile.");
+                            ui.label(egui::RichText::new(hint).size(11.5).color(TEXT_MUTED));
                         } else if ui
                             .add(amber_button("Import Load Order as Modpack"))
                             .clicked()
@@ -526,7 +546,12 @@ pub fn render_settings_view(
                     steam_workshop_dir: opt(&draft.steam_workshop_dir),
                 };
                 match current_settings.active_game {
-                    crate::types::GameId::Ets2 => next_settings.ets2_paths = ov,
+                    crate::types::GameId::Ets2 => {
+                        next_settings.ets2_paths = ov;
+                        next_settings.ets2_docs_dir = None;
+                        next_settings.local_mod_dir = None;
+                        next_settings.steam_workshop_dir = None;
+                    }
                     crate::types::GameId::Ats => next_settings.ats_paths = ov,
                 }
                 next_settings.steam_userdata_dir = opt(&draft.steam_userdata_dir);
@@ -588,6 +613,53 @@ pub fn render_crash_log_view(
             }
         });
     });
+
+    if let Some(ref summary) = report.crash_summary {
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(CRIMSON_DIM)
+            .stroke(eframe::egui::Stroke::new(1.0_f32, CRIMSON))
+            .corner_radius(eframe::egui::CornerRadius::same(8))
+            .inner_margin(eframe::egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Latest game.crash.txt Summary")
+                        .color(CRIMSON)
+                        .strong(),
+                );
+                let mut meta_parts = Vec::new();
+                if let Some(ref ts) = summary.timestamp {
+                    meta_parts.push(format!("Time: {ts}"));
+                }
+                if let Some(ref code) = summary.exception_code {
+                    meta_parts.push(format!("Exception: {code}"));
+                }
+                if let Some(ref addr) = summary.exception_address {
+                    meta_parts.push(format!("Address: {addr}"));
+                }
+                if let Some(ref fm) = summary.fault_module {
+                    meta_parts.push(format!("Module: {fm}"));
+                }
+                if !meta_parts.is_empty() {
+                    ui.label(
+                        egui::RichText::new(meta_parts.join(" · "))
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                }
+                if !summary.mod_references.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Referenced mods: {}",
+                            summary.mod_references.join(", ")
+                        ))
+                        .size(11.5)
+                        .color(AMBER),
+                    );
+                }
+            });
+    }
 
     if !report.suspects.is_empty() {
         ui.add_space(6.0);

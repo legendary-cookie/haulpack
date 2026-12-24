@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Sense, Stroke, Vec2};
 
-use crate::ets2::downloads::DownloadCandidate;
+use crate::ets2::downloads::{scan_downloads_dir, DownloadCandidate};
 use crate::ets2::engine::{run_hash_jobs, Engine, HashJobResult};
 use crate::ets2::steam_api::{fetch_workshop_collection, fetch_workshop_metadata, WorkshopMeta};
 use crate::types::{
@@ -24,8 +24,8 @@ use crate::ui::modals::{
 use crate::ui::theme::{
     apply_theme, card_frame, pill_badge, primary_button as amber_button,
     secondary_button as subtle_button, secondary_button as teal_button, AMBER, AMBER_DIM,
-    BG_ASPHALT, BG_CARD, BG_INPUT, BG_SIDEBAR, BORDER, CRIMSON, EMERALD as TEAL, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_ASPHALT, BG_CARD, BG_INPUT, BG_SIDEBAR, BORDER, CRIMSON, CRIMSON_DIM, EMERALD as TEAL,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::views::{
     render_crash_log_view, render_library_view, render_profiles_view, render_settings_view,
@@ -76,6 +76,8 @@ pub struct HaulPackApp {
     inspect_note_draft: String,
     inspect_note_loaded_for: Option<String>,
     downloads: Vec<DownloadCandidate>,
+    downloads_rx: Option<Receiver<Vec<DownloadCandidate>>>,
+    scanning_downloads: bool,
     show_downloads: bool,
     workshop_rx: Option<Receiver<HashMap<String, WorkshopMeta>>>,
     collection_rx: Option<Receiver<CollectionResult>>,
@@ -83,6 +85,9 @@ pub struct HaulPackApp {
     paste_hash_task: Option<BackgroundHashTask>,
     paste_verify_dismissed_input: String,
     crash_log: CrashLogReport,
+    incompatible_mod_ids: HashSet<String>,
+    confirm_delete_pack_id: Option<String>,
+    last_title_game: Option<GameId>,
 
     library_state: LibraryState,
     profiles_state: ProfilesState,
@@ -132,7 +137,23 @@ impl HaulPackApp {
         let draft_name = packs.first().map(|p| p.name.clone()).unwrap_or_default();
         let conflicts = packs.first().map(|p| engine.analyze_conflicts(p));
         let crash_log = engine.analyze_crash_log();
-        let downloads = engine.scan_downloads();
+        let incompatible_mod_ids = engine.incompatible_mod_ids();
+        let downloads_rx = if screenshot_out.is_none() {
+            if let Some(dl_dir) = dirs::download_dir() {
+                let mods_snapshot = engine.mods_by_id.clone();
+                let (tx, rx) = mpsc::channel();
+                let ctx_wake = cc.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(scan_downloads_dir(&dl_dir, &mods_snapshot));
+                    ctx_wake.request_repaint();
+                });
+                Some(rx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let workshop_rx = if screenshot_out.is_none() {
             let stale = engine.collect_stale_workshop_ids();
             if stale.is_empty() {
@@ -187,7 +208,9 @@ impl HaulPackApp {
             inspect_mod_id: None,
             inspect_note_draft: String::new(),
             inspect_note_loaded_for: None,
-            downloads,
+            downloads: Vec::new(),
+            scanning_downloads: downloads_rx.is_some(),
+            downloads_rx,
             show_downloads: false,
             workshop_rx,
             collection_rx: None,
@@ -195,6 +218,9 @@ impl HaulPackApp {
             paste_hash_task: None,
             paste_verify_dismissed_input: String::new(),
             crash_log,
+            incompatible_mod_ids,
+            confirm_delete_pack_id: None,
+            last_title_game: None,
             library_state: LibraryState::default(),
             profiles_state: ProfilesState::default(),
             crash_log_state: CrashLogState::default(),
@@ -212,8 +238,41 @@ impl HaulPackApp {
         self.toast = Some((msg.into(), is_error, Instant::now()));
     }
 
-    fn refresh_all(&mut self) {
-        self.engine.refresh();
+    fn spawn_downloads_scan(&mut self, ctx: &egui::Context) {
+        if let Some(dl_dir) = dirs::download_dir() {
+            let mods_snapshot = self.engine.mods_by_id.clone();
+            let (tx, rx) = mpsc::channel();
+            let ctx_wake = ctx.clone();
+            self.scanning_downloads = true;
+            std::thread::spawn(move || {
+                let _ = tx.send(scan_downloads_dir(&dl_dir, &mods_snapshot));
+                ctx_wake.request_repaint();
+            });
+            self.downloads_rx = Some(rx);
+        } else {
+            self.scanning_downloads = false;
+        }
+    }
+
+    fn spawn_workshop_fetch(&mut self, ctx: &egui::Context) {
+        if self.screenshot_out.is_some() {
+            return;
+        }
+        let stale = self.engine.collect_stale_workshop_ids();
+        if stale.is_empty() {
+            self.workshop_rx = None;
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx_wake = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_workshop_metadata(&stale));
+            ctx_wake.request_repaint();
+        });
+        self.workshop_rx = Some(rx);
+    }
+
+    fn sync_ui_from_engine(&mut self, ctx: Option<&egui::Context>, refresh_crash_log: bool) {
         let active_game = self.engine.paths.active_game;
         self.status = self.engine.status();
         self.profiles = self.engine.profiles();
@@ -230,8 +289,13 @@ impl HaulPackApp {
             .into_iter()
             .filter(|p| p.game == active_game)
             .collect();
-        self.crash_log = self.engine.analyze_crash_log();
-        self.downloads = self.engine.scan_downloads();
+        if refresh_crash_log {
+            self.crash_log = self.engine.analyze_crash_log();
+        }
+        self.incompatible_mod_ids = self.engine.incompatible_mod_ids();
+        if let Some(c) = ctx {
+            self.spawn_downloads_scan(c);
+        }
         let sel_valid = self
             .selected_pack_id
             .as_deref()
@@ -245,7 +309,24 @@ impl HaulPackApp {
         }
         if let Some(w) = self.engine.store.take_warning() {
             self.notify(w, true);
+        } else if let Some(first_scan_warn) = self.engine.scan_warnings.first().cloned() {
+            self.notify(first_scan_warn, true);
         }
+    }
+
+    fn refresh_all(&mut self) {
+        self.engine.refresh();
+        self.sync_ui_from_engine(None, true);
+    }
+
+    fn any_modal_open(&self) -> bool {
+        self.share_modal.open
+            || self.paste_modal.open
+            || self.apply_modal.open
+            || self.add_mods_modal.open
+            || self.show_conflicts
+            || self.inspect_mod_id.is_some()
+            || self.show_downloads
     }
 
     fn select_pack(&mut self, pack_id: Option<String>, open_tab: bool) {
@@ -371,7 +452,10 @@ impl HaulPackApp {
                 .engine
                 .get_mod_icon_bytes(&m.package_id)
                 .and_then(|bytes| {
-                    let img = image::load_from_memory(&bytes).ok()?;
+                    let mut img = image::load_from_memory(&bytes).ok()?;
+                    if img.width() > 128 || img.height() > 128 {
+                        img = img.thumbnail(128, 128);
+                    }
                     let rgba = img.to_rgba8();
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
@@ -387,8 +471,9 @@ impl HaulPackApp {
     }
 
     fn handle_install_local_mods(&mut self) {
+        let game_short = self.engine.paths.active_game.short_name();
         if let Some(files) = rfd::FileDialog::new()
-            .add_filter("ETS2 Mod Archives", &["scs", "zip"])
+            .add_filter(format!("{game_short} Mod Archives"), &["scs", "zip"])
             .pick_files()
         {
             match self.engine.install_local_mods(files) {
@@ -415,7 +500,7 @@ impl HaulPackApp {
                             self.save_pack_update(pack, true);
                         }
                     }
-                    self.refresh_all();
+                    self.sync_ui_from_engine(None, false);
                     self.notify(format!("Installed {count} mod(s)"), false);
                 }
                 Err(e) => self.notify(e, true),
@@ -427,6 +512,24 @@ impl HaulPackApp {
 impl eframe::App for HaulPackApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_lazy_icons(ctx);
+
+        let cur_game = self.engine.paths.active_game;
+        if self.last_title_game != Some(cur_game) {
+            self.last_title_game = Some(cur_game);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                "HaulPack — {} Modpack & Load Order Manager",
+                cur_game.short_name()
+            )));
+        }
+
+        if let Some(ref rx) = self.downloads_rx {
+            if let Ok(cands) = rx.try_recv() {
+                self.downloads_rx = None;
+                self.scanning_downloads = false;
+                self.downloads = cands;
+                ctx.request_repaint();
+            }
+        }
 
         if let Some(ref rx) = self.workshop_rx {
             if let Ok(meta) = rx.try_recv() {
@@ -538,15 +641,21 @@ impl eframe::App for HaulPackApp {
             }
         }
 
-        // Global keyboard shortcuts
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z) && !i.modifiers.shift) {
-            self.perform_undo();
-        } else if ctx.input(|i| {
-            i.modifiers.ctrl
-                && (i.key_pressed(egui::Key::Y)
-                    || (i.modifiers.shift && i.key_pressed(egui::Key::Z)))
-        }) {
-            self.perform_redo();
+        // Global keyboard shortcuts (disabled while typing, in non-Pack tabs, or when modal is open)
+        if !ctx.wants_keyboard_input()
+            && self.active_tab == ActiveTab::Pack
+            && !self.any_modal_open()
+        {
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z) && !i.modifiers.shift)
+            {
+                self.perform_undo();
+            } else if ctx.input(|i| {
+                i.modifiers.ctrl
+                    && (i.key_pressed(egui::Key::Y)
+                        || (i.modifiers.shift && i.key_pressed(egui::Key::Z)))
+            }) {
+                self.perform_redo();
+            }
         }
 
         // Left Sidebar
@@ -610,10 +719,13 @@ impl eframe::App for HaulPackApp {
                             self.notify(e, true);
                         } else {
                             self.textures.clear();
+                            self.downloads.clear();
                             self.settings_draft.loaded = false;
                             self.apply_modal.open = false;
+                            self.confirm_delete_pack_id = None;
                             self.select_pack(None, false);
-                            self.refresh_all();
+                            self.sync_ui_from_engine(Some(ctx), true);
+                            self.spawn_workshop_fetch(ctx);
                         }
                     }
                     if ui
@@ -625,15 +737,23 @@ impl eframe::App for HaulPackApp {
                             self.notify(e, true);
                         } else {
                             self.textures.clear();
+                            self.downloads.clear();
                             self.settings_draft.loaded = false;
                             self.apply_modal.open = false;
+                            self.confirm_delete_pack_id = None;
                             self.select_pack(None, false);
-                            self.refresh_all();
+                            self.sync_ui_from_engine(Some(ctx), true);
+                            self.spawn_workshop_fetch(ctx);
                         }
                     }
                 });
                 ui.separator();
 
+                let crash_err_count = if self.crash_log.error_count > 0 {
+                    Some(self.crash_log.error_count)
+                } else {
+                    None
+                };
                 let mut nav_btn = |tab: ActiveTab,
                                    icon: Icon,
                                    label: &str,
@@ -684,6 +804,9 @@ impl eframe::App for HaulPackApp {
                         });
                     let resp = frame_resp.response.interact(Sense::click());
                     if resp.clicked() {
+                        if tab == ActiveTab::CrashLog && self.active_tab != ActiveTab::CrashLog {
+                            self.crash_log = self.engine.analyze_crash_log();
+                        }
                         self.active_tab = tab;
                     }
                     if active {
@@ -715,11 +838,7 @@ impl eframe::App for HaulPackApp {
                     ActiveTab::CrashLog,
                     Icon::Alert,
                     "Crash Log",
-                    if self.crash_log.error_count > 0 {
-                        Some(self.crash_log.error_count)
-                    } else {
-                        None
-                    },
+                    crash_err_count,
                 );
                 nav_btn(ActiveTab::Settings, Icon::Settings, "Settings", None);
 
@@ -827,45 +946,115 @@ impl eframe::App for HaulPackApp {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if icon_button(
-                                                        ui,
-                                                        Icon::Trash,
-                                                        "Delete",
-                                                        TEXT_MUTED,
-                                                        CRIMSON,
-                                                        true,
-                                                    )
-                                                    .clicked()
-                                                        && self
-                                                            .engine
-                                                            .store
-                                                            .delete_pack(&p.id)
-                                                            .unwrap_or(false)
+                                                    if self.confirm_delete_pack_id.as_deref()
+                                                        == Some(p.id.as_str())
                                                     {
-                                                        self.refresh_all();
-                                                        self.notify("Modpack deleted", false);
-                                                    }
-                                                    if icon_button(
-                                                        ui,
-                                                        Icon::Copy,
-                                                        "Duplicate",
-                                                        TEXT_MUTED,
-                                                        TEXT_PRIMARY,
-                                                        true,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        if let Ok(Some(copy)) =
-                                                            self.engine.store.duplicate_pack(&p.id)
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("Delete?")
+                                                                        .size(11.0)
+                                                                        .color(CRIMSON)
+                                                                        .strong(),
+                                                                )
+                                                                .fill(CRIMSON_DIM)
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32, CRIMSON,
+                                                                ))
+                                                                .corner_radius(CornerRadius::same(
+                                                                    6,
+                                                                )),
+                                                            )
+                                                            .clicked()
                                                         {
-                                                            let name = copy.name.clone();
-                                                            let copy_id = copy.id.clone();
-                                                            self.refresh_all();
-                                                            self.select_pack(Some(copy_id), true);
-                                                            self.notify(
-                                                                format!("Duplicated \"{name}\""),
-                                                                false,
-                                                            );
+                                                            self.confirm_delete_pack_id = None;
+                                                            match self
+                                                                .engine
+                                                                .store
+                                                                .delete_pack(&p.id)
+                                                            {
+                                                                Ok(true) => {
+                                                                    self.sync_ui_from_engine(
+                                                                        None, false,
+                                                                    );
+                                                                    self.notify(
+                                                                        "Modpack deleted",
+                                                                        false,
+                                                                    );
+                                                                }
+                                                                Ok(false) => {
+                                                                    self.notify(
+                                                                        "Modpack not found",
+                                                                        true,
+                                                                    );
+                                                                }
+                                                                Err(e) => self.notify(e, true),
+                                                            }
+                                                        }
+                                                        if icon_button(
+                                                            ui,
+                                                            Icon::Close,
+                                                            "Cancel",
+                                                            TEXT_MUTED,
+                                                            TEXT_PRIMARY,
+                                                            true,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.confirm_delete_pack_id = None;
+                                                        }
+                                                    } else {
+                                                        if icon_button(
+                                                            ui,
+                                                            Icon::Trash,
+                                                            "Delete",
+                                                            TEXT_MUTED,
+                                                            CRIMSON,
+                                                            true,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.confirm_delete_pack_id =
+                                                                Some(p.id.clone());
+                                                        }
+                                                        if icon_button(
+                                                            ui,
+                                                            Icon::Copy,
+                                                            "Duplicate",
+                                                            TEXT_MUTED,
+                                                            TEXT_PRIMARY,
+                                                            true,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            match self
+                                                                .engine
+                                                                .store
+                                                                .duplicate_pack(&p.id)
+                                                            {
+                                                                Ok(Some(copy)) => {
+                                                                    let name = copy.name.clone();
+                                                                    let copy_id = copy.id.clone();
+                                                                    self.sync_ui_from_engine(
+                                                                        None, false,
+                                                                    );
+                                                                    self.select_pack(
+                                                                        Some(copy_id),
+                                                                        true,
+                                                                    );
+                                                                    self.notify(
+                                                                        format!(
+                                                                            "Duplicated \"{name}\""
+                                                                        ),
+                                                                        false,
+                                                                    );
+                                                                }
+                                                                Ok(None) => self.notify(
+                                                                    "Modpack not found",
+                                                                    true,
+                                                                ),
+                                                                Err(e) => self.notify(e, true),
+                                                            }
                                                         }
                                                     }
                                                 },
@@ -884,18 +1073,31 @@ impl eframe::App for HaulPackApp {
                     .fill(BG_ASPHALT)
                     .inner_margin(Margin::same(20)),
             )
-            .show(ctx, |ui| match self.active_tab {
+            .show(ctx, |ui| {
+                if let Some(corrupt_msg) = self.engine.store.corrupt_warning() {
+                    egui::Frame::NONE
+                        .fill(CRIMSON_DIM)
+                        .stroke(Stroke::new(1.0_f32, CRIMSON))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(corrupt_msg)
+                                    .size(12.0)
+                                    .color(CRIMSON)
+                                    .strong(),
+                            );
+                        });
+                    ui.add_space(8.0);
+                }
+                match self.active_tab {
                 ActiveTab::Library => {
                     let active_pack_snap = self.active_pack().cloned();
                     let active_ids: HashSet<String> = active_pack_snap
                         .as_ref()
                         .map(|p| p.items.iter().map(|i| i.package_id.clone()).collect())
                         .unwrap_or_default();
-                    let incompat_ids: HashSet<String> = self
-                        .conflicts
-                        .as_ref()
-                        .map(|c| c.incompatible_package_ids.iter().cloned().collect())
-                        .unwrap_or_default();
+                    let incompat_ids = &self.incompatible_mod_ids;
                     if let Some(act) = render_library_view(
                         ui,
                         &mut self.library_state,
@@ -903,18 +1105,19 @@ impl eframe::App for HaulPackApp {
                         &self.textures,
                         active_pack_snap.is_some(),
                         &active_ids,
-                        &incompat_ids,
+                        incompat_ids,
                         self.downloads.len(),
                         self.engine.paths.active_game.short_name(),
                     ) {
                         match act {
                             ViewAction::InstallLocalMods => self.handle_install_local_mods(),
                             ViewAction::OpenDownloads => {
-                                self.downloads = self.engine.scan_downloads();
+                                self.spawn_downloads_scan(ctx);
                                 self.show_downloads = true;
                             }
                             ViewAction::RescanMods => {
-                                self.refresh_all();
+                                self.engine.refresh();
+                                self.sync_ui_from_engine(Some(ctx), true);
                                 self.notify("Rescanned mods", false);
                             }
                             ViewAction::OpenModsFolder => {
@@ -1033,7 +1236,9 @@ impl eframe::App for HaulPackApp {
                     {
                         match self.engine.save_settings(next) {
                             Ok(_) => {
-                                self.refresh_all();
+                                self.downloads.clear();
+                                self.sync_ui_from_engine(Some(ctx), true);
+                                self.spawn_workshop_fetch(ctx);
                                 self.notify("Settings saved & rescanned", false);
                             }
                             Err(e) => self.notify(e, true),
@@ -1082,7 +1287,7 @@ impl eframe::App for HaulPackApp {
                                     if ui.add(subtle_button("+ New Blank Modpack")).clicked() {
                                         let name = format!("Modpack {}", self.packs.len() + 1);
                                         let target = self.profiles.first().map(|p| p.id.clone());
-                                        if let Ok(created) = self.engine.store.create_pack(
+                                        match self.engine.store.create_pack(
                                             self.engine.paths.active_game,
                                             name,
                                             String::new(),
@@ -1090,9 +1295,12 @@ impl eframe::App for HaulPackApp {
                                             target,
                                             Vec::new(),
                                         ) {
-                                            let cid = created.id.clone();
-                                            self.refresh_all();
-                                            self.select_pack(Some(cid), true);
+                                            Ok(created) => {
+                                                let cid = created.id.clone();
+                                                self.sync_ui_from_engine(None, false);
+                                                self.select_pack(Some(cid), true);
+                                            }
+                                            Err(e) => self.notify(e, true),
                                         }
                                     }
                                     if ui.add(teal_button("Paste Load Order")).clicked() {
@@ -1340,7 +1548,7 @@ impl eframe::App for HaulPackApp {
                                 )))
                                 .clicked()
                         {
-                            self.downloads = self.engine.scan_downloads();
+                            self.spawn_downloads_scan(ctx);
                             self.show_downloads = true;
                         }
 
@@ -1404,6 +1612,7 @@ impl eframe::App for HaulPackApp {
                         }
                     }
                 }
+                }
             });
 
         // Modals
@@ -1443,10 +1652,13 @@ impl eframe::App for HaulPackApp {
                         self.notify(e, true);
                     } else {
                         self.textures.clear();
+                        self.downloads.clear();
                         self.settings_draft.loaded = false;
                         self.apply_modal.open = false;
+                        self.confirm_delete_pack_id = None;
                         self.select_pack(None, false);
-                        self.refresh_all();
+                        self.sync_ui_from_engine(Some(ctx), true);
+                        self.spawn_workshop_fetch(ctx);
                         self.paste_modal.last_parsed_input.clear();
                         self.notify(format!("Switched to {}", target_game.short_name()), false);
                     }
@@ -1508,11 +1720,12 @@ impl eframe::App for HaulPackApp {
                     }
                 }
                 ModalAction::FetchWorkshopCollection(col_id) => {
+                    let expected_game = self.engine.paths.active_game;
                     let (tx, rx) = mpsc::channel();
                     let ctx_wake = ctx.clone();
                     self.collection_rx = Some(rx);
                     std::thread::spawn(move || {
-                        let _ = tx.send(fetch_workshop_collection(&col_id));
+                        let _ = tx.send(fetch_workshop_collection(&col_id, expected_game));
                         ctx_wake.request_repaint();
                     });
                 }
@@ -1588,33 +1801,47 @@ impl eframe::App for HaulPackApp {
             }
         }
 
-        if let Some(ModalAction::ApplyConfirmed {
-            profile_id,
-            pack_id,
-        }) = render_apply_modal(
+        match render_apply_modal(
             ctx,
             &mut self.apply_modal,
             self.engine.paths.active_game.short_name(),
         ) {
-            if self.apply_modal.game != self.engine.paths.active_game {
-                self.notify("Active game changed; please re-open Apply.", true);
-            } else if let Some(pack) = self
-                .apply_modal
-                .pack_snapshot
-                .take()
-                .or_else(|| self.engine.store.get_pack(&pack_id))
-            {
-                match self.engine.apply_profile(&profile_id, &pack, false) {
-                    Ok(res) => {
-                        self.refresh_all();
-                        self.notify(
-                            format!("Applied {} active mods. Backup saved.", res.active_count),
-                            false,
-                        );
+            Some(ModalAction::RecheckApplyStatus) => {
+                if let Some(pack) = self.apply_modal.pack_snapshot.clone() {
+                    if let Ok(diff) = self
+                        .engine
+                        .diff_profile(&self.apply_modal.profile_id, &pack)
+                    {
+                        self.status.ets2_running = diff.ets2_running;
+                        self.apply_modal.diff = Some(diff);
                     }
-                    Err(e) => self.notify(e, true),
                 }
             }
+            Some(ModalAction::ApplyConfirmed {
+                profile_id,
+                pack_id,
+            }) => {
+                if self.apply_modal.game != self.engine.paths.active_game {
+                    self.notify("Active game changed; please re-open Apply.", true);
+                } else if let Some(pack) = self
+                    .apply_modal
+                    .pack_snapshot
+                    .take()
+                    .or_else(|| self.engine.store.get_pack(&pack_id))
+                {
+                    match self.engine.apply_profile(&profile_id, &pack, false) {
+                        Ok(res) => {
+                            self.sync_ui_from_engine(None, true);
+                            self.notify(
+                                format!("Applied {} active mods. Backup saved.", res.active_count),
+                                false,
+                            );
+                        }
+                        Err(e) => self.notify(e, true),
+                    }
+                }
+            }
+            _ => {}
         }
 
         if let Some(ModalAction::FixSuggestedOrder) = render_conflict_modal(
@@ -1680,27 +1907,23 @@ impl eframe::App for HaulPackApp {
                         self.notify("Saved mod note", false);
                     }
                 }
-                ModalAction::FetchWorkshopCollection(col_id) => {
-                    let (tx, rx) = mpsc::channel();
-                    let ctx_wake = ctx.clone();
-                    self.collection_rx = Some(rx);
-                    std::thread::spawn(move || {
-                        let _ = tx.send(fetch_workshop_collection(&col_id));
-                        ctx_wake.request_repaint();
-                    });
-                }
                 _ => {}
             }
         }
 
-        if let Some(act) = render_downloads_modal(ctx, &mut self.show_downloads, &self.downloads) {
+        if let Some(act) = render_downloads_modal(
+            ctx,
+            &mut self.show_downloads,
+            &self.downloads,
+            self.scanning_downloads,
+        ) {
             match act {
                 ModalAction::InstallDownload(idx) => {
                     if let Some(cand) = self.downloads.get(idx).cloned() {
                         match self.engine.install_download(&cand) {
                             Ok(installed) => {
                                 let count = installed.len();
-                                self.refresh_all();
+                                self.sync_ui_from_engine(Some(ctx), false);
                                 self.notify(
                                     format!("Installed/updated {count} mod(s) from Downloads"),
                                     false,
@@ -1720,7 +1943,7 @@ impl eframe::App for HaulPackApp {
                             Err(e) => errors.push(format!("{}: {e}", cand.file_name)),
                         }
                     }
-                    self.refresh_all();
+                    self.sync_ui_from_engine(Some(ctx), false);
                     if errors.is_empty() {
                         self.notify(
                             format!("Installed/updated {total} mod(s) from Downloads"),
@@ -1736,15 +1959,6 @@ impl eframe::App for HaulPackApp {
                             true,
                         );
                     }
-                }
-                ModalAction::FetchWorkshopCollection(col_id) => {
-                    let (tx, rx) = mpsc::channel();
-                    let ctx_wake = ctx.clone();
-                    self.collection_rx = Some(rx);
-                    std::thread::spawn(move || {
-                        let _ = tx.send(fetch_workshop_collection(&col_id));
-                        ctx_wake.request_repaint();
-                    });
                 }
                 _ => {}
             }
@@ -1786,15 +2000,6 @@ impl eframe::App for HaulPackApp {
                     }
                 }
                 ModalAction::InstallLocalMods => self.handle_install_local_mods(),
-                ModalAction::FetchWorkshopCollection(col_id) => {
-                    let (tx, rx) = mpsc::channel();
-                    let ctx_wake = ctx.clone();
-                    self.collection_rx = Some(rx);
-                    std::thread::spawn(move || {
-                        let _ = tx.send(fetch_workshop_collection(&col_id));
-                        ctx_wake.request_repaint();
-                    });
-                }
                 _ => {}
             }
         }
@@ -1870,7 +2075,7 @@ impl eframe::App for HaulPackApp {
                         }
                         self.save_pack_update(pack, true);
                     }
-                    self.refresh_all();
+                    self.sync_ui_from_engine(None, false);
                     self.notify(format!("Installed {count} dropped mod(s)"), false);
                 }
                 Err(e) => self.notify(e, true),

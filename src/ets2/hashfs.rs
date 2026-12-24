@@ -13,6 +13,8 @@ use uuid::Uuid;
 pub struct CachedSha256 {
     pub mtime_secs: u64,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub paths_hash: u64,
     pub hash: String,
 }
 
@@ -302,16 +304,48 @@ pub fn compute_full_file_fingerprint(path: &Path) -> Option<String> {
     Some(format_sha256_hex(&hasher.finalize()))
 }
 
-/// Streaming full-directory SHA-256 hash over sorted relative paths and full file contents.
-pub fn compute_full_dir_fingerprint(dir_path: &Path, internal_paths: &[String]) -> Option<String> {
-    let mut sorted: Vec<&str> = internal_paths.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
+/// Uncapped recursive directory listing returning sorted relative paths using `/`.
+pub fn walk_dir_all_sorted(dir_path: &Path) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut stack = vec![String::new()];
+    while let Some(rel) = stack.pop() {
+        let abs = if rel.is_empty() {
+            dir_path.to_path_buf()
+        } else {
+            dir_path.join(&rel)
+        };
+        let Ok(entries) = std::fs::read_dir(&abs) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if let Ok(ft) = ent.file_type() {
+                if ft.is_dir() {
+                    stack.push(child_rel);
+                } else if ft.is_file() {
+                    results.push(child_rel);
+                }
+            }
+        }
+    }
+    results.sort_unstable();
+    results
+}
+
+/// Streaming full-directory SHA-256 hash over ALL sorted relative paths and full file contents.
+pub fn compute_full_dir_fingerprint(dir_path: &Path) -> Option<String> {
+    let sorted = walk_dir_all_sorted(dir_path);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65_536];
     for rel in sorted {
         hasher.update(rel.as_bytes());
         hasher.update([0u8]);
-        let full = dir_path.join(rel);
+        let full = dir_path.join(&rel);
         let mut f = File::open(&full).ok()?;
         let len = f.metadata().ok()?.len();
         hasher.update(len.to_le_bytes());
@@ -337,6 +371,7 @@ struct HashFsEntry {
 
 pub struct HashFsArchive {
     file: File,
+    file_len: u64,
     version: u16,
     salt: u16,
     entries: HashMap<u64, HashFsEntry>,
@@ -370,13 +405,18 @@ impl HashFsArchive {
         match version {
             1 => {
                 let entry_count = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
-                let start_offset = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as u64;
+                let start_u64 = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+                let start_u32 = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as u64;
                 let table_bytes = (entry_count as u64).saturating_mul(32);
-                if table_bytes > MAX_TABLE_BYTES
-                    || start_offset.saturating_add(table_bytes) > file_len
-                {
+                let start_offset = if table_bytes > MAX_TABLE_BYTES {
                     return Err("HashFS v1 entry table out of bounds".into());
-                }
+                } else if start_u64.saturating_add(table_bytes) <= file_len {
+                    start_u64
+                } else if start_u32.saturating_add(table_bytes) <= file_len {
+                    start_u32
+                } else {
+                    return Err("HashFS v1 entry table out of bounds".into());
+                };
                 file.seek(SeekFrom::Start(start_offset))
                     .map_err(|e| e.to_string())?;
                 let mut raw = vec![0u8; table_bytes as usize];
@@ -493,6 +533,7 @@ impl HashFsArchive {
 
         Ok(Self {
             file,
+            file_len,
             version,
             salt,
             entries,
@@ -506,7 +547,13 @@ impl HashFsArchive {
 
     fn read_entry_by_hash(&mut self, hash: u64, max_bytes: usize) -> Option<Vec<u8>> {
         let ent = self.entries.get(&hash)?.clone();
-        if ent.csize == 0 || ent.csize > (max_bytes as u64).saturating_mul(4).max(8 * 1024 * 1024) {
+        if ent.csize == 0 {
+            return Some(Vec::new());
+        }
+        if ent.csize > (max_bytes as u64).saturating_mul(4).max(8 * 1024 * 1024) {
+            return None;
+        }
+        if ent.offset.saturating_add(ent.csize) > self.file_len {
             return None;
         }
         self.file.seek(SeekFrom::Start(ent.offset)).ok()?;
@@ -808,6 +855,89 @@ mod tests {
         data[100_000] ^= 0xFF;
         std::fs::write(&p, &data).unwrap();
         let fp2 = compute_full_file_fingerprint(&p).unwrap();
+        assert_ne!(fp1, fp2);
+    }
+
+    #[test]
+    fn hashfs_v1_handles_zero_byte_entry_and_rejects_oob_csize_without_alloc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scs_path = tmp.path().join("edge_v1.scs");
+
+        let mut buf = vec![0u8; 32 + 64];
+        buf[0..4].copy_from_slice(b"SCS#");
+        buf[4..6].copy_from_slice(&1u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+        buf[8..12].copy_from_slice(b"CITY");
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+        buf[16..24].copy_from_slice(&32u64.to_le_bytes());
+
+        // Entry 0: valid 0-byte file
+        let e0 = 32;
+        buf[e0..e0 + 8].copy_from_slice(&cityhash64(b"empty.txt").to_le_bytes());
+        buf[e0 + 8..e0 + 16].copy_from_slice(&96u64.to_le_bytes());
+        buf[e0 + 16..e0 + 20].copy_from_slice(&0u32.to_le_bytes());
+        buf[e0 + 24..e0 + 28].copy_from_slice(&0u32.to_le_bytes());
+        buf[e0 + 28..e0 + 32].copy_from_slice(&0u32.to_le_bytes());
+
+        // Entry 1: bogus out-of-bounds csize (5 MiB on a 96-byte file)
+        let e1 = 64;
+        buf[e1..e1 + 8].copy_from_slice(&cityhash64(b"oob.bin").to_le_bytes());
+        buf[e1 + 8..e1 + 16].copy_from_slice(&96u64.to_le_bytes());
+        buf[e1 + 16..e1 + 20].copy_from_slice(&0u32.to_le_bytes());
+        buf[e1 + 24..e1 + 28].copy_from_slice(&(5_000_000u32).to_le_bytes());
+        buf[e1 + 28..e1 + 32].copy_from_slice(&(5_000_000u32).to_le_bytes());
+
+        std::fs::write(&scs_path, &buf).unwrap();
+        let mut arc = HashFsArchive::open(&scs_path).unwrap();
+        assert_eq!(arc.read_entry("empty.txt", 1024), Some(Vec::new()));
+        assert_eq!(arc.read_entry("oob.bin", 10 * 1024 * 1024), None);
+    }
+
+    #[test]
+    fn hashfs_v1_falls_back_to_u32_start_offset_on_nonzero_padding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scs_path = tmp.path().join("pad_v1.scs");
+
+        let payload = b"hello_pad";
+        let mut buf = vec![0u8; 32 + 32];
+        buf[0..4].copy_from_slice(b"SCS#");
+        buf[4..6].copy_from_slice(&1u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+        buf[8..12].copy_from_slice(b"CITY");
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+        // Valid u32 offset (32) in bytes 16..20, non-zero packer junk in bytes 20..24
+        buf[16..20].copy_from_slice(&32u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0xDEADBEEFu32.to_le_bytes());
+
+        let off = buf.len() as u64;
+        buf.extend_from_slice(payload);
+
+        buf[32..40].copy_from_slice(&cityhash64(b"hi.txt").to_le_bytes());
+        buf[40..48].copy_from_slice(&off.to_le_bytes());
+        buf[48..52].copy_from_slice(&0u32.to_le_bytes());
+        buf[56..60].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf[60..64].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        std::fs::write(&scs_path, &buf).unwrap();
+        let mut arc = HashFsArchive::open(&scs_path).unwrap();
+        assert_eq!(arc.read_entry("hi.txt", 1024), Some(payload.to_vec()));
+    }
+
+    #[test]
+    fn full_dir_fingerprint_is_uncapped_and_order_independent() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..50 {
+            std::fs::write(
+                tmp.path().join(format!("f_{i:03}.txt")),
+                format!("data_{i}"),
+            )
+            .unwrap();
+        }
+        let paths = walk_dir_all_sorted(tmp.path());
+        assert_eq!(paths.len(), 50);
+        let fp1 = compute_full_dir_fingerprint(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join("f_049.txt"), "data_49_changed").unwrap();
+        let fp2 = compute_full_dir_fingerprint(tmp.path()).unwrap();
         assert_ne!(fp1, fp2);
     }
 

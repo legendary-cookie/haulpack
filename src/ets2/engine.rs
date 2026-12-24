@@ -1,8 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 use uuid::Uuid;
 
@@ -14,16 +18,16 @@ use crate::ets2::discovery::{
 };
 use crate::ets2::downloads::{
     check_duplicate_destinations, commit_staged_files, install_download_candidate,
-    scan_downloads_dir, DownloadCandidate,
+    DownloadCandidate,
 };
 use crate::ets2::hashfs::{
     compute_full_dir_fingerprint, compute_full_file_fingerprint, load_sha256_cache,
     save_sha256_cache, CachedSha256,
 };
-use crate::ets2::mod_scanner::{get_mod_icon_bytes, scan_all_mods, CachedMod};
+use crate::ets2::mod_scanner::{dir_stats, get_mod_icon_bytes, scan_all_mods, CachedMod};
 use crate::ets2::share_codec::{export_readable_text, export_share_code, parse_shared_load_order};
 use crate::ets2::sii_crypto::decrypt_sii_bytes;
-use crate::ets2::sii_parser::rewrite_profile_active_mods;
+use crate::ets2::sii_parser::{rewrite_profile_active_mods, version_pattern_matches};
 use crate::ets2::steam_api::{load_cache, now_unix_secs, save_cache, WorkshopMeta};
 use crate::store::PackStore;
 use crate::types::{
@@ -39,10 +43,29 @@ pub struct HashJob {
     pub is_dir: bool,
     pub mtime_secs: u64,
     pub size_bytes: u64,
-    pub internal_paths: Vec<String>,
+    pub paths_hash: u64,
 }
 
-pub type HashJobResult = HashMap<String, (String, u64, u64, String)>;
+pub type HashJobResult = HashMap<String, (String, u64, u64, u64, String)>;
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    {
+        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        f.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
 
 pub fn run_hash_jobs(
     jobs: &[HashJob],
@@ -56,14 +79,20 @@ pub fn run_hash_jobs(
         }
         let p = Path::new(&job.file_path);
         let fp = if job.is_dir {
-            compute_full_dir_fingerprint(p, &job.internal_paths)
+            compute_full_dir_fingerprint(p)
         } else {
             compute_full_file_fingerprint(p)
         };
         if let Some(hash) = fp {
             out.insert(
                 job.package_id.clone(),
-                (job.file_path.clone(), job.mtime_secs, job.size_bytes, hash),
+                (
+                    job.file_path.clone(),
+                    job.mtime_secs,
+                    job.size_bytes,
+                    job.paths_hash,
+                    hash,
+                ),
             );
         }
         if let Some(p_cnt) = progress {
@@ -92,6 +121,7 @@ pub struct Engine {
     pub mods_by_id: HashMap<String, ModInfo>,
     pub internal_paths_by_pkg: HashMap<String, Vec<String>>,
     pub scan_cache: HashMap<String, CachedMod>,
+    pub scan_warnings: Vec<String>,
 }
 
 impl Engine {
@@ -109,7 +139,7 @@ impl Engine {
             }
         }
         let mut scan_cache = HashMap::new();
-        let (mut mods, internal_paths_by_pkg) =
+        let (mut mods, internal_paths_by_pkg, scan_warnings) =
             scan_all_mods(&paths, &known_titles, &mut scan_cache);
         let sha_cache = load_sha256_cache(&store.data_dir);
         for m in &mut mods {
@@ -120,12 +150,16 @@ impl Engine {
                     }
                 }
             }
-            if m.archive_type != crate::types::ArchiveType::Directory {
-                if let Some(cached) = sha_cache.get(&m.file_path) {
-                    if cached.mtime_secs == m.local_mtime_secs && cached.size_bytes == m.size_bytes
-                    {
-                        m.content_fingerprint = Some(cached.hash.clone());
-                    }
+            if let Some(cached) = sha_cache.get(&m.file_path) {
+                let paths_hash = scan_cache
+                    .get(&m.file_path)
+                    .map(|c| c.paths_hash)
+                    .unwrap_or(0);
+                if cached.mtime_secs == m.local_mtime_secs
+                    && cached.size_bytes == m.size_bytes
+                    && cached.paths_hash == paths_hash
+                {
+                    m.content_fingerprint = Some(cached.hash.clone());
                 }
             }
         }
@@ -140,6 +174,7 @@ impl Engine {
             mods_by_id,
             internal_paths_by_pkg,
             scan_cache,
+            scan_warnings,
         }
     }
 
@@ -154,6 +189,7 @@ impl Engine {
             mods_by_id: HashMap::new(),
             internal_paths_by_pkg: HashMap::new(),
             scan_cache: HashMap::new(),
+            scan_warnings: Vec::new(),
         }
     }
 
@@ -169,7 +205,7 @@ impl Engine {
                     .or_insert_with(|| meta.title.clone());
             }
         }
-        let (mut mods, internal_paths_by_pkg) =
+        let (mut mods, internal_paths_by_pkg, scan_warnings) =
             scan_all_mods(&self.paths, &known_titles, &mut self.scan_cache);
         let sha_cache = load_sha256_cache(&self.store.data_dir);
         for m in &mut mods {
@@ -180,12 +216,17 @@ impl Engine {
                     }
                 }
             }
-            if m.archive_type != crate::types::ArchiveType::Directory {
-                if let Some(cached) = sha_cache.get(&m.file_path) {
-                    if cached.mtime_secs == m.local_mtime_secs && cached.size_bytes == m.size_bytes
-                    {
-                        m.content_fingerprint = Some(cached.hash.clone());
-                    }
+            if let Some(cached) = sha_cache.get(&m.file_path) {
+                let paths_hash = self
+                    .scan_cache
+                    .get(&m.file_path)
+                    .map(|c| c.paths_hash)
+                    .unwrap_or(0);
+                if cached.mtime_secs == m.local_mtime_secs
+                    && cached.size_bytes == m.size_bytes
+                    && cached.paths_hash == paths_hash
+                {
+                    m.content_fingerprint = Some(cached.hash.clone());
                 }
             }
         }
@@ -195,6 +236,24 @@ impl Engine {
             .collect();
         self.mods = mods;
         self.internal_paths_by_pkg = internal_paths_by_pkg;
+        self.scan_warnings = scan_warnings;
+    }
+
+    pub fn incompatible_mod_ids(&self) -> HashSet<String> {
+        let Some(ref gv) = self.paths.ets2_version else {
+            return HashSet::new();
+        };
+        self.mods
+            .iter()
+            .filter(|m| {
+                !m.compatible_versions.is_empty()
+                    && !m
+                        .compatible_versions
+                        .iter()
+                        .any(|pat| version_pattern_matches(pat, gv))
+            })
+            .map(|m| m.package_id.clone())
+            .collect()
     }
 
     pub fn collect_stale_workshop_ids(&self) -> Vec<String> {
@@ -250,13 +309,6 @@ impl Engine {
             .iter()
             .map(|m| (m.package_id.clone(), m.clone()))
             .collect();
-    }
-
-    pub fn scan_downloads(&self) -> Vec<DownloadCandidate> {
-        let Some(dl_dir) = dirs::download_dir() else {
-            return Vec::new();
-        };
-        scan_downloads_dir(&dl_dir, &self.mods_by_id)
     }
 
     pub fn install_download(&mut self, cand: &DownloadCandidate) -> Result<Vec<ModInfo>, String> {
@@ -591,9 +643,7 @@ impl Engine {
 
         // ETS2/ATS natively loads plaintext SiiNunit profile.sii files.
         let rewritten = rewrite_profile_active_mods(&dec.text, &enabled_mods)?;
-        let tmp = sii_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        fs::write(&tmp, rewritten).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, sii_path).map_err(|e| e.to_string())?;
+        write_bytes_atomic(sii_path, rewritten.as_bytes())?;
 
         Ok(ApplyProfileResult {
             applied: true,
@@ -613,7 +663,7 @@ impl Engine {
         }
 
         let backup_game = backup.game.unwrap_or(GameId::Ets2);
-        if backup.game.is_some() && backup_game != self.paths.active_game {
+        if backup_game != self.paths.active_game {
             return Err(format!(
                 "This backup belongs to {}. Switch to {} in the sidebar before restoring.",
                 backup_game.short_name(),
@@ -667,9 +717,7 @@ impl Engine {
                 .map_err(|e| format!("Pre-restore safety backup failed (restore aborted): {e}"))?;
         }
 
-        let tmp = target_sii_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &target_sii_path).map_err(|e| e.to_string())?;
+        write_bytes_atomic(&target_sii_path, &raw)?;
         Ok(())
     }
 
@@ -689,11 +737,15 @@ impl Engine {
     }
 
     pub fn export_share(&self, pack: &Modpack) -> Result<ShareExportResult, String> {
+        let mut effective_pack = pack.clone();
+        if effective_pack.game_version.is_none() {
+            effective_pack.game_version = self.paths.ets2_version.clone();
+        }
         Ok(ShareExportResult {
-            share_code: export_share_code(pack, &self.mods_by_id)?,
-            text_list: export_readable_text(pack, &self.mods_by_id, false),
-            text_list_with_links: export_readable_text(pack, &self.mods_by_id, true),
-            json: serde_json::to_string_pretty(pack).map_err(|e| e.to_string())?,
+            share_code: export_share_code(&effective_pack, &self.mods_by_id)?,
+            text_list: export_readable_text(&effective_pack, &self.mods_by_id, false),
+            text_list_with_links: export_readable_text(&effective_pack, &self.mods_by_id, true),
+            json: serde_json::to_string_pretty(&effective_pack).map_err(|e| e.to_string())?,
         })
     }
 
@@ -713,8 +765,16 @@ impl Engine {
                 continue;
             };
             let is_dir = m.archive_type == crate::types::ArchiveType::Directory;
-            let (live_mtime, live_size) = if !is_dir {
-                fs::metadata(&m.file_path)
+            let cached_paths_hash = self
+                .scan_cache
+                .get(&m.file_path)
+                .map(|c| c.paths_hash)
+                .unwrap_or(0);
+            let (live_mtime, live_size, live_paths_hash) = if is_dir {
+                let (mt, sz, _, ph, _) = dir_stats(Path::new(&m.file_path));
+                (mt, sz, ph)
+            } else {
+                let (mt, sz) = fs::metadata(&m.file_path)
                     .map(|meta| {
                         let mt = meta
                             .modified()
@@ -724,18 +784,18 @@ impl Engine {
                             .unwrap_or(0);
                         (mt, meta.len())
                     })
-                    .unwrap_or((m.local_mtime_secs, m.size_bytes))
-            } else {
-                (m.local_mtime_secs, m.size_bytes)
+                    .unwrap_or((m.local_mtime_secs, m.size_bytes));
+                (mt, sz, 0)
             };
-            let file_changed =
-                !is_dir && (live_mtime != m.local_mtime_secs || live_size != m.size_bytes);
+            let changed = live_mtime != m.local_mtime_secs
+                || live_size != m.size_bytes
+                || live_paths_hash != cached_paths_hash;
             let has_full = m
                 .content_fingerprint
                 .as_deref()
                 .map(|f| f.starts_with("sha256:"))
                 .unwrap_or(false);
-            if has_full && !file_changed && !is_dir {
+            if has_full && !changed {
                 continue;
             }
             jobs.push(HashJob {
@@ -744,52 +804,43 @@ impl Engine {
                 is_dir,
                 mtime_secs: live_mtime,
                 size_bytes: live_size,
-                internal_paths: self
-                    .internal_paths_by_pkg
-                    .get(&m.package_id)
-                    .cloned()
-                    .unwrap_or_default(),
+                paths_hash: live_paths_hash,
             });
         }
         jobs
     }
 
-    pub fn apply_computed_hashes(&mut self, computed: HashMap<String, (String, u64, u64, String)>) {
+    pub fn apply_computed_hashes(&mut self, computed: HashJobResult) {
         if computed.is_empty() {
             return;
         }
         let mut sha_cache = load_sha256_cache(&self.store.data_dir);
-        for (pkg_id, (file_path, mtime_secs, size_bytes, hash)) in &computed {
-            let is_dir = self
-                .mods_by_id
-                .get(pkg_id)
-                .map(|m| m.archive_type == crate::types::ArchiveType::Directory)
-                .unwrap_or(false);
-            if !is_dir {
-                sha_cache.insert(
-                    file_path.clone(),
-                    CachedSha256 {
-                        mtime_secs: *mtime_secs,
-                        size_bytes: *size_bytes,
-                        hash: hash.clone(),
-                    },
-                );
+        for (pkg_id, (file_path, mtime_secs, size_bytes, paths_hash, hash)) in &computed {
+            sha_cache.insert(
+                file_path.clone(),
+                CachedSha256 {
+                    mtime_secs: *mtime_secs,
+                    size_bytes: *size_bytes,
+                    paths_hash: *paths_hash,
+                    hash: hash.clone(),
+                },
+            );
+            if let Some(sc) = self.scan_cache.get_mut(file_path) {
+                sc.mtime_secs = *mtime_secs;
+                sc.size_bytes = *size_bytes;
+                sc.paths_hash = *paths_hash;
             }
             if let Some(m) = self.mods_by_id.get_mut(pkg_id) {
                 m.content_fingerprint = Some(hash.clone());
-                if !is_dir {
-                    m.local_mtime_secs = *mtime_secs;
-                    m.size_bytes = *size_bytes;
-                }
+                m.local_mtime_secs = *mtime_secs;
+                m.size_bytes = *size_bytes;
             }
         }
         for m in &mut self.mods {
-            if let Some((_, mtime_secs, size_bytes, hash)) = computed.get(&m.package_id) {
+            if let Some((_, mtime_secs, size_bytes, _, hash)) = computed.get(&m.package_id) {
                 m.content_fingerprint = Some(hash.clone());
-                if m.archive_type != crate::types::ArchiveType::Directory {
-                    m.local_mtime_secs = *mtime_secs;
-                    m.size_bytes = *size_bytes;
-                }
+                m.local_mtime_secs = *mtime_secs;
+                m.size_bytes = *size_bytes;
             }
         }
         let _ = save_sha256_cache(&self.store.data_dir, &sha_cache);
@@ -891,8 +942,9 @@ impl Engine {
         }
         #[cfg(windows)]
         {
+            let escaped = file_path.replace('/', "\\").replace('"', "");
             hidden_command("explorer.exe")
-                .arg(format!("/select,{file_path}"))
+                .raw_arg(format!("/select,\"{escaped}\""))
                 .spawn()
                 .map_err(|e| e.to_string())?;
         }
@@ -964,6 +1016,7 @@ mod tests {
             mods_by_id: HashMap::new(),
             internal_paths_by_pkg: HashMap::new(),
             scan_cache: HashMap::new(),
+            scan_warnings: Vec::new(),
         };
 
         // 1. ETS2 pack cannot apply to ATS profile
@@ -1036,7 +1089,8 @@ mod tests {
         store.save_settings(settings.clone()).unwrap();
         let paths = discover_ets2_paths(&settings);
         let mut scan_cache = HashMap::new();
-        let (mods, internal_paths_by_pkg) = scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
         let mods_by_id = mods
             .iter()
             .map(|m| (m.package_id.clone(), m.clone()))
@@ -1048,6 +1102,7 @@ mod tests {
             mods_by_id,
             internal_paths_by_pkg,
             scan_cache,
+            scan_warnings,
         };
 
         let pack = Modpack {
@@ -1125,7 +1180,7 @@ mod tests {
             store.save_settings(settings.clone()).unwrap();
             let paths = discover_ets2_paths(&settings);
             let mut scan_cache = HashMap::new();
-            let (mods, internal_paths_by_pkg) =
+            let (mods, internal_paths_by_pkg, scan_warnings) =
                 scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
             let mods_by_id = mods
                 .iter()
@@ -1138,6 +1193,7 @@ mod tests {
                 mods_by_id,
                 internal_paths_by_pkg,
                 scan_cache,
+                scan_warnings,
             }
         };
 
@@ -1174,5 +1230,105 @@ mod tests {
             crate::types::ConvoyReadiness::Ready
         );
         assert_eq!(preview.unverified_count, 0);
+    }
+
+    #[test]
+    fn restore_backup_blocks_legacy_none_game_in_ats_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let prof_path = tmp.path().join("profile.sii");
+        fs::write(&prof_path, b"SiiNunit {}").unwrap();
+        let mut entry = store
+            .create_backup(GameId::Ets2, "ets2:local:1", "Legacy", &prof_path)
+            .unwrap();
+        // Simulate legacy backup with missing game field (defaults to Ets2)
+        entry.game = None;
+        let idx_path = tmp.path().join("data").join("backups.json");
+        fs::write(
+            &idx_path,
+            serde_json::to_string(&vec![entry.clone()]).unwrap(),
+        )
+        .unwrap();
+
+        let ats_settings = AppSettings {
+            active_game: GameId::Ats,
+            ..Default::default()
+        };
+        let engine = Engine {
+            store,
+            paths: discover_ets2_paths(&ats_settings),
+            mods: Vec::new(),
+            mods_by_id: HashMap::new(),
+            internal_paths_by_pkg: HashMap::new(),
+            scan_cache: HashMap::new(),
+            scan_warnings: Vec::new(),
+        };
+        assert!(engine.restore_backup(&entry.id, true).is_err());
+    }
+
+    #[test]
+    fn caches_directory_mod_sha256_hashes_across_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mod_dir = tmp.path().join("local_mod_dir");
+        fs::create_dir_all(mod_dir.join("def")).unwrap();
+        fs::write(mod_dir.join("def").join("test.sii"), b"SiiNunit {}").unwrap();
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(tmp.path().to_string_lossy().into_owned()),
+                local_mod_dir: Some(tmp.path().to_string_lossy().into_owned()),
+                steam_workshop_dir: None,
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let mut engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            scan_warnings,
+        };
+        let jobs1 = engine.collect_hash_jobs_for_ids(&["local_mod_dir".into()]);
+        assert_eq!(jobs1.len(), 1);
+        let computed = run_hash_jobs(&jobs1, None, None);
+        engine.apply_computed_hashes(computed);
+
+        // Second call must skip re-hashing unchanged directory mod!
+        let jobs2 = engine.collect_hash_jobs_for_ids(&["local_mod_dir".into()]);
+        assert!(jobs2.is_empty());
+
+        // Renaming a file inside the directory mod (same size & mtime!) MUST invalidate cached SHA-256
+        let old_file = mod_dir.join("def").join("test.sii");
+        let new_file = mod_dir.join("def").join("renamed.sii");
+        fs::rename(&old_file, &new_file).unwrap();
+        let jobs3 = engine.collect_hash_jobs_for_ids(&["local_mod_dir".into()]);
+        assert_eq!(jobs3.len(), 1);
+        let fp_before = engine
+            .mods_by_id
+            .get("local_mod_dir")
+            .unwrap()
+            .content_fingerprint
+            .clone();
+        let computed3 = run_hash_jobs(&jobs3, None, None);
+        engine.apply_computed_hashes(computed3);
+        let fp_after = engine
+            .mods_by_id
+            .get("local_mod_dir")
+            .unwrap()
+            .content_fingerprint
+            .clone();
+        assert_ne!(fp_before, fp_after);
     }
 }

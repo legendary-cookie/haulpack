@@ -13,6 +13,79 @@ use crate::ets2::engine::Engine;
 use crate::ui::app::HaulPackApp;
 
 #[cfg(windows)]
+fn focus_existing_instance() {
+    extern "system" {
+        fn EnumWindows(
+            cb: Option<unsafe extern "system" fn(*mut std::ffi::c_void, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowTextW(hwnd: *mut std::ffi::c_void, lp_string: *mut u16, max_count: i32) -> i32;
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, lpdw_process_id: *mut u32) -> u32;
+        fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut std::ffi::c_void;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut std::ffi::c_void,
+            flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+
+    const SW_RESTORE: i32 = 9;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    unsafe fn is_haulpack_process(hwnd: *mut std::ffi::c_void) -> bool {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut path_buf = [0u16; 1024];
+        let mut size = path_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut size);
+        CloseHandle(handle);
+        if ok == 0 || size == 0 {
+            return false;
+        }
+        let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
+        let file_name = full_path.rsplit(['\\', '/']).next().unwrap_or(&full_path);
+        file_name.eq_ignore_ascii_case("haulpack.exe")
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: *mut std::ffi::c_void, _lparam: isize) -> i32 {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.starts_with("HaulPack") && is_haulpack_process(hwnd) {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+                return 0;
+            }
+        }
+        1
+    }
+
+    unsafe {
+        EnumWindows(Some(enum_proc), 0);
+    }
+}
+
+#[cfg(windows)]
 fn acquire_single_instance_mutex() -> bool {
     extern "system" {
         fn CreateMutexW(
@@ -23,7 +96,7 @@ fn acquire_single_instance_mutex() -> bool {
         fn GetLastError() -> u32;
     }
     const ERROR_ALREADY_EXISTS: u32 = 183;
-    let name: Vec<u16> = "Global\\HaulPack_SingleInstance_Mutex\0"
+    let name: Vec<u16> = "Local\\HaulPack_SingleInstance_Mutex\0"
         .encode_utf16()
         .collect();
     unsafe {
@@ -31,7 +104,11 @@ fn acquire_single_instance_mutex() -> bool {
         if handle.is_null() {
             return true;
         }
-        GetLastError() != ERROR_ALREADY_EXISTS
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            focus_existing_instance();
+            return false;
+        }
+        true
     }
 }
 
@@ -95,7 +172,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([960.0, 620.0])
-        .with_title("HaulPack — ETS2 Modpack & Load Order Manager");
+        .with_title("HaulPack — ETS2 & ATS Modpack Manager");
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));

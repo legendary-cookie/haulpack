@@ -31,9 +31,25 @@ pub struct VersionPackageEntry {
 fn unquote(val: &str) -> String {
     let trimmed = val.trim();
     if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-        trimmed[1..trimmed.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     } else {
         trimmed.to_string()
     }
@@ -47,23 +63,58 @@ pub fn escape_sii_string(val: &str) -> String {
 
 fn strip_line_comment(line: &str) -> &str {
     let mut in_quotes = false;
+    let mut backslashes = 0usize;
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let ch = bytes[i];
-        if ch == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
-            in_quotes = !in_quotes;
-        } else if !in_quotes {
-            if ch == b'#' {
-                return &line[..i];
+        if in_quotes {
+            if ch == b'\\' {
+                backslashes += 1;
+            } else {
+                if ch == b'"' && backslashes.is_multiple_of(2) {
+                    in_quotes = false;
+                }
+                backslashes = 0;
             }
-            if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                return &line[..i];
-            }
+        } else if ch == b'"' {
+            in_quotes = true;
+            backslashes = 0;
+        } else if ch == b'#' || (ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+            return &line[..i];
         }
         i += 1;
     }
     line
+}
+
+fn brace_delta_outside_quotes(line: &str) -> i32 {
+    let mut in_quotes = false;
+    let mut backslashes = 0usize;
+    let mut delta = 0i32;
+    for b in line.bytes() {
+        if in_quotes {
+            if b == b'\\' {
+                backslashes += 1;
+            } else {
+                if b == b'"' && backslashes.is_multiple_of(2) {
+                    in_quotes = false;
+                }
+                backslashes = 0;
+            }
+        } else {
+            match b {
+                b'"' => {
+                    in_quotes = true;
+                    backslashes = 0;
+                }
+                b'{' => delta += 1,
+                b'}' => delta -= 1,
+                _ => {}
+            }
+        }
+    }
+    delta
 }
 
 pub fn parse_profile_sii(text: &str) -> ParsedProfileSii {
@@ -156,14 +207,9 @@ pub fn rewrite_profile_active_mods(
     while end_idx < lines.len() {
         let t = lines[end_idx].trim();
         let no_comment = strip_line_comment(t).trim();
-        if no_comment.contains('{') {
-            brace_depth += no_comment.matches('{').count() as i32;
-        }
-        if no_comment.contains('}') {
-            brace_depth -= no_comment.matches('}').count() as i32;
-            if brace_depth <= 0 {
-                break;
-            }
+        brace_depth += brace_delta_outside_quotes(no_comment);
+        if brace_depth <= 0 {
+            break;
         }
         end_idx += 1;
     }
@@ -286,10 +332,6 @@ pub fn parse_versions_sii(text: &str) -> Vec<VersionPackageEntry> {
 }
 
 fn parse_version_inline_tokens(inner: &str, entry: &mut VersionPackageEntry) {
-    // Handle both single-line and multi-line key: "value" pairs
-    for part in inner.split("package_name:") {
-        let _ = part;
-    }
     let mut rest = inner;
     while !rest.is_empty() {
         rest = rest.trim_start();
@@ -322,14 +364,81 @@ fn parse_version_inline_tokens(inner: &str, entry: &mut VersionPackageEntry) {
 fn take_sii_value(s: &str) -> (String, &str) {
     let trimmed = s.trim_start();
     if let Some(after_open) = trimmed.strip_prefix('"') {
-        if let Some(end_q) = after_open.find('"') {
-            return (after_open[..end_q].to_string(), &after_open[end_q + 1..]);
+        let mut out = String::new();
+        let mut escaped = false;
+        for (idx, ch) in after_open.char_indices() {
+            if escaped {
+                match ch {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return (out, &after_open[idx + 1..]);
+            } else {
+                out.push(ch);
+            }
         }
+        return (out, "");
     }
     match trimmed.find(char::is_whitespace) {
         Some(idx) => (trimmed[..idx].to_string(), &trimmed[idx..]),
         None => (trimmed.to_string(), ""),
     }
+}
+
+fn version_segments(s: &str) -> Vec<&str> {
+    s.trim()
+        .trim_start_matches(['v', 'V'])
+        .split('.')
+        .map(|seg| {
+            let trimmed = seg.trim();
+            // Strip trailing non-digit build suffixes like "4s" in "1.58.1.4s"
+            let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 && digits_len < trimmed.len() {
+                &trimmed[..digits_len]
+            } else {
+                trimmed
+            }
+        })
+        .collect()
+}
+
+/// Boundary-aware SCS `compatible_versions` matcher.
+/// Supports `"*"`, `"1.*"`, `"1.58.*"`, `"1.58"`, and `"1.58.1"` without false
+/// prefix collisions (e.g. `"1.50.*"` never matches `"1.5"`, and `"1.58"` never
+/// matches `"1.580"`).
+pub fn version_pattern_matches(pattern: &str, game_ver: &str) -> bool {
+    let pat = pattern.trim().trim_start_matches(['v', 'V']);
+    let ver = game_ver.trim().trim_start_matches(['v', 'V']);
+    if pat.is_empty() || ver.is_empty() {
+        return false;
+    }
+    if pat == "*" {
+        return true;
+    }
+    let pat_segs = version_segments(pat);
+    let ver_segs = version_segments(ver);
+    if pat_segs.is_empty() || ver_segs.is_empty() {
+        return false;
+    }
+
+    for (idx, p_seg) in pat_segs.iter().enumerate() {
+        if *p_seg == "*" || p_seg.eq_ignore_ascii_case("x") {
+            return true;
+        }
+        match ver_segs.get(idx) {
+            Some(v_seg) if v_seg == p_seg => continue,
+            _ => return false,
+        }
+    }
+    true
 }
 
 pub fn select_workshop_version_entry<'a>(
@@ -340,16 +449,10 @@ pub fn select_workshop_version_entry<'a>(
         return None;
     }
     if let Some(ver) = target_ets2_version {
-        let parts: Vec<&str> = ver.split('.').collect();
-        let major_minor = if parts.len() >= 2 {
-            format!("{}.{}", parts[0], parts[1])
-        } else {
-            ver.to_string()
-        };
         if let Some(exact) = entries.iter().find(|e| {
             e.compatible_versions
                 .iter()
-                .any(|v| v.starts_with(&major_minor))
+                .any(|p| version_pattern_matches(p, ver))
         }) {
             return Some(exact);
         }
@@ -420,5 +523,52 @@ mod tests {
         let entries = parse_versions_sii(txt);
         let picked = select_workshop_version_entry(&entries, Some("1.58.1.4s")).unwrap();
         assert_eq!(picked.package_name, "158_content");
+    }
+
+    #[test]
+    fn unquote_comments_and_braces_handle_escapes_and_quoted_braces() {
+        assert_eq!(unquote(r#""a\\b\"c""#), r#"a\b"c"#);
+        assert_eq!(unquote(r#""ends_with_slash\\""#), r#"ends_with_slash\"#);
+
+        let line = r#"profile_name: "Driver\\" // trailing comment"#;
+        assert_eq!(
+            strip_line_comment(line).trim(),
+            r#"profile_name: "Driver\\""#
+        );
+
+        let sample = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Driver } Fake\"\n company_name: \"Co { Test\"\n active_mods: 2\n active_mods[0]: \"mod_a|Name } With Brace\"\n active_mods[1]: \"mod_b|Old\"\n}\n}\n";
+        let rewritten = rewrite_profile_active_mods(
+            sample,
+            &[ProfileActiveMod {
+                package_id: "mod_new".into(),
+                display_name: "New Mod".into(),
+            }],
+        )
+        .unwrap();
+        assert!(rewritten.contains("active_mods: 1"));
+        assert!(rewritten.contains("active_mods[0]: \"mod_new|New Mod\""));
+        assert!(!rewritten.contains("mod_a"));
+        assert!(!rewritten.contains("mod_b"));
+    }
+
+    #[test]
+    fn version_pattern_matches_respects_segment_boundaries() {
+        assert!(version_pattern_matches("*", "1.58.1.4s"));
+        assert!(version_pattern_matches("1.*", "1.58.1.4s"));
+        assert!(version_pattern_matches("1.x", "1.58.1.4s"));
+        assert!(version_pattern_matches("1.58.*", "1.58.1.4s"));
+        assert!(version_pattern_matches("1.58.x", "1.58.1.4s"));
+        assert!(version_pattern_matches("1.58.X", "1.58.1.4s"));
+        assert!(version_pattern_matches("1.58.*", "1.58"));
+        assert!(version_pattern_matches("1.58", "1.58.1.4s"));
+        assert!(version_pattern_matches("1.58.1", "1.58.1.4s"));
+        assert!(!version_pattern_matches("1.50.*", "1.5"));
+        assert!(!version_pattern_matches("1.50.x", "1.5"));
+        assert!(!version_pattern_matches("1.58", "1.580"));
+        assert!(!version_pattern_matches("1.58.*", "1.580.1"));
+        assert!(!version_pattern_matches("1.58.1", "1.58.10"));
+        assert!(!version_pattern_matches("1.58.1", "1.58.2"));
+        assert!(!version_pattern_matches("2.*", "1.58"));
+        assert!(!version_pattern_matches("2.x", "1.58"));
     }
 }

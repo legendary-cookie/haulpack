@@ -25,9 +25,9 @@ Download the latest portable `HaulPack.exe` (with `.sha256` checksum) from [GitH
 | **Convoy Sync & Share Codes** | Supported | Honest 3-state readiness (**Convoy Ready** / **Partially Verified** / **Not Ready**) with non-blocking background full SHA-256 hashing, persistent disk hash cache, automatic recipient-side verification, cross-game share import blocking (with 1-click game switch), and bounded 2 MiB decode cap |
 | **Steam Workshop Integration** | Supported | Live background metadata & pending update badges (`GetPublishedFileDetails`) + 1-click **Workshop Collection Importer** (`GetCollectionDetails`) |
 | **Dependency & Order Engine** | Supported | File-based custom truck & owned trailer dependency detection, ProMods (`Def -> Map -> Models -> Media -> Assets`) & patch-order validation, plus topological **Auto-Sort** |
-| **Downloads Watcher** | Supported | Auto-detects `.scs`, `.zip`, `.7z`, and `.rar` bundles in Downloads with pre-extraction `tar -tvf` validation, symlink rejection, 4 GiB/file & 8 GiB/archive caps, and transactional rollback |
-| **Crash & Error Analyzer** | Supported | Lossy UTF-8 `game.log.txt` & `game.crash.txt` parser ranking suspect mods with 1-click Disable |
-| **Profile Safety (ETS2 & ATS)** | Supported | Isolated ETS2/ATS packs, backups, settings & profile IDs, live pre-apply filesystem validation, `ScsC` AES-256-CBC decryption (writes ETS2-native plaintext `SiiNunit`), running-game guard, fail-closed pre-restore backups, and `.corrupt.bak` store recovery |
+| **Downloads Watcher** | Supported | Auto-detects `.scs`, `.zip`, `.7z`, and `.rar` bundles in Downloads with locale-safe `tar -tvf` validation, glob/symlink rejection, 4 GiB/file & 8 GiB/archive caps, and transactional rollback |
+| **Crash & Error Analyzer** | Supported | Lossy UTF-8 `game.log.txt` & `game.crash.txt` analyzer (extracts last crash timestamp, exception code/address, fault module, and mod references) ranking suspect mods with 1-click Disable |
+| **Profile Safety (ETS2 & ATS)** | Supported | Isolated ETS2/ATS packs, backups, settings & profile IDs, live pre-apply filesystem validation, `ScsC` AES-256-CBC decryption (writes ETS2-native plaintext `SiiNunit`), running-game guard, fail-closed pre-restore backups, Steam Cloud sync notice (keep game closed until sync finishes), and `.corrupt.bak` store recovery banner |
 
 ## Build & Test from Source
 ```powershell

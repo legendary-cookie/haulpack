@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -53,14 +53,48 @@ impl PackStore {
         self.last_warning.lock().ok().and_then(|mut g| g.take())
     }
 
+    #[allow(dead_code)]
+    pub fn is_any_file_corrupt(&self) -> bool {
+        self.corrupt_files
+            .lock()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn corrupt_warning(&self) -> Option<String> {
+        let files: Vec<String> = self
+            .corrupt_files
+            .lock()
+            .ok()?
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+            .collect();
+        if files.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "Recovery mode: corrupt or unreadable store file(s) detected ({}). Writes are blocked to protect your data; inspect the .corrupt.bak copy in {}.",
+            files.join(", "),
+            self.data_dir.display()
+        ))
+    }
+
     fn preserve_corrupt_file(&self, path: &Path, reason: &str) -> String {
-        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("data.json");
-        let bak = path.with_file_name(format!("{file_name}.{stamp}.corrupt.bak"));
-        let copy_note = if path.exists() {
+        let already_preserved = self
+            .corrupt_files
+            .lock()
+            .map(|s| s.contains(path))
+            .unwrap_or(false);
+
+        let copy_note = if already_preserved {
+            "Original bytes already preserved in existing .corrupt.bak backup".to_string()
+        } else if path.exists() {
+            let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+            let bak = path.with_file_name(format!("{file_name}.{stamp}.corrupt.bak"));
             match fs::copy(path, &bak) {
                 Ok(_) => format!("Original bytes preserved at {}", bak.display()),
                 Err(ce) => format!("Failed to copy recovery backup ({ce})"),
@@ -74,8 +108,10 @@ impl PackStore {
         if let Ok(mut set) = self.corrupt_files.lock() {
             set.insert(path.to_path_buf());
         }
-        if let Ok(mut w) = self.last_warning.lock() {
-            *w = Some(msg.clone());
+        if !already_preserved {
+            if let Ok(mut w) = self.last_warning.lock() {
+                *w = Some(msg.clone());
+            }
         }
         msg
     }
@@ -119,7 +155,17 @@ impl PackStore {
         }
         let json = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
         let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(json.as_bytes()).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+            f.sync_all().map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+        }
         fs::rename(&tmp, path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             e.to_string()
@@ -264,8 +310,38 @@ impl PackStore {
         };
 
         list.insert(0, entry.clone());
-        list.truncate(100);
-        self.write_json_atomic(&self.backups_index_file, &list)?;
+        const MAX_BACKUPS_PER_PROFILE: usize = 25;
+        let mut counts_by_profile: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for b in &list {
+            *counts_by_profile.entry(b.profile_id.clone()).or_insert(0) += 1;
+        }
+        let mut seen_by_profile: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut kept = Vec::with_capacity(list.len());
+        let mut dropped = Vec::new();
+        for b in list {
+            let total_for_prof = counts_by_profile.get(&b.profile_id).copied().unwrap_or(0);
+            let idx_in_prof = {
+                let c = seen_by_profile.entry(b.profile_id.clone()).or_insert(0);
+                let cur = *c;
+                *c += 1;
+                cur
+            };
+            let is_oldest = idx_in_prof + 1 == total_for_prof;
+            if idx_in_prof < MAX_BACKUPS_PER_PROFILE || is_oldest {
+                kept.push(b);
+            } else {
+                dropped.push(b);
+            }
+        }
+        self.write_json_atomic(&self.backups_index_file, &kept)?;
+        for old in dropped {
+            let old_path = Path::new(&old.file_path);
+            if old_path.is_file() && old_path.starts_with(&self.backups_dir) {
+                let _ = fs::remove_file(old_path);
+            }
+        }
         Ok(entry)
     }
 
@@ -352,5 +428,75 @@ mod tests {
             .create_backup(GameId::Ets2, "ets2:local:1", "P", &dummy_sii)
             .is_err());
         assert_eq!(fs::read(&bk_path).unwrap(), b"{ broken json");
+        assert!(store.is_any_file_corrupt());
+        assert!(store.corrupt_warning().is_some());
+
+        // Repeated reads must NOT spam extra .corrupt.bak copies for the same file
+        let bak_count_before = fs::read_dir(&data_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("modpacks.json"))
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt.bak"))
+            .count();
+        let _ = store.list_packs();
+        let _ = store.list_packs();
+        let bak_count_after = fs::read_dir(&data_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("modpacks.json"))
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt.bak"))
+            .count();
+        assert_eq!(bak_count_before, 1);
+        assert_eq!(bak_count_after, 1);
+    }
+
+    #[test]
+    fn truncating_backups_deletes_dropped_files_from_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let prof_path = tmp.path().join("profile.sii");
+        fs::write(&prof_path, b"SiiNunit {}").unwrap();
+
+        let mut profile_a_paths = Vec::new();
+        for i in 0..30 {
+            let entry = store
+                .create_backup(GameId::Ets2, "ets2:local:A", &format!("A{i}"), &prof_path)
+                .unwrap();
+            profile_a_paths.push(PathBuf::from(entry.file_path));
+        }
+
+        let mut profile_b_paths = Vec::new();
+        for i in 0..2 {
+            let entry = store
+                .create_backup(GameId::Ets2, "ets2:local:B", &format!("B{i}"), &prof_path)
+                .unwrap();
+            profile_b_paths.push(PathBuf::from(entry.file_path));
+        }
+
+        let all = store.list_backups();
+        let count_a = all
+            .iter()
+            .filter(|b| b.profile_id == "ets2:local:A")
+            .count();
+        let count_b = all
+            .iter()
+            .filter(|b| b.profile_id == "ets2:local:B")
+            .count();
+        // Profile A keeps 25 newest + 1 earliest original = 26
+        assert_eq!(count_a, 26);
+        // Earliest original backup (#0) MUST always be preserved!
+        assert!(profile_a_paths[0].exists());
+        // Intermediate backups (#1..#4) must be pruned from disk
+        for p in &profile_a_paths[1..5] {
+            assert!(!p.exists());
+        }
+        // 25 newest backups (#5..#29) must remain on disk
+        for p in &profile_a_paths[5..] {
+            assert!(p.exists());
+        }
+        // Profile B is isolated and keeps both of its backups
+        assert_eq!(count_b, 2);
+        assert!(profile_b_paths[0].exists());
+        assert!(profile_b_paths[1].exists());
     }
 }

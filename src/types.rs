@@ -159,6 +159,8 @@ pub struct ProfileInfo {
     pub last_modified: String,
     #[serde(default)]
     pub is_corrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +198,8 @@ pub struct DependencyHint {
 #[serde(rename_all = "camelCase")]
 pub struct ConflictReport {
     pub file_conflicts: Vec<FileConflict>,
+    #[serde(default)]
+    pub total_file_conflicts: usize,
     pub duplicates: Vec<DuplicateGroup>,
     pub missing_package_ids: Vec<String>,
     pub incompatible_package_ids: Vec<String>,
@@ -376,6 +380,17 @@ pub struct SuspectMod {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CrashFileSummary {
+    pub timestamp: Option<String>,
+    pub exception_code: Option<String>,
+    pub exception_address: Option<String>,
+    pub fault_module: Option<String>,
+    pub mod_references: Vec<String>,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CrashLogReport {
     pub log_exists: bool,
     pub crash_file_exists: bool,
@@ -383,4 +398,6 @@ pub struct CrashLogReport {
     pub warning_count: usize,
     pub suspects: Vec<SuspectMod>,
     pub entries: Vec<CrashLogEntry>,
+    #[serde(default)]
+    pub crash_summary: Option<CrashFileSummary>,
 }

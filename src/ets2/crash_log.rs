@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::types::{CrashLogEntry, CrashLogReport, ModInfo, SuspectMod};
+use crate::types::{CrashFileSummary, CrashLogEntry, CrashLogReport, ModInfo, SuspectMod};
 
 pub fn analyze_crash_log(
     docs_dir: Option<&Path>,
@@ -17,16 +17,23 @@ pub fn analyze_crash_log(
     let crash_path = docs.join("game.crash.txt");
     let log_exists = log_path.is_file();
     let crash_file_exists = crash_path.is_file();
+    let crash_summary = if crash_file_exists {
+        parse_crash_file(&crash_path, mods_by_id)
+    } else {
+        None
+    };
 
     if !log_exists {
         return CrashLogReport {
             log_exists,
             crash_file_exists,
+            crash_summary,
             ..Default::default()
         };
     }
 
-    let content = read_tail_utf8(&log_path, 512 * 1024);
+    let (base_line_number, content) = read_tail_utf8_with_offset(&log_path, 512 * 1024);
+    let local_index = build_local_id_index(mods_by_id);
     let mut entries = Vec::new();
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
@@ -43,7 +50,8 @@ pub fn analyze_crash_log(
             continue;
         };
 
-        let matched_pkg = match_line_to_mod(line, mods_by_id);
+        let lower_line = line.to_lowercase();
+        let matched_pkg = match_line_to_mod_indexed(line, &lower_line, mods_by_id, &local_index);
         if let Some(ref pkg_id) = matched_pkg {
             let counts = suspect_counts.entry(pkg_id.clone()).or_insert((0, 0));
             if level == "ERROR" {
@@ -54,7 +62,7 @@ pub fn analyze_crash_log(
         }
 
         entries.push(CrashLogEntry {
-            line_number: idx + 1,
+            line_number: base_line_number + idx + 1,
             level: level.to_string(),
             text: line.to_string(),
             matched_package_id: matched_pkg,
@@ -95,25 +103,199 @@ pub fn analyze_crash_log(
         warning_count,
         suspects,
         entries,
+        crash_summary,
     }
 }
 
-fn read_tail_utf8(path: &Path, max_bytes: u64) -> String {
+fn read_tail_utf8_with_offset(path: &Path, max_bytes: u64) -> (usize, String) {
     let Ok(mut file) = File::open(path) else {
-        return String::new();
+        return (0, String::new());
     };
     let Ok(meta) = fs::metadata(path) else {
-        return String::new();
+        return (0, String::new());
     };
-    if meta.len() > max_bytes {
-        let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+    let len = meta.len();
+    let mut base_line = 0usize;
+    if len > max_bytes {
+        let start_off = len - max_bytes;
+        // Only count preceding newlines on logs <= 4 MiB so giant 500 MB logs never stall the UI
+        if len <= 4 * 1024 * 1024 {
+            let mut remaining = start_off;
+            let mut chunk = [0u8; 65_536];
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(chunk.len());
+                let Ok(n) = file.read(&mut chunk[..to_read]) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                base_line += chunk[..n].iter().filter(|&&b| b == b'\n').count();
+                remaining -= n as u64;
+            }
+        }
+        let _ = file.seek(SeekFrom::Start(start_off));
     }
     let mut buf = Vec::new();
     let _ = file.read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    (base_line, String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn match_line_to_mod(line: &str, mods_by_id: &HashMap<String, ModInfo>) -> Option<String> {
+pub fn parse_crash_file(
+    path: &Path,
+    mods_by_id: &HashMap<String, ModInfo>,
+) -> Option<CrashFileSummary> {
+    let (_, tail) = read_tail_utf8_with_offset(path, 128 * 1024);
+    let trimmed = tail.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Isolate the most recent crash entry
+    let block = if let Some(idx) = trimmed.rfind("Crash log created on:") {
+        &trimmed[idx..]
+    } else if let Some(idx) = trimmed.rfind("-----------------------------------------") {
+        trimmed[idx..].trim_start_matches('-').trim()
+    } else {
+        trimmed
+    };
+
+    let local_index = build_local_id_index(mods_by_id);
+    let mut timestamp = None;
+    let mut exception_code = None;
+    let mut exception_address = None;
+    let mut fault_module = None;
+    let mut mod_refs = Vec::new();
+
+    for line in block.lines() {
+        let t = line.trim();
+        if timestamp.is_none() {
+            if let Some(rest) = t.strip_prefix("Crash log created on:") {
+                let ts = rest.trim();
+                if !ts.is_empty() {
+                    timestamp = Some(ts.to_string());
+                }
+            }
+        }
+        if exception_code.is_none() {
+            if let Some(rest) = t.strip_prefix("Exception code:") {
+                let code = rest.trim();
+                if !code.is_empty() {
+                    exception_code = Some(code.to_string());
+                }
+            }
+        }
+        if exception_address.is_none() {
+            if let Some(rest) = t
+                .strip_prefix("Crash address:")
+                .or_else(|| t.strip_prefix("Exception address:"))
+            {
+                let addr = rest.trim();
+                if !addr.is_empty() {
+                    exception_address = Some(addr.to_string());
+                }
+            } else if let Some(idx) = t.find("Fault address:") {
+                let addr = t[idx + "Fault address:".len()..].trim();
+                if !addr.is_empty() {
+                    exception_address = Some(addr.to_string());
+                }
+            }
+        }
+        if fault_module.is_none() {
+            if let Some(rest) = t
+                .strip_prefix("Fault module:")
+                .or_else(|| t.strip_prefix("Exception module:"))
+            {
+                let m = rest.trim();
+                if !m.is_empty() {
+                    fault_module = Some(m.to_string());
+                }
+            } else if t.starts_with("0000") && (t.contains(".exe") || t.contains(".dll")) {
+                if let Some(tok) = t.split_whitespace().find(|w| {
+                    let lw = w.to_lowercase();
+                    lw.ends_with(".exe") || lw.ends_with(".dll")
+                }) {
+                    fault_module = Some(tok.to_string());
+                }
+            }
+        }
+        let lower_t = t.to_lowercase();
+        if let Some(pkg) = match_line_to_mod_indexed(t, &lower_t, mods_by_id, &local_index) {
+            if !mod_refs.contains(&pkg) {
+                mod_refs.push(pkg);
+            }
+        }
+    }
+
+    let excerpt: String = block.lines().take(20).collect::<Vec<_>>().join("\n");
+    Some(CrashFileSummary {
+        timestamp,
+        exception_code,
+        exception_address,
+        fault_module,
+        mod_references: mod_refs,
+        excerpt,
+    })
+}
+
+fn is_pkg_boundary_char(c: char) -> bool {
+    matches!(
+        c,
+        '/' | '\\' | ' ' | '\t' | '\'' | '"' | '(' | ')' | '[' | ']' | ':' | ',' | ';'
+    )
+}
+
+fn has_delimited_pkg_match(lower_line: &str, lower_pkg: &str) -> bool {
+    if lower_pkg.is_empty() {
+        return false;
+    }
+    let is_short = lower_pkg.len() < 4;
+    let mut search_from = 0;
+
+    while let Some(rel) = lower_line[search_from..].find(lower_pkg) {
+        let start = search_from + rel;
+        let end = start + lower_pkg.len();
+        let before = lower_line[..start].chars().next_back();
+        let after_slice = &lower_line[end..];
+        let after = after_slice.chars().next();
+
+        if is_short {
+            let has_ext = after_slice.starts_with(".scs") || after_slice.starts_with(".zip");
+            let has_sep = matches!(before, Some('/' | '\\'))
+                || (has_ext && before.map(is_pkg_boundary_char).unwrap_or(true));
+            if has_sep && (has_ext || after.map(|c| c == '/' || c == '\\').unwrap_or(false)) {
+                return true;
+            }
+        } else {
+            let left_ok = before.map(is_pkg_boundary_char).unwrap_or(true);
+            let right_ok = after.map(is_pkg_boundary_char).unwrap_or(true)
+                || after_slice.starts_with(".scs")
+                || after_slice.starts_with(".zip");
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        search_from = end;
+    }
+    false
+}
+
+fn build_local_id_index(mods_by_id: &HashMap<String, ModInfo>) -> Vec<(String, String)> {
+    let mut local_ids: Vec<(String, String)> = mods_by_id
+        .keys()
+        .filter(|id| !id.starts_with("mod_workshop_package.") && !id.is_empty())
+        .map(|id| (id.clone(), id.to_lowercase()))
+        .collect();
+    local_ids.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    local_ids
+}
+
+fn match_line_to_mod_indexed(
+    line: &str,
+    lower_line: &str,
+    mods_by_id: &HashMap<String, ModInfo>,
+    local_index: &[(String, String)],
+) -> Option<String> {
     if let Some(after) = line.split("mod_workshop_package.").nth(1) {
         let hex: String = after.chars().take(16).collect();
         if hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -136,13 +318,20 @@ fn match_line_to_mod(line: &str, mods_by_id: &HashMap<String, ModInfo>) -> Optio
         }
     }
 
-    for (pkg_id, m) in mods_by_id {
-        if !pkg_id.starts_with("mod_workshop_package.") && line.contains(pkg_id) {
-            return Some(m.package_id.clone());
+    for (pkg_id, lower_pkg) in local_index {
+        if has_delimited_pkg_match(lower_line, lower_pkg) {
+            return Some(pkg_id.clone());
         }
     }
 
     None
+}
+
+#[cfg(test)]
+fn match_line_to_mod(line: &str, mods_by_id: &HashMap<String, ModInfo>) -> Option<String> {
+    let lower = line.to_lowercase();
+    let idx = build_local_id_index(mods_by_id);
+    match_line_to_mod_indexed(line, &lower, mods_by_id, &idx)
 }
 
 #[cfg(test)]
@@ -217,5 +406,120 @@ mod tests {
         assert_eq!(report.suspects[0].display_name, "Test WS Mod");
         assert_eq!(report.suspects[0].error_count, 1);
         assert_eq!(report.suspects[0].warning_count, 1);
+    }
+
+    #[test]
+    fn parses_game_crash_txt_and_avoids_false_short_id_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let crash_txt = "\
+-----------------------------------------\n\
+Crash log created on: Mon Dec 21 10:00:00 2026\n\
+Exception code: C0000005 ACCESS_VIOLATION\n\
+-----------------------------------------\n\
+Crash log created on: Thu Dec 24 14:22:01 2026\n\
+Exception code: C0000005 ACCESS_VIOLATION\n\
+Crash address: 00007FF7A1234567\n\
+Fault module: eurotrucks2.exe\n\
+Loaded mod_workshop_package.000000003F423FAF\n";
+        fs::write(tmp.path().join("game.crash.txt"), crash_txt).unwrap();
+
+        let mut mods = HashMap::new();
+        mods.insert(
+            "map".into(),
+            ModInfo {
+                package_id: "map".into(),
+                display_name: "Tiny Map".into(),
+                author: "A".into(),
+                version: "1.0".into(),
+                categories: vec![],
+                compatible_versions: vec![],
+                description: String::new(),
+                source: ModSource::Local,
+                workshop_id: None,
+                workshop_url: None,
+                file_path: "/map".into(),
+                has_icon: false,
+                archive_type: ArchiveType::Zip,
+                size_bytes: 1,
+                modified_at: String::new(),
+                local_mtime_secs: 0,
+                mp_optional: None,
+                workshop_updated_at: None,
+                content_fingerprint: None,
+            },
+        );
+        mods.insert(
+            "mod_workshop_package.000000003F423FAF".into(),
+            ModInfo {
+                package_id: "mod_workshop_package.000000003F423FAF".into(),
+                display_name: "WS Crash Mod".into(),
+                author: "A".into(),
+                version: "1.0".into(),
+                categories: vec![],
+                compatible_versions: vec![],
+                description: String::new(),
+                source: ModSource::Workshop,
+                workshop_id: Some("1061306287".into()),
+                workshop_url: None,
+                file_path: "/ws".into(),
+                has_icon: false,
+                archive_type: ArchiveType::Directory,
+                size_bytes: 1,
+                modified_at: String::new(),
+                local_mtime_secs: 0,
+                mp_optional: None,
+                workshop_updated_at: None,
+                content_fingerprint: None,
+            },
+        );
+
+        let report = analyze_crash_log(Some(tmp.path()), &mods);
+        assert!(report.crash_file_exists);
+        let summary = report
+            .crash_summary
+            .expect("crash_summary should be parsed");
+        assert_eq!(
+            summary.timestamp.as_deref(),
+            Some("Thu Dec 24 14:22:01 2026")
+        );
+        assert_eq!(
+            summary.exception_code.as_deref(),
+            Some("C0000005 ACCESS_VIOLATION")
+        );
+        assert_eq!(
+            summary.exception_address.as_deref(),
+            Some("00007FF7A1234567")
+        );
+        assert_eq!(summary.fault_module.as_deref(), Some("eurotrucks2.exe"));
+        assert_eq!(
+            summary.mod_references,
+            vec!["mod_workshop_package.000000003F423FAF".to_string()]
+        );
+
+        // Short ID "map" must NOT match arbitrary words like "mapping" or "bitmap"
+        assert_eq!(
+            match_line_to_mod("<ERROR> Failed to load bitmap texture", &mods),
+            None
+        );
+        assert_eq!(
+            match_line_to_mod("<ERROR> Failed in map.scs", &mods),
+            Some("map".to_string())
+        );
+        // Empty package ID must immediately return false without looping
+        assert!(!has_delimited_pkg_match("<error> anything", ""));
+    }
+
+    #[test]
+    fn computes_real_line_numbers_beyond_512kib() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pad_line = "00:00:00.000 : info line for padding purpose 1234567890\n";
+        let pad_count = 11_000usize; // > 512 KiB
+        let mut content = pad_line.repeat(pad_count);
+        content.push_str("00:10:00.000 : <ERROR> Tail error here\n");
+        fs::write(tmp.path().join("game.log.txt"), content).unwrap();
+
+        let report = analyze_crash_log(Some(tmp.path()), &HashMap::new());
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].line_number, pad_count + 1);
     }
 }

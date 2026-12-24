@@ -33,7 +33,86 @@ fn is_month_name(tok: &str) -> bool {
 
 fn is_iso_date(tok: &str) -> bool {
     let b = tok.as_bytes();
-    b.len() == 10 && b[4] == b'-' && b[7] == b'-'
+    b.len() == 10
+        && (b[4] == b'-' || b[4] == b'.' || b[4] == b'/')
+        && b[7] == b[4]
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+}
+
+fn is_dmy_date(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 10
+        && (b[2] == b'.' || b[2] == b'/' || b[2] == b'-')
+        && b[5] == b[2]
+        && b[0..2].iter().all(|c| c.is_ascii_digit())
+        && b[3..5].iter().all(|c| c.is_ascii_digit())
+        && b[6..10].iter().all(|c| c.is_ascii_digit())
+}
+
+fn is_time_or_year(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    (b.len() == 5
+        && b[2] == b':'
+        && b[0..2].iter().all(|c| c.is_ascii_digit())
+        && b[3..5].iter().all(|c| c.is_ascii_digit()))
+        || (b.len() == 4 && b.iter().all(|c| c.is_ascii_digit()))
+}
+
+fn has_glob_meta(path: &str) -> bool {
+    path.contains('*') || path.contains('?') || path.contains('[') || path.contains(']')
+}
+
+const SCS_TOP_LEVEL_DIRS: &[&str] = &["def/", "vehicle/", "map/", "material/", "sound/", "ui/"];
+
+fn find_zip_entry_index_normalized(
+    archive: &mut ZipArchive<File>,
+    norm_name: &str,
+) -> Result<usize, String> {
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index_raw(i) {
+            if let Ok(raw_name) = entry.name() {
+                if raw_name.replace('\\', "/") == norm_name {
+                    return Ok(i);
+                }
+            }
+        }
+    }
+    Err(format!("Entry not found in ZIP archive: {norm_name}"))
+}
+
+fn collect_extracted_paths(root: &Path) -> Result<Vec<(String, bool)>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![String::new()];
+    while let Some(rel) = stack.pop() {
+        let abs = if rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&rel)
+        };
+        let entries = fs::read_dir(&abs).map_err(|e| e.to_string())?;
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let meta = fs::symlink_metadata(ent.path()).map_err(|e| e.to_string())?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Blocked symlink created by archive extraction: {child_rel}"
+                ));
+            }
+            if meta.is_dir() {
+                stack.push(child_rel);
+            } else {
+                out.push((child_rel, meta.is_file()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn parse_tar_verbose_listing(
@@ -83,13 +162,32 @@ pub fn parse_tar_verbose_listing(
                     continue;
                 }
                 (m_pos - 1, m_pos + 3)
-            } else if let Some(d_pos) = tok_spans.iter().position(|(_, _, t)| is_iso_date(t)) {
+            } else if let Some(d_pos) = tok_spans
+                .iter()
+                .position(|(_, _, t)| is_iso_date(t) || is_dmy_date(t))
+            {
                 if d_pos == 0 || d_pos + 2 >= tok_spans.len() {
                     continue;
                 }
                 (d_pos - 1, d_pos + 2)
+            } else if let Some(pos) = (3..tok_spans.len().saturating_sub(2)).find(|&i| {
+                // Locale-independent fallback: <numeric_size> <localized_month> <day> <HH:MM|YYYY> <name>
+                tok_spans[i - 1].2.bytes().all(|b| b.is_ascii_digit())
+                    && !tok_spans[i].2.bytes().all(|b| b.is_ascii_digit())
+                    && tok_spans[i + 1].2.bytes().all(|b| b.is_ascii_digit())
+                    && is_time_or_year(tok_spans[i + 2].2)
+            }) {
+                (pos - 1, pos + 3)
+            } else if let Some(pos) = (2..tok_spans.len().saturating_sub(2)).find(|&i| {
+                // Locale-independent fallback: <numeric_size> <day> <localized_month> <HH:MM|YYYY> <name>
+                tok_spans[i - 1].2.bytes().all(|b| b.is_ascii_digit())
+                    && tok_spans[i].2.bytes().all(|b| b.is_ascii_digit())
+                    && !tok_spans[i + 1].2.bytes().all(|b| b.is_ascii_digit())
+                    && is_time_or_year(tok_spans[i + 2].2)
+            }) {
+                (pos - 1, pos + 3)
             } else {
-                (4, tok_spans.len() - 1)
+                continue;
             };
 
         let name = line[tok_spans[name_tok_idx].0..].trim().replace('\\', "/");
@@ -135,6 +233,11 @@ pub fn validate_tar_entries(
     let valid_set: HashMap<String, u64> = validated.into_iter().collect();
     for req in requested_entries {
         let norm = req.replace('\\', "/");
+        if has_glob_meta(&norm) {
+            return Err(format!(
+                "Blocked archive entry containing glob metacharacters: {norm}"
+            ));
+        }
         if !valid_set.contains_key(&norm) {
             return Err(format!(
                 "Archive preflight could not validate requested entry: {norm}"
@@ -303,23 +406,34 @@ pub fn scan_downloads_dir(
                 continue;
             };
             let mut has_manifest = false;
+            let mut has_scs_folder = false;
             let mut inner_scs = Vec::new();
             for i in 0..archive.len() {
                 if let Ok(entry) = archive.by_index_raw(i) {
-                    let ename = entry.name().replace('\\', "/");
-                    if ename.contains("..") || ename.ends_with('/') {
+                    let Ok(raw_name) = entry.name() else {
+                        continue;
+                    };
+                    let ename = raw_name.replace('\\', "/");
+                    if ename.contains("..") {
+                        continue;
+                    }
+                    let lower_e = ename.to_lowercase();
+                    if SCS_TOP_LEVEL_DIRS.iter().any(|p| lower_e.starts_with(p)) {
+                        has_scs_folder = true;
+                    }
+                    if ename.ends_with('/') {
                         continue;
                     }
                     if ename.eq_ignore_ascii_case("manifest.sii") {
                         has_manifest = true;
                         break;
                     }
-                    if ename.to_lowercase().ends_with(".scs") {
+                    if lower_e.ends_with(".scs") {
                         inner_scs.push(ename);
                     }
                 }
             }
-            if has_manifest {
+            if has_manifest || (inner_scs.is_empty() && has_scs_folder) {
                 let stem = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -355,7 +469,13 @@ pub fn scan_downloads_dir(
                 });
             }
         } else if lower.ends_with(".7z") || lower.ends_with(".rar") {
-            if let Ok(out) = hidden_command("tar").arg("-tf").arg(&path).output() {
+            if let Ok(out) = hidden_command("tar")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .arg("-tf")
+                .arg(&path)
+                .output()
+            {
                 if out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let mut inner_scs = Vec::new();
@@ -366,6 +486,7 @@ pub fn scan_downloads_dir(
                             || ename.contains(':')
                             || ename.starts_with('/')
                             || ename.ends_with('/')
+                            || has_glob_meta(&ename)
                         {
                             continue;
                         }
@@ -410,8 +531,11 @@ pub fn install_download_candidate(
         DownloadKind::ScsMod | DownloadKind::ZipMod => {
             let dest = local_mod_dir.join(&cand.file_name);
             let tmp = local_mod_dir.join(format!("{}.{}.tmp", cand.file_name, Uuid::new_v4()));
-            fs::copy(&cand.file_path, &tmp).map_err(|e| e.to_string())?;
-            fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+            fs::copy(&cand.file_path, &tmp).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+            commit_staged_files(&[(tmp, dest.clone())])?;
             if let Some(stem) = dest.file_stem().and_then(|s| s.to_str()) {
                 installed_stems.push(stem.to_string());
             }
@@ -421,8 +545,11 @@ pub fn install_download_candidate(
             let file = File::open(&cand.file_path).map_err(|e| e.to_string())?;
             let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
             let mut declared_total: u64 = 0;
+            let mut entry_indices: Vec<(String, usize)> = Vec::with_capacity(entries.len());
             for entry_path in entries {
-                let zf = archive.by_name(entry_path).map_err(|e| e.to_string())?;
+                let norm = entry_path.replace('\\', "/");
+                let idx = find_zip_entry_index_normalized(&mut archive, &norm)?;
+                let zf = archive.by_index(idx).map_err(|e| e.to_string())?;
                 if zf
                     .unix_mode()
                     .map(|m| (m & 0o170000) == 0o120000)
@@ -439,10 +566,11 @@ pub fn install_download_candidate(
                 if declared_total > MAX_TOTAL_EXTRACT_BYTES {
                     return Err("ZIP aggregate extraction size exceeds 8 GiB limit.".into());
                 }
+                entry_indices.push((norm, idx));
             }
             let mut total_written: u64 = 0;
             let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
-            for entry_path in entries {
+            for (entry_path, idx) in &entry_indices {
                 let Some(base_name) = Path::new(entry_path).file_name().and_then(|s| s.to_str())
                 else {
                     continue;
@@ -455,7 +583,7 @@ pub fn install_download_candidate(
                 {
                     continue;
                 }
-                let mut zf = archive.by_name(entry_path).map_err(|e| {
+                let mut zf = archive.by_index(*idx).map_err(|e| {
                     rollback_staged(&staged, &[], &[]);
                     e.to_string()
                 })?;
@@ -496,7 +624,12 @@ pub fn install_download_candidate(
         }
         DownloadKind::ArchiveWithScs(entries) => {
             check_duplicate_destinations(entries)?;
+            if entries.iter().any(|e| has_glob_meta(e)) {
+                return Err("Blocked archive entry containing glob metacharacters.".into());
+            }
             let list_out = hidden_command("tar")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
                 .arg("-tvf")
                 .arg(&cand.file_path)
                 .output()
@@ -511,6 +644,8 @@ pub fn install_download_candidate(
             let extract_dir = local_mod_dir.join(format!(".hp_extract_{}", Uuid::new_v4()));
             fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
             let out = hidden_command("tar")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
                 .arg("-xf")
                 .arg(&cand.file_path)
                 .arg("-C")
@@ -524,6 +659,20 @@ pub fn install_download_candidate(
                 if !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr);
                     return Err(format!("Failed to extract archive: {}", err.trim()));
+                }
+                let expected_set: std::collections::HashSet<String> =
+                    entries.iter().map(|e| e.replace('\\', "/")).collect();
+                for (found_rel, is_regular) in collect_extracted_paths(&extract_dir)? {
+                    if !is_regular {
+                        return Err(format!(
+                            "Blocked non-regular file extracted from archive: {found_rel}"
+                        ));
+                    }
+                    if !expected_set.contains(&found_rel) {
+                        return Err(format!(
+                            "Blocked unexpected extra file extracted from archive: {found_rel}"
+                        ));
+                    }
                 }
                 let mut total_written: u64 = 0;
                 let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -711,5 +860,66 @@ mod tests {
         let err = res.unwrap_err();
         assert!(err.contains("a/map.scs") && err.contains("b/map.scs"));
         assert_eq!(fs::read(&existing).unwrap(), b"keep_me");
+    }
+
+    #[test]
+    fn extracts_windows_backslash_zip_and_detects_manifestless_scs_zip() {
+        let dl_dir = tempfile::tempdir().unwrap();
+        let mod_dir = tempfile::tempdir().unwrap();
+
+        // 1. Windows-created ZIP with backslash path
+        let win_zip = dl_dir.path().join("win_bundle.zip");
+        {
+            let f = File::create(&win_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(r"subdir\win_mod.scs", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"SCS#win").unwrap();
+            zw.finish().unwrap();
+        }
+
+        // 2. ZIP mod without manifest.sii but with top-level def/ folder
+        let nomf_zip = dl_dir.path().join("def_only_mod.zip");
+        {
+            let f = File::create(&nomf_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("def/game_data.sii", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"SiiNunit {}").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cands = scan_downloads_dir(dl_dir.path(), &HashMap::new());
+        let win = cands
+            .iter()
+            .find(|c| c.file_name == "win_bundle.zip")
+            .unwrap();
+        let installed = install_download_candidate(win, mod_dir.path()).unwrap();
+        assert_eq!(installed, vec!["win_mod".to_string()]);
+        assert!(mod_dir.path().join("win_mod.scs").is_file());
+
+        let nomf = cands
+            .iter()
+            .find(|c| c.file_name == "def_only_mod.zip")
+            .unwrap();
+        assert_eq!(nomf.kind, DownloadKind::ZipMod);
+    }
+
+    #[test]
+    fn tar_validation_handles_localized_dates_and_blocks_globs() {
+        let german = "-rw-r--r--  0 0      0        12345 23 Dez 12:00 nested/de_mod.scs\n";
+        let parsed = parse_tar_verbose_listing(german, 100_000, 100_000).unwrap();
+        assert_eq!(parsed, vec![("nested/de_mod.scs".to_string(), 12345)]);
+
+        let localized_mdy = "-rw-r--r--  0 0      0        54321 Dez 23 2026 nested/de2_mod.scs\n";
+        let parsed2 = parse_tar_verbose_listing(localized_mdy, 100_000, 100_000).unwrap();
+        assert_eq!(parsed2, vec![("nested/de2_mod.scs".to_string(), 54321)]);
+
+        let dmy = "-rw-r--r--  0 0      0         9999 23.12.2026 12:00 nested/dmy_mod.scs\n";
+        let parsed3 = parse_tar_verbose_listing(dmy, 100_000, 100_000).unwrap();
+        assert_eq!(parsed3, vec![("nested/dmy_mod.scs".to_string(), 9999)]);
+
+        let glob_line = "-rw-r--r--  0 0      0          100 Dec 23 12:00 wild*.scs\n";
+        assert!(validate_tar_entries(glob_line, &["wild*.scs".into()], 100_000, 100_000).is_err());
     }
 }

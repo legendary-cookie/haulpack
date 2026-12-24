@@ -7,19 +7,27 @@ use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
 
 use crate::ets2::discovery::DiscoveredPaths;
-use crate::ets2::hashfs::{compute_dir_fingerprint, compute_file_fingerprint, HashFsArchive};
+use crate::ets2::hashfs::{
+    cityhash64, compute_dir_fingerprint, compute_file_fingerprint, HashFsArchive,
+};
 use crate::ets2::sii_parser::{
     parse_manifest_sii, parse_versions_sii, select_workshop_version_entry,
 };
 use crate::types::{ArchiveType, ModInfo, ModSource};
 
+const MAX_INTERNAL_PATHS: usize = 50_000;
+
 #[derive(Debug, Clone)]
 pub struct CachedMod {
     pub mtime_secs: u64,
     pub size_bytes: u64,
+    pub file_count: u64,
+    pub paths_hash: u64,
     pub info: ModInfo,
     pub icon_rel_path: Option<String>,
     pub internal_paths: Vec<String>,
+    #[allow(dead_code)]
+    pub paths_truncated: bool,
 }
 
 pub fn workshop_id_to_package_id(workshop_id: &str) -> Option<String> {
@@ -45,11 +53,13 @@ pub fn safe_resolve_under(root_dir: &Path, rel_path: &str) -> Option<PathBuf> {
     Some(resolved)
 }
 
-fn walk_dir_relative(root_dir: &Path, max_files: usize) -> Vec<String> {
+fn walk_dir_relative(root_dir: &Path, max_files: usize) -> (Vec<String>, bool) {
     let mut results = Vec::new();
+    let mut truncated = false;
     let mut stack = vec![String::new()];
     while let Some(rel) = stack.pop() {
         if results.len() >= max_files {
+            truncated = true;
             break;
         }
         let abs = if rel.is_empty() {
@@ -73,13 +83,90 @@ fn walk_dir_relative(root_dir: &Path, max_files: usize) -> Vec<String> {
                 } else if ft.is_file() {
                     results.push(child_rel);
                     if results.len() >= max_files {
+                        truncated = true;
                         break;
                     }
                 }
             }
         }
     }
-    results
+    (results, truncated)
+}
+
+pub fn dir_stats(dir_path: &Path) -> (u64, u64, u64, u64, String) {
+    let mut max_mtime = 0u64;
+    let mut total_bytes = 0u64;
+    let mut file_count = 0u64;
+    let mut latest_time = None;
+    let mut rel_paths: Vec<String> = Vec::new();
+    let mut stack = vec![String::new()];
+
+    while let Some(rel) = stack.pop() {
+        let cur = if rel.is_empty() {
+            dir_path.to_path_buf()
+        } else {
+            dir_path.join(&rel)
+        };
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let path = ent.path();
+            if ft.is_dir() {
+                stack.push(child_rel);
+            } else if ft.is_file() {
+                file_count += 1;
+                rel_paths.push(child_rel);
+                if let Ok(meta) = fs::metadata(&path) {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    if let Ok(mod_t) = meta.modified() {
+                        if let Ok(dur) = mod_t.duration_since(UNIX_EPOCH) {
+                            let secs = dur.as_secs();
+                            if secs > max_mtime {
+                                max_mtime = secs;
+                                latest_time = Some(mod_t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    rel_paths.sort_unstable();
+    let mut buf = Vec::with_capacity(rel_paths.len() * 24 + 8);
+    buf.extend_from_slice(&(rel_paths.len() as u64).to_le_bytes());
+    for p in &rel_paths {
+        buf.extend_from_slice(p.as_bytes());
+        buf.push(0);
+    }
+    let paths_hash = cityhash64(&buf);
+
+    if max_mtime == 0 {
+        let (m, s, fmt) = file_mtime_and_size(dir_path);
+        return (m, s, file_count, paths_hash, fmt);
+    }
+
+    let modified_at = latest_time
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+        .unwrap_or_default();
+    (max_mtime, total_bytes, file_count, paths_hash, modified_at)
+}
+
+fn read_file_lossy_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    let f = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn file_mtime_and_size(path: &Path) -> (u64, u64, String) {
@@ -148,11 +235,14 @@ fn read_zip_mod(
     let mut description_text = String::new();
     let mut icon_rel_path: Option<String> = None;
     let mut internal_paths = Vec::new();
+    let mut paths_truncated = false;
+    let mut parsed = crate::ets2::sii_parser::ParsedManifestSii::default();
 
     if &magic == b"SCS#" {
         archive_type = ArchiveType::Hashfs;
         if let Ok(mut arc) = HashFsArchive::open(file_path) {
-            internal_paths = arc.list_all_paths(5000);
+            internal_paths = arc.list_all_paths(MAX_INTERNAL_PATHS);
+            paths_truncated = internal_paths.len() >= MAX_INTERNAL_PATHS;
             let manifest_path = internal_paths
                 .iter()
                 .find(|p| p.eq_ignore_ascii_case("manifest.sii"))
@@ -161,77 +251,9 @@ fn read_zip_mod(
             if let Some(mf_bytes) = arc.read_entry(&manifest_path, 512 * 1024) {
                 manifest_text = String::from_utf8_lossy(&mf_bytes).into_owned();
             }
-        }
-    } else if magic[0] == 0x50 && magic[1] == 0x4B {
-        archive_type = ArchiveType::Zip;
-        if let Ok(file) = File::open(file_path) {
-            if let Ok(mut archive) = ZipArchive::new(file) {
-                let mut manifest_idx: Option<usize> = None;
-                for i in 0..archive.len() {
-                    if let Ok(entry) = archive.by_index_raw(i) {
-                        let name = entry.name().replace('\\', "/");
-                        if !name.ends_with('/') {
-                            if name.eq_ignore_ascii_case("manifest.sii") {
-                                manifest_idx = Some(i);
-                            }
-                            if internal_paths.len() < 5000 {
-                                internal_paths.push(name);
-                            }
-                        }
-                    }
-                }
-                if let Some(idx) = manifest_idx {
-                    if let Ok(mf) = archive.by_index(idx) {
-                        let _ = mf.take(512 * 1024).read_to_string(&mut manifest_text);
-                    }
-                }
+            if !manifest_text.is_empty() {
+                parsed = parse_manifest_sii(&manifest_text);
             }
-        }
-    }
-
-    let parsed = if manifest_text.is_empty() {
-        Default::default()
-    } else {
-        parse_manifest_sii(&manifest_text)
-    };
-
-    if archive_type == ArchiveType::Zip {
-        if let Some(ref desc_file) = parsed.description_file {
-            let clean = desc_file.replace('\\', "/");
-            let clean = clean.trim_start_matches('/');
-            if !clean.contains("..") {
-                if let Ok(file) = File::open(file_path) {
-                    if let Ok(mut archive) = ZipArchive::new(file) {
-                        for i in 0..archive.len() {
-                            let matched = archive
-                                .by_index_raw(i)
-                                .ok()
-                                .map(|e| e.name().replace('\\', "/").eq_ignore_ascii_case(clean))
-                                .unwrap_or(false);
-                            if matched {
-                                if let Ok(df) = archive.by_index(i) {
-                                    let _ =
-                                        df.take(64 * 1024).read_to_string(&mut description_text);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(ref icon_file) = parsed.icon {
-            let clean = icon_file.replace('\\', "/");
-            let clean = clean.trim_start_matches('/');
-            if !clean.contains("..") {
-                icon_rel_path = internal_paths
-                    .iter()
-                    .find(|p| p.eq_ignore_ascii_case(clean))
-                    .cloned();
-            }
-        }
-    } else if archive_type == ArchiveType::Hashfs {
-        if let Ok(mut arc) = HashFsArchive::open(file_path) {
             if let Some(ref desc_file) = parsed.description_file {
                 let clean = desc_file.replace('\\', "/");
                 let clean = clean.trim_start_matches('/');
@@ -254,6 +276,68 @@ fn read_zip_mod(
                         .iter()
                         .find(|p| p.eq_ignore_ascii_case(clean))
                         .cloned();
+                }
+            }
+        }
+    } else if magic[0] == 0x50 && magic[1] == 0x4B {
+        archive_type = ArchiveType::Zip;
+        if let Ok(file) = File::open(file_path) {
+            if let Ok(mut archive) = ZipArchive::new(file) {
+                let mut manifest_idx: Option<usize> = None;
+                let mut path_to_idx: HashMap<String, usize> = HashMap::new();
+                for i in 0..archive.len() {
+                    if let Ok(entry) = archive.by_index_raw(i) {
+                        let Ok(raw_name) = entry.name() else {
+                            continue;
+                        };
+                        let name = raw_name.replace('\\', "/");
+                        if !name.ends_with('/') {
+                            if name.eq_ignore_ascii_case("manifest.sii") {
+                                manifest_idx = Some(i);
+                            }
+                            path_to_idx.entry(name.to_lowercase()).or_insert(i);
+                            if internal_paths.len() < MAX_INTERNAL_PATHS {
+                                internal_paths.push(name);
+                            } else {
+                                paths_truncated = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(idx) = manifest_idx {
+                    if let Ok(mf) = archive.by_index(idx) {
+                        let mut buf = Vec::new();
+                        if mf.take(512 * 1024).read_to_end(&mut buf).is_ok() {
+                            manifest_text = String::from_utf8_lossy(&buf).into_owned();
+                        }
+                    }
+                }
+                if !manifest_text.is_empty() {
+                    parsed = parse_manifest_sii(&manifest_text);
+                }
+                if let Some(ref desc_file) = parsed.description_file {
+                    let clean = desc_file.replace('\\', "/");
+                    let clean = clean.trim_start_matches('/');
+                    if !clean.contains("..") {
+                        if let Some(&d_idx) = path_to_idx.get(&clean.to_lowercase()) {
+                            if let Ok(df) = archive.by_index(d_idx) {
+                                let mut buf = Vec::new();
+                                if df.take(64 * 1024).read_to_end(&mut buf).is_ok() {
+                                    description_text = String::from_utf8_lossy(&buf).into_owned();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref icon_file) = parsed.icon {
+                    let clean = icon_file.replace('\\', "/");
+                    let clean = clean.trim_start_matches('/');
+                    if !clean.contains("..") {
+                        icon_rel_path = internal_paths
+                            .iter()
+                            .find(|p| p.eq_ignore_ascii_case(clean))
+                            .cloned();
+                    }
                 }
             }
         }
@@ -299,9 +383,12 @@ fn read_zip_mod(
     CachedMod {
         mtime_secs,
         size_bytes,
+        file_count: 1,
+        paths_hash: 0,
         info,
         icon_rel_path,
         internal_paths,
+        paths_truncated,
     }
 }
 
@@ -312,9 +399,9 @@ fn read_directory_mod(
     workshop_id: Option<String>,
     known_titles: &HashMap<String, String>,
 ) -> CachedMod {
-    let (mtime_secs, size_bytes, modified_at) = file_mtime_and_size(dir_path);
+    let (mtime_secs, size_bytes, file_count, paths_hash, modified_at) = dir_stats(dir_path);
     let manifest_path = dir_path.join("manifest.sii");
-    let manifest_text = fs::read_to_string(&manifest_path).unwrap_or_default();
+    let manifest_text = read_file_lossy_capped(&manifest_path, 512 * 1024).unwrap_or_default();
     let parsed = if manifest_text.is_empty() {
         Default::default()
     } else {
@@ -324,8 +411,8 @@ fn read_directory_mod(
     let mut description_text = String::new();
     if let Some(ref desc_file) = parsed.description_file {
         if let Some(desc_path) = safe_resolve_under(dir_path, desc_file) {
-            if let Ok(txt) = fs::read_to_string(&desc_path) {
-                description_text = txt.chars().take(65536).collect();
+            if let Some(txt) = read_file_lossy_capped(&desc_path, 64 * 1024) {
+                description_text = txt;
             }
         }
     }
@@ -339,7 +426,7 @@ fn read_directory_mod(
         }
     }
 
-    let internal_paths = walk_dir_relative(dir_path, 5000);
+    let (internal_paths, paths_truncated) = walk_dir_relative(dir_path, MAX_INTERNAL_PATHS);
     let fallback_name = dir_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -381,9 +468,50 @@ fn read_directory_mod(
     CachedMod {
         mtime_secs,
         size_bytes,
+        file_count,
+        paths_hash,
         info,
         icon_rel_path,
         internal_paths,
+        paths_truncated,
+    }
+}
+
+fn mod_entry_precedence(info: &ModInfo) -> u8 {
+    let lower = info.file_path.to_lowercase();
+    if lower.ends_with(".scs") {
+        3
+    } else if lower.ends_with(".zip") {
+        2
+    } else {
+        1
+    }
+}
+
+fn insert_dedup_mod(
+    by_pkg: &mut HashMap<String, (ModInfo, Vec<String>)>,
+    warnings: &mut Vec<String>,
+    info: ModInfo,
+    internal_paths: Vec<String>,
+) {
+    let pkg = info.package_id.clone();
+    if let Some((existing, _)) = by_pkg.get(&pkg) {
+        let new_prec = mod_entry_precedence(&info);
+        let old_prec = mod_entry_precedence(existing);
+        if new_prec > old_prec {
+            warnings.push(format!(
+                "Duplicate mod package_id '{pkg}': preferring '{}' over '{}'.",
+                info.file_path, existing.file_path
+            ));
+            by_pkg.insert(pkg, (info, internal_paths));
+        } else {
+            warnings.push(format!(
+                "Duplicate mod package_id '{pkg}': keeping '{}' and ignoring '{}'.",
+                existing.file_path, info.file_path
+            ));
+        }
+    } else {
+        by_pkg.insert(pkg, (info, internal_paths));
     }
 }
 
@@ -391,27 +519,49 @@ pub fn scan_all_mods(
     paths: &DiscoveredPaths,
     known_titles: &HashMap<String, String>,
     cache: &mut HashMap<String, CachedMod>,
-) -> (Vec<ModInfo>, HashMap<String, Vec<String>>) {
-    let mut mods = Vec::new();
-    let mut internal_paths_by_pkg = HashMap::new();
+) -> (Vec<ModInfo>, HashMap<String, Vec<String>>, Vec<String>) {
+    let mut by_pkg: HashMap<String, (ModInfo, Vec<String>)> = HashMap::new();
+    let mut warnings = Vec::new();
 
     if let Some(ref local_dir) = paths.local_mod_dir {
         if let Ok(entries) = fs::read_dir(local_dir) {
-            for ent in entries.flatten() {
-                let full_path = ent.path();
+            let mut sorted_paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            sorted_paths.sort();
+            for full_path in sorted_paths {
                 let key = full_path.to_string_lossy().into_owned();
                 if full_path.is_dir() {
-                    let pkg_id = ent.file_name().to_string_lossy().into_owned();
-                    let cached = read_directory_mod(
-                        &full_path,
-                        pkg_id.clone(),
-                        ModSource::Local,
-                        None,
-                        known_titles,
+                    let pkg_id = full_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let (mtime_secs, size_bytes, file_count, paths_hash, _) = dir_stats(&full_path);
+                    let cached = match cache.get(&key) {
+                        Some(c)
+                            if c.mtime_secs == mtime_secs
+                                && c.size_bytes == size_bytes
+                                && c.file_count == file_count
+                                && c.paths_hash == paths_hash =>
+                        {
+                            c.clone()
+                        }
+                        _ => {
+                            let c = read_directory_mod(
+                                &full_path,
+                                pkg_id.clone(),
+                                ModSource::Local,
+                                None,
+                                known_titles,
+                            );
+                            cache.insert(key, c.clone());
+                            c
+                        }
+                    };
+                    insert_dedup_mod(
+                        &mut by_pkg,
+                        &mut warnings,
+                        cached.info,
+                        cached.internal_paths,
                     );
-                    internal_paths_by_pkg.insert(pkg_id, cached.internal_paths.clone());
-                    mods.push(cached.info.clone());
-                    cache.insert(key, cached);
                 } else if full_path.is_file() {
                     let ext = full_path
                         .extension()
@@ -439,8 +589,12 @@ pub fn scan_all_mods(
                                 c
                             }
                         };
-                        internal_paths_by_pkg.insert(pkg_id, cached.internal_paths.clone());
-                        mods.push(cached.info);
+                        insert_dedup_mod(
+                            &mut by_pkg,
+                            &mut warnings,
+                            cached.info,
+                            cached.internal_paths,
+                        );
                     }
                 }
             }
@@ -465,7 +619,7 @@ pub fn scan_all_mods(
                 let mut target_path: Option<PathBuf> = None;
                 let versions_path = ws_dir.join("versions.sii");
                 if versions_path.is_file() {
-                    if let Ok(txt) = fs::read_to_string(&versions_path) {
+                    if let Some(txt) = read_file_lossy_capped(&versions_path, 512 * 1024) {
                         let entries = parse_versions_sii(&txt);
                         if let Some(chosen) =
                             select_workshop_version_entry(&entries, paths.ets2_version.as_deref())
@@ -510,37 +664,63 @@ pub fn scan_all_mods(
                 }
 
                 let key = target.to_string_lossy().into_owned();
-                let (mtime_secs, size_bytes, _) = file_mtime_and_size(&target);
-                let cached = match cache.get(&key) {
-                    Some(c) if c.mtime_secs == mtime_secs && c.size_bytes == size_bytes => {
-                        c.clone()
+                let cached = if target.is_dir() {
+                    let (mtime_secs, size_bytes, file_count, paths_hash, _) = dir_stats(&target);
+                    match cache.get(&key) {
+                        Some(c)
+                            if c.mtime_secs == mtime_secs
+                                && c.size_bytes == size_bytes
+                                && c.file_count == file_count
+                                && c.paths_hash == paths_hash =>
+                        {
+                            c.clone()
+                        }
+                        _ => {
+                            let c = read_directory_mod(
+                                &target,
+                                package_id.clone(),
+                                ModSource::Workshop,
+                                Some(workshop_id.clone()),
+                                known_titles,
+                            );
+                            cache.insert(key, c.clone());
+                            c
+                        }
                     }
-                    _ => {
-                        let c = if target.is_dir() {
-                            read_directory_mod(
+                } else {
+                    let (mtime_secs, size_bytes, _) = file_mtime_and_size(&target);
+                    match cache.get(&key) {
+                        Some(c) if c.mtime_secs == mtime_secs && c.size_bytes == size_bytes => {
+                            c.clone()
+                        }
+                        _ => {
+                            let c = read_zip_mod(
                                 &target,
                                 package_id.clone(),
                                 ModSource::Workshop,
                                 Some(workshop_id.clone()),
                                 known_titles,
-                            )
-                        } else {
-                            read_zip_mod(
-                                &target,
-                                package_id.clone(),
-                                ModSource::Workshop,
-                                Some(workshop_id.clone()),
-                                known_titles,
-                            )
-                        };
-                        cache.insert(key, c.clone());
-                        c
+                            );
+                            cache.insert(key, c.clone());
+                            c
+                        }
                     }
                 };
-                internal_paths_by_pkg.insert(package_id, cached.internal_paths.clone());
-                mods.push(cached.info);
+                insert_dedup_mod(
+                    &mut by_pkg,
+                    &mut warnings,
+                    cached.info,
+                    cached.internal_paths,
+                );
             }
         }
+    }
+
+    let mut mods = Vec::with_capacity(by_pkg.len());
+    let mut internal_paths_by_pkg = HashMap::with_capacity(by_pkg.len());
+    for (pkg_id, (info, paths)) in by_pkg {
+        internal_paths_by_pkg.insert(pkg_id, paths);
+        mods.push(info);
     }
 
     mods.sort_by(|a, b| {
@@ -548,7 +728,7 @@ pub fn scan_all_mods(
             .to_lowercase()
             .cmp(&b.display_name.to_lowercase())
     });
-    (mods, internal_paths_by_pkg)
+    (mods, internal_paths_by_pkg, warnings)
 }
 
 pub fn get_mod_icon_bytes(mod_info: &ModInfo, icon_rel_path: &str) -> Option<Vec<u8>> {
@@ -566,7 +746,8 @@ pub fn get_mod_icon_bytes(mod_info: &ModInfo, icon_rel_path: &str) -> Option<Vec
                 let matched = archive
                     .by_index_raw(i)
                     .ok()
-                    .map(|e| e.name().replace('\\', "/").eq_ignore_ascii_case(&target))
+                    .and_then(|e| e.name().ok().map(|n| n.replace('\\', "/")))
+                    .map(|n| n.eq_ignore_ascii_case(&target))
                     .unwrap_or(false);
                 if matched {
                     if let Ok(entry) = archive.by_index(i) {

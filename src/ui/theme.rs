@@ -63,6 +63,26 @@ fn install_windows_fonts(ctx: &egui::Context) {
         }
     }
 
+    let cjk_candidates = [
+        ("cjk_msyh", "C:\\Windows\\Fonts\\msyh.ttc"),
+        ("cjk_yugoth", "C:\\Windows\\Fonts\\YuGothR.ttc"),
+        ("cjk_malgun", "C:\\Windows\\Fonts\\malgun.ttf"),
+        ("cjk_simsun", "C:\\Windows\\Fonts\\simsun.ttc"),
+    ];
+    for (name, path) in cjk_candidates {
+        if let Ok(bytes) = fs::read(path) {
+            fonts
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+                fam.push(name.to_owned());
+            }
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
+                fam.push(name.to_owned());
+            }
+        }
+    }
+
     ctx.set_fonts(fonts);
 }
 
