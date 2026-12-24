@@ -13,6 +13,29 @@ use crate::types::ModInfo;
 const MAX_EXTRACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_TOTAL_EXTRACT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+fn is_month_name(tok: &str) -> bool {
+    matches!(
+        tok,
+        "Jan"
+            | "Feb"
+            | "Mar"
+            | "Apr"
+            | "May"
+            | "Jun"
+            | "Jul"
+            | "Aug"
+            | "Sep"
+            | "Oct"
+            | "Nov"
+            | "Dec"
+    )
+}
+
+fn is_iso_date(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 10 && b[4] == b'-' && b[7] == b'-'
+}
+
 pub fn parse_tar_verbose_listing(
     stdout: &str,
     max_file_bytes: u64,
@@ -33,11 +56,43 @@ pub fn parse_tar_verbose_listing(
         if first_ch == 'd' {
             continue;
         }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 6 {
+
+        let mut tok_spans: Vec<(usize, usize, &str)> = Vec::new();
+        let mut idx = 0;
+        let bytes = line.as_bytes();
+        while idx < bytes.len() {
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx >= bytes.len() {
+                break;
+            }
+            let start = idx;
+            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            tok_spans.push((start, idx, &line[start..idx]));
+        }
+        if tok_spans.len() < 6 {
             continue;
         }
-        let name = tokens.last().copied().unwrap_or("").replace('\\', "/");
+
+        let (size_tok_idx, name_tok_idx) =
+            if let Some(m_pos) = tok_spans.iter().position(|(_, _, t)| is_month_name(t)) {
+                if m_pos == 0 || m_pos + 3 >= tok_spans.len() {
+                    continue;
+                }
+                (m_pos - 1, m_pos + 3)
+            } else if let Some(d_pos) = tok_spans.iter().position(|(_, _, t)| is_iso_date(t)) {
+                if d_pos == 0 || d_pos + 2 >= tok_spans.len() {
+                    continue;
+                }
+                (d_pos - 1, d_pos + 2)
+            } else {
+                (4, tok_spans.len() - 1)
+            };
+
+        let name = line[tok_spans[name_tok_idx].0..].trim().replace('\\', "/");
         if name.is_empty()
             || name.contains("..")
             || name.contains(':')
@@ -49,11 +104,10 @@ pub fn parse_tar_verbose_listing(
         if !name.to_lowercase().ends_with(".scs") {
             continue;
         }
-        // bsdtar -tvf: perms links owner group size month day time/year name
-        let size = tokens[4]
+        let size = tok_spans[size_tok_idx]
+            .2
             .parse::<u64>()
-            .ok()
-            .ok_or_else(|| format!("Could not determine archive entry size for {name}"))?;
+            .map_err(|_| format!("Could not determine archive entry size for {name}"))?;
         if size > max_file_bytes {
             return Err(format!(
                 "Archive entry {name} ({size} bytes) exceeds per-file extraction limit."
@@ -69,6 +123,70 @@ pub fn parse_tar_verbose_listing(
     }
 
     Ok(entries)
+}
+
+pub fn validate_tar_entries(
+    stdout: &str,
+    requested_entries: &[String],
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    let validated = parse_tar_verbose_listing(stdout, max_file_bytes, max_total_bytes)?;
+    let valid_set: HashMap<String, u64> = validated.into_iter().collect();
+    for req in requested_entries {
+        let norm = req.replace('\\', "/");
+        if !valid_set.contains_key(&norm) {
+            return Err(format!(
+                "Archive preflight could not validate requested entry: {norm}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn commit_staged_files(staged: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut committed: Vec<PathBuf> = Vec::new();
+
+    for (tmp, dest) in staged {
+        if dest.exists() {
+            let bak = dest.with_extension(format!("rollback.{}", Uuid::new_v4()));
+            if let Err(e) = fs::rename(dest, &bak) {
+                rollback_staged(staged, &committed, &backups);
+                return Err(format!(
+                    "Failed to stage backup for {}: {e}",
+                    dest.display()
+                ));
+            }
+            backups.push((dest.clone(), bak));
+        }
+        if let Err(e) = fs::rename(tmp, dest) {
+            rollback_staged(staged, &committed, &backups);
+            return Err(format!("Failed to commit {}: {e}", dest.display()));
+        }
+        committed.push(dest.clone());
+    }
+
+    for (_, bak) in backups {
+        let _ = fs::remove_file(bak);
+    }
+    Ok(())
+}
+
+fn rollback_staged(
+    staged: &[(PathBuf, PathBuf)],
+    committed: &[PathBuf],
+    backups: &[(PathBuf, PathBuf)],
+) {
+    for (tmp, _) in staged {
+        let _ = fs::remove_file(tmp);
+    }
+    for dest in committed {
+        let _ = fs::remove_file(dest);
+    }
+    for (dest, bak) in backups {
+        let _ = fs::rename(bak, dest);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,6 +415,8 @@ pub fn install_download_candidate(
                     return Err("ZIP aggregate extraction size exceeds 8 GiB limit.".into());
                 }
             }
+            let mut total_written: u64 = 0;
+            let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
             for entry_path in entries {
                 let Some(base_name) = Path::new(entry_path).file_name().and_then(|s| s.to_str())
                 else {
@@ -310,32 +430,40 @@ pub fn install_download_candidate(
                 {
                     continue;
                 }
-                let mut zf = archive.by_name(entry_path).map_err(|e| e.to_string())?;
+                let mut zf = archive.by_name(entry_path).map_err(|e| {
+                    rollback_staged(&staged, &[], &[]);
+                    e.to_string()
+                })?;
+                let remaining = MAX_TOTAL_EXTRACT_BYTES.saturating_sub(total_written);
+                let cap = MAX_EXTRACT_BYTES.min(remaining);
                 let dest = local_mod_dir.join(base_name);
                 let tmp = local_mod_dir.join(format!("{base_name}.{}.tmp", Uuid::new_v4()));
                 let copy_res = (|| -> Result<u64, String> {
                     let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
-                    let mut limited = (&mut zf).take(MAX_EXTRACT_BYTES + 1);
+                    let mut limited = (&mut zf).take(cap + 1);
                     io::copy(&mut limited, &mut out).map_err(|e| e.to_string())
                 })();
                 match copy_res {
-                    Ok(n) if n <= MAX_EXTRACT_BYTES => {
-                        if let Err(e) = fs::rename(&tmp, &dest) {
-                            let _ = fs::remove_file(&tmp);
-                            return Err(e.to_string());
-                        }
+                    Ok(n) if n <= cap => {
+                        total_written = total_written.saturating_add(n);
+                        staged.push((tmp, dest));
                     }
                     Ok(_) => {
                         let _ = fs::remove_file(&tmp);
+                        rollback_staged(&staged, &[], &[]);
                         return Err(format!(
-                            "Archive entry {base_name} exceeds 4 GiB extraction limit."
+                            "Archive entry {base_name} exceeds extraction size limit."
                         ));
                     }
                     Err(e) => {
                         let _ = fs::remove_file(&tmp);
+                        rollback_staged(&staged, &[], &[]);
                         return Err(e);
                     }
                 }
+            }
+            commit_staged_files(&staged)?;
+            for (_, dest) in staged {
                 if let Some(stem) = dest.file_stem().and_then(|s| s.to_str()) {
                     installed_stems.push(stem.to_string());
                 }
@@ -352,7 +480,7 @@ pub fn install_download_candidate(
                 return Err(format!("Failed to inspect archive: {}", err.trim()));
             }
             let stdout = String::from_utf8_lossy(&list_out.stdout);
-            parse_tar_verbose_listing(&stdout, MAX_EXTRACT_BYTES, MAX_TOTAL_EXTRACT_BYTES)?;
+            validate_tar_entries(&stdout, entries, MAX_EXTRACT_BYTES, MAX_TOTAL_EXTRACT_BYTES)?;
 
             let extract_dir = local_mod_dir.join(format!(".hp_extract_{}", Uuid::new_v4()));
             fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
@@ -371,6 +499,8 @@ pub fn install_download_candidate(
                     let err = String::from_utf8_lossy(&out.stderr);
                     return Err(format!("Failed to extract archive: {}", err.trim()));
                 }
+                let mut total_written: u64 = 0;
+                let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
                 for entry_path in entries {
                     let Some(base_name) =
                         Path::new(entry_path).file_name().and_then(|s| s.to_str())
@@ -386,22 +516,32 @@ pub fn install_download_candidate(
                         continue;
                     }
                     let extracted = extract_dir.join(entry_path.replace('/', "\\"));
-                    if !extracted.is_file() {
+                    let Ok(meta) = fs::symlink_metadata(&extracted) else {
                         continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        rollback_staged(&staged, &[], &[]);
+                        return Err(format!("Blocked non-regular/symlink file: {base_name}"));
                     }
-                    let size = fs::metadata(&extracted).map(|m| m.len()).unwrap_or(0);
-                    if size > MAX_EXTRACT_BYTES {
+                    let size = meta.len();
+                    total_written = total_written.saturating_add(size);
+                    if size > MAX_EXTRACT_BYTES || total_written > MAX_TOTAL_EXTRACT_BYTES {
+                        rollback_staged(&staged, &[], &[]);
                         return Err(format!(
-                            "Archive entry {base_name} exceeds 4 GiB extraction limit."
+                            "Archive entry {base_name} exceeds extraction size limit."
                         ));
                     }
                     let dest = local_mod_dir.join(base_name);
                     let tmp = local_mod_dir.join(format!("{base_name}.{}.tmp", Uuid::new_v4()));
-                    fs::copy(&extracted, &tmp).map_err(|e| e.to_string())?;
-                    if let Err(e) = fs::rename(&tmp, &dest) {
+                    if let Err(e) = fs::copy(&extracted, &tmp) {
                         let _ = fs::remove_file(&tmp);
+                        rollback_staged(&staged, &[], &[]);
                         return Err(e.to_string());
                     }
+                    staged.push((tmp, dest));
+                }
+                commit_staged_files(&staged)?;
+                for (_, dest) in staged {
                     if let Some(stem) = dest.file_stem().and_then(|s| s.to_str()) {
                         installed_stems.push(stem.to_string());
                     }
@@ -494,5 +634,26 @@ mod tests {
 
         let too_big = "-rw-r--r--  0 0      0          600 Dec 23 12:00 a.scs\n-rw-r--r--  0 0      0          600 Dec 23 12:00 b.scs\n";
         assert!(parse_tar_verbose_listing(too_big, 1000, 1000).is_err());
+
+        let spaced = "-rw-r--r--  0 0      0        12345 Dec 23 12:00 My Cool Mod v2.scs\n";
+        assert!(
+            validate_tar_entries(spaced, &["My Cool Mod v2.scs".into()], 100_000, 100_000).is_ok()
+        );
+        assert!(validate_tar_entries(spaced, &["Missing.scs".into()], 100_000, 100_000).is_err());
+    }
+
+    #[test]
+    fn commit_staged_files_rolls_back_on_partial_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("mod1.scs");
+        fs::write(&existing, b"original_v1").unwrap();
+        let tmp1 = dir.path().join("mod1.scs.tmp");
+        fs::write(&tmp1, b"updated_v2").unwrap();
+        let missing_tmp2 = dir.path().join("does_not_exist.tmp");
+        let dest2 = dir.path().join("mod2.scs");
+
+        let res = commit_staged_files(&[(tmp1, existing.clone()), (missing_tmp2, dest2)]);
+        assert!(res.is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"original_v1");
     }
 }

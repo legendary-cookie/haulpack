@@ -1,0 +1,733 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use flate2::read::ZlibDecoder;
+
+// Google CityHash64 v1.0.3 (exact version used by SCS Prism3D HashFS v1 and v2)
+const K0: u64 = 0xc3a5c85c97cb3127;
+const K1: u64 = 0xb492b66fbe98f273;
+const K2: u64 = 0x9ae16a3b2f90404f;
+const K3: u64 = 0xc949d7c7509e6557;
+const KMUL: u64 = 0x9ddfea08eb382d69;
+
+#[inline]
+fn fetch64(s: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(s[off..off + 8].try_into().unwrap())
+}
+
+#[inline]
+fn fetch32(s: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(s[off..off + 4].try_into().unwrap())
+}
+
+#[inline]
+fn shift_mix(val: u64) -> u64 {
+    val ^ (val >> 47)
+}
+
+#[inline]
+fn hash_len_16(u: u64, v: u64) -> u64 {
+    let mut a = (u ^ v).wrapping_mul(KMUL);
+    a ^= a >> 47;
+    let mut b = (v ^ a).wrapping_mul(KMUL);
+    b ^= b >> 47;
+    b = b.wrapping_mul(KMUL);
+    b
+}
+
+fn hash_len_0_to_16(s: &[u8]) -> u64 {
+    let len = s.len();
+    if len > 8 {
+        let a = fetch64(s, 0);
+        let b = fetch64(s, len - 8);
+        return hash_len_16(a, b.wrapping_add(len as u64).rotate_right(len as u32)) ^ b;
+    }
+    if len >= 4 {
+        let a = fetch32(s, 0) as u64;
+        return hash_len_16(
+            (len as u64).wrapping_add(a << 3),
+            fetch32(s, len - 4) as u64,
+        );
+    }
+    if len > 0 {
+        let a = s[0] as u32;
+        let b = s[len >> 1] as u32;
+        let c = s[len - 1] as u32;
+        let y = a.wrapping_add(b << 8);
+        let z = (len as u32).wrapping_add(c << 2);
+        return shift_mix((y as u64).wrapping_mul(K2) ^ (z as u64).wrapping_mul(K3))
+            .wrapping_mul(K2);
+    }
+    K2
+}
+
+fn hash_len_17_to_32(s: &[u8]) -> u64 {
+    let len = s.len();
+    let a = fetch64(s, 0).wrapping_mul(K1);
+    let b = fetch64(s, 8);
+    let c = fetch64(s, len - 8).wrapping_mul(K2);
+    let d = fetch64(s, len - 16).wrapping_mul(K0);
+    hash_len_16(
+        a.wrapping_sub(b)
+            .rotate_right(43)
+            .wrapping_add(c.rotate_right(30))
+            .wrapping_add(d),
+        a.wrapping_add(b ^ K3)
+            .rotate_right(20)
+            .wrapping_sub(c)
+            .wrapping_add(len as u64),
+    )
+}
+
+fn hash_len_33_to_64(s: &[u8]) -> u64 {
+    let len = s.len();
+    let mut z = fetch64(s, 24);
+    let mut a = fetch64(s, 0).wrapping_add(
+        (len as u64)
+            .wrapping_add(fetch64(s, len - 16))
+            .wrapping_mul(K0),
+    );
+    let mut b = a.wrapping_add(z).rotate_right(52);
+    let mut c = a.rotate_right(37);
+    a = a.wrapping_add(fetch64(s, 8));
+    c = c.wrapping_add(a.rotate_right(7));
+    a = a.wrapping_add(fetch64(s, 16));
+    let vf = a.wrapping_add(z);
+    let vs = b.wrapping_add(a.rotate_right(31)).wrapping_add(c);
+    a = fetch64(s, 16).wrapping_add(fetch64(s, len - 32));
+    z = fetch64(s, len - 8);
+    b = a.wrapping_add(z).rotate_right(52);
+    c = a.rotate_right(37);
+    a = a.wrapping_add(fetch64(s, len - 24));
+    c = c.wrapping_add(a.rotate_right(7));
+    a = a.wrapping_add(fetch64(s, len - 16));
+    let wf = a.wrapping_add(z);
+    let ws = b.wrapping_add(a.rotate_right(31)).wrapping_add(c);
+    let r = shift_mix(
+        vf.wrapping_add(ws)
+            .wrapping_mul(K2)
+            .wrapping_add(wf.wrapping_add(vs).wrapping_mul(K0)),
+    );
+    shift_mix(r.wrapping_mul(K0).wrapping_add(vs)).wrapping_mul(K2)
+}
+
+fn weak_hash_len_32_with_seeds(
+    w: u64,
+    x: u64,
+    y: u64,
+    z: u64,
+    mut a: u64,
+    mut b: u64,
+) -> (u64, u64) {
+    a = a.wrapping_add(w);
+    b = (b.wrapping_add(a).wrapping_add(z)).rotate_right(21);
+    let c = a;
+    a = a.wrapping_add(x);
+    a = a.wrapping_add(y);
+    b = b.wrapping_add(a.rotate_right(44));
+    (a.wrapping_add(z), b.wrapping_add(c))
+}
+
+fn weak_hash_len_32_with_seeds_slice(s: &[u8], off: usize, a: u64, b: u64) -> (u64, u64) {
+    weak_hash_len_32_with_seeds(
+        fetch64(s, off),
+        fetch64(s, off + 8),
+        fetch64(s, off + 16),
+        fetch64(s, off + 24),
+        a,
+        b,
+    )
+}
+
+pub fn cityhash64(s: &[u8]) -> u64 {
+    let len = s.len();
+    if len <= 32 {
+        if len <= 16 {
+            return hash_len_0_to_16(s);
+        }
+        return hash_len_17_to_32(s);
+    } else if len <= 64 {
+        return hash_len_33_to_64(s);
+    }
+
+    let mut x = fetch64(s, len - 40);
+    let mut y = fetch64(s, len - 16).wrapping_add(fetch64(s, len - 56));
+    let mut z = hash_len_16(
+        fetch64(s, len - 48).wrapping_add(len as u64),
+        fetch64(s, len - 24),
+    );
+    let mut v = weak_hash_len_32_with_seeds_slice(s, len - 64, len as u64, z);
+    let mut w = weak_hash_len_32_with_seeds_slice(s, len - 32, y.wrapping_add(K1), x);
+    x = x.wrapping_mul(K1).wrapping_add(fetch64(s, 0));
+
+    let mut pos = 0;
+    let mut rem = (len - 1) & !63;
+    while rem > 0 {
+        x = (x
+            .wrapping_add(y)
+            .wrapping_add(v.0)
+            .wrapping_add(fetch64(s, pos + 8)))
+        .rotate_right(37)
+        .wrapping_mul(K1);
+        y = (y.wrapping_add(v.1).wrapping_add(fetch64(s, pos + 48)))
+            .rotate_right(42)
+            .wrapping_mul(K1);
+        x ^= w.1;
+        y = y.wrapping_add(v.0).wrapping_add(fetch64(s, pos + 40));
+        z = z.wrapping_add(w.0).rotate_right(33).wrapping_mul(K1);
+        v = weak_hash_len_32_with_seeds_slice(s, pos, v.1.wrapping_mul(K1), x.wrapping_add(w.0));
+        w = weak_hash_len_32_with_seeds_slice(
+            s,
+            pos + 32,
+            z.wrapping_add(w.1),
+            y.wrapping_add(fetch64(s, pos + 16)),
+        );
+        std::mem::swap(&mut z, &mut x);
+        pos += 64;
+        rem -= 64;
+    }
+
+    hash_len_16(
+        hash_len_16(v.0, w.0)
+            .wrapping_add(shift_mix(y).wrapping_mul(K1))
+            .wrapping_add(z),
+        hash_len_16(v.1, w.1).wrapping_add(x),
+    )
+}
+
+pub fn hash_path_with_salt(path: &str, salt: u16) -> u64 {
+    if salt == 0 {
+        cityhash64(path.as_bytes())
+    } else {
+        let salted = format!("{salt}{path}");
+        cityhash64(salted.as_bytes())
+    }
+}
+
+pub fn compute_file_fingerprint(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut buf = Vec::with_capacity(131_080);
+    buf.extend_from_slice(&len.to_le_bytes());
+
+    let head_len = (len as usize).min(65_536);
+    let mut head = vec![0u8; head_len];
+    file.read_exact(&mut head).ok()?;
+    buf.extend_from_slice(&head);
+
+    if len > 65_536 {
+        let tail_len = ((len - 65_536) as usize).min(65_536);
+        file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
+        let mut tail = vec![0u8; tail_len];
+        file.read_exact(&mut tail).ok()?;
+        buf.extend_from_slice(&tail);
+    }
+
+    let h = cityhash64(&buf);
+    Some(format!("{h:016x}"))
+}
+
+pub fn compute_dir_fingerprint(internal_paths: &[String], size_bytes: u64) -> String {
+    let mut sorted: Vec<&str> = internal_paths.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let mut buf = Vec::with_capacity(sorted.len() * 24 + 16);
+    buf.extend_from_slice(&size_bytes.to_le_bytes());
+    buf.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+    for p in sorted {
+        buf.extend_from_slice(p.as_bytes());
+        buf.push(0);
+    }
+    let h = cityhash64(&buf);
+    format!("{h:016x}")
+}
+
+#[derive(Debug, Clone)]
+struct HashFsEntry {
+    offset: u64,
+    csize: u64,
+    usize_bytes: u64,
+    is_dir: bool,
+    compressed: bool,
+}
+
+pub struct HashFsArchive {
+    file: File,
+    version: u16,
+    salt: u16,
+    entries: HashMap<u64, HashFsEntry>,
+}
+
+const MAX_TABLE_BYTES: u64 = 64 * 1024 * 1024;
+
+impl HashFsArchive {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+        if file_len < 32 {
+            return Err("HashFS file too small".into());
+        }
+
+        let mut hdr = [0u8; 44];
+        let to_read = (file_len as usize).min(44);
+        file.read_exact(&mut hdr[..to_read])
+            .map_err(|e| e.to_string())?;
+        if &hdr[0..4] != b"SCS#" {
+            return Err("Not an SCS# HashFS archive".into());
+        }
+        let version = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let salt = u16::from_le_bytes([hdr[6], hdr[7]]);
+        if &hdr[8..12] != b"CITY" {
+            return Err("Unsupported HashFS hash method".into());
+        }
+
+        let mut entries = HashMap::new();
+
+        match version {
+            1 => {
+                let entry_count = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                let start_offset = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as u64;
+                let table_bytes = (entry_count as u64).saturating_mul(32);
+                if table_bytes > MAX_TABLE_BYTES
+                    || start_offset.saturating_add(table_bytes) > file_len
+                {
+                    return Err("HashFS v1 entry table out of bounds".into());
+                }
+                file.seek(SeekFrom::Start(start_offset))
+                    .map_err(|e| e.to_string())?;
+                let mut raw = vec![0u8; table_bytes as usize];
+                file.read_exact(&mut raw).map_err(|e| e.to_string())?;
+
+                entries.reserve(entry_count);
+                for i in 0..entry_count {
+                    let b = &raw[i * 32..(i + 1) * 32];
+                    let hash = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let offset = u64::from_le_bytes(b[8..16].try_into().unwrap());
+                    let flags = u32::from_le_bytes(b[16..20].try_into().unwrap());
+                    let usize_bytes = u32::from_le_bytes(b[24..28].try_into().unwrap()) as u64;
+                    let csize = u32::from_le_bytes(b[28..32].try_into().unwrap()) as u64;
+                    entries.insert(
+                        hash,
+                        HashFsEntry {
+                            offset,
+                            csize,
+                            usize_bytes,
+                            is_dir: (flags & 1) != 0,
+                            compressed: (flags & 2) != 0,
+                        },
+                    );
+                }
+            }
+            2 => {
+                if to_read < 44 {
+                    return Err("HashFS v2 header truncated".into());
+                }
+                let entry_count = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                let entry_table_size = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as u64;
+                let _meta_count = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
+                let meta_table_size = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as u64;
+                let entry_table_start = u64::from_le_bytes(hdr[28..36].try_into().unwrap());
+                let meta_table_start = u64::from_le_bytes(hdr[36..44].try_into().unwrap());
+
+                if entry_table_size > MAX_TABLE_BYTES
+                    || meta_table_size > MAX_TABLE_BYTES
+                    || entry_table_start.saturating_add(entry_table_size) > file_len
+                    || meta_table_start.saturating_add(meta_table_size) > file_len
+                {
+                    return Err("HashFS v2 tables out of bounds".into());
+                }
+
+                file.seek(SeekFrom::Start(entry_table_start))
+                    .map_err(|e| e.to_string())?;
+                let mut et_comp = vec![0u8; entry_table_size as usize];
+                file.read_exact(&mut et_comp).map_err(|e| e.to_string())?;
+                let mut et_raw = Vec::new();
+                ZlibDecoder::new(&et_comp[..])
+                    .take(MAX_TABLE_BYTES + 1)
+                    .read_to_end(&mut et_raw)
+                    .map_err(|e| format!("HashFS v2 entry table zlib error: {e}"))?;
+                if et_raw.len() as u64 > MAX_TABLE_BYTES || et_raw.len() < entry_count * 16 {
+                    return Err("HashFS v2 entry table invalid size".into());
+                }
+
+                file.seek(SeekFrom::Start(meta_table_start))
+                    .map_err(|e| e.to_string())?;
+                let mut mt_comp = vec![0u8; meta_table_size as usize];
+                file.read_exact(&mut mt_comp).map_err(|e| e.to_string())?;
+                let mut mt_raw = Vec::new();
+                ZlibDecoder::new(&mt_comp[..])
+                    .take(MAX_TABLE_BYTES + 1)
+                    .read_to_end(&mut mt_raw)
+                    .map_err(|e| format!("HashFS v2 meta table zlib error: {e}"))?;
+                if mt_raw.len() as u64 > MAX_TABLE_BYTES {
+                    return Err("HashFS v2 meta table too large".into());
+                }
+
+                let meta_words: Vec<u32> = mt_raw
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+
+                entries.reserve(entry_count);
+                for i in 0..entry_count {
+                    let b = &et_raw[i * 16..(i + 1) * 16];
+                    let hash = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let meta_idx = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+                    let flags = b[14];
+                    if meta_idx + 5 > meta_words.len() {
+                        continue;
+                    }
+                    let w0 = meta_words[meta_idx];
+                    let meta_type = (w0 >> 24) & 0x7F;
+                    // 0 = Plain file, 1 = Directory (5 u32 words)
+                    if meta_type != 0 && meta_type != 1 {
+                        continue;
+                    }
+                    let w1 = meta_words[meta_idx + 1];
+                    let w2 = meta_words[meta_idx + 2];
+                    let w4 = meta_words[meta_idx + 4];
+                    let comp_flags = w1 >> 28;
+                    let csize = (w1 & 0x0FFF_FFFF) as u64;
+                    let usize_bytes = (w2 & 0x0FFF_FFFF) as u64;
+                    let offset = (w4 as u64).saturating_mul(16);
+                    entries.insert(
+                        hash,
+                        HashFsEntry {
+                            offset,
+                            csize,
+                            usize_bytes,
+                            is_dir: (flags & 1) != 0 || meta_type == 1,
+                            compressed: comp_flags == 1,
+                        },
+                    );
+                }
+            }
+            other => return Err(format!("Unsupported HashFS version: {other}")),
+        }
+
+        Ok(Self {
+            file,
+            version,
+            salt,
+            entries,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+
+    fn read_entry_by_hash(&mut self, hash: u64, max_bytes: usize) -> Option<Vec<u8>> {
+        let ent = self.entries.get(&hash)?.clone();
+        if ent.csize == 0 || ent.csize > (max_bytes as u64).saturating_mul(4).max(8 * 1024 * 1024) {
+            return None;
+        }
+        self.file.seek(SeekFrom::Start(ent.offset)).ok()?;
+        let mut raw = vec![0u8; ent.csize as usize];
+        self.file.read_exact(&mut raw).ok()?;
+
+        if ent.compressed {
+            let mut out = Vec::with_capacity((ent.usize_bytes as usize).min(max_bytes));
+            ZlibDecoder::new(&raw[..])
+                .take(max_bytes as u64)
+                .read_to_end(&mut out)
+                .ok()?;
+            Some(out)
+        } else {
+            raw.truncate(max_bytes);
+            Some(raw)
+        }
+    }
+
+    pub fn read_entry(&mut self, rel_path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let cleaned = rel_path.replace('\\', "/");
+        let cleaned = cleaned.trim_start_matches('/');
+        let h = hash_path_with_salt(cleaned, self.salt);
+        self.read_entry_by_hash(h, max_bytes)
+    }
+
+    fn parse_dir_payload(&self, raw: &[u8]) -> Vec<(bool, String)> {
+        let mut items = Vec::new();
+        if self.version == 1 {
+            let text = String::from_utf8_lossy(raw);
+            for line in text.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Some(sub) = t.strip_prefix('*') {
+                    items.push((true, sub.to_string()));
+                } else {
+                    items.push((false, t.to_string()));
+                }
+            }
+        } else if self.version == 2 && raw.len() >= 4 {
+            let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+            if 4 + count > raw.len() {
+                return items;
+            }
+            let lengths = &raw[4..4 + count];
+            let mut pos = 4 + count;
+            for &l in lengths {
+                let len = l as usize;
+                if pos + len > raw.len() {
+                    break;
+                }
+                let name = String::from_utf8_lossy(&raw[pos..pos + len]).into_owned();
+                pos += len;
+                if let Some(sub) = name.strip_prefix('/') {
+                    items.push((true, sub.to_string()));
+                } else {
+                    items.push((false, name));
+                }
+            }
+        }
+        items
+    }
+
+    pub fn list_all_paths(&mut self, max_files: usize) -> Vec<String> {
+        let mut results = Vec::new();
+        let mut queue = VecDeque::new();
+        let mut visited_dirs = HashSet::new();
+
+        queue.push_back(String::new());
+        visited_dirs.insert(String::new());
+
+        while let Some(dir_path) = queue.pop_front() {
+            if results.len() >= max_files {
+                break;
+            }
+            let h = hash_path_with_salt(&dir_path, self.salt);
+            let is_dir = self.entries.get(&h).map(|e| e.is_dir).unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            let Some(payload) = self.read_entry_by_hash(h, 4 * 1024 * 1024) else {
+                continue;
+            };
+            for (child_is_dir, name) in self.parse_dir_payload(&payload) {
+                if name.is_empty() || name.contains("..") {
+                    continue;
+                }
+                let full = if dir_path.is_empty() {
+                    name
+                } else {
+                    format!("{dir_path}/{name}")
+                };
+                if child_is_dir {
+                    if visited_dirs.len() < 4000 && visited_dirs.insert(full.clone()) {
+                        queue.push_back(full);
+                    }
+                } else {
+                    results.push(full);
+                    if results.len() >= max_files {
+                        break;
+                    }
+                }
+            }
+        }
+
+        results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    fn zlib_compress(data: &[u8]) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn cityhash64_matches_known_scs_root_hash() {
+        assert_eq!(cityhash64(b""), 0x9ae16a3b2f90404f);
+        assert_ne!(cityhash64(b"manifest.sii"), 0);
+        assert_ne!(cityhash64(b"def/vehicle/truck/scania.rjl/data.sii"), 0);
+    }
+
+    #[test]
+    fn reads_synthetic_hashfs_v1_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scs_path = tmp.path().join("test_v1.scs");
+
+        let root_payload = b"*def\nmanifest.sii\n";
+        let def_payload = b"test.sii\n";
+        let manifest_raw = b"SiiNunit { mod_package : .pkg { display_name: \"HashFS v1 Mod\" } }";
+        let manifest_comp = zlib_compress(manifest_raw);
+
+        // Layout: 32-byte header + 3 entries (96 bytes) at offset 32, then payloads at offset 128
+        let mut buf = vec![0u8; 32 + 96];
+        buf[0..4].copy_from_slice(b"SCS#");
+        buf[4..6].copy_from_slice(&1u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+        buf[8..12].copy_from_slice(b"CITY");
+        buf[12..16].copy_from_slice(&3u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&32u32.to_le_bytes());
+
+        let off_root = buf.len() as u64;
+        buf.extend_from_slice(root_payload);
+        let off_def = buf.len() as u64;
+        buf.extend_from_slice(def_payload);
+        let off_manifest = buf.len() as u64;
+        buf.extend_from_slice(&manifest_comp);
+
+        let rows = [
+            (
+                cityhash64(b""),
+                off_root,
+                1u32,
+                root_payload.len() as u32,
+                root_payload.len() as u32,
+            ),
+            (
+                cityhash64(b"def"),
+                off_def,
+                1u32,
+                def_payload.len() as u32,
+                def_payload.len() as u32,
+            ),
+            (
+                cityhash64(b"manifest.sii"),
+                off_manifest,
+                2u32,
+                manifest_raw.len() as u32,
+                manifest_comp.len() as u32,
+            ),
+        ];
+
+        for (i, (h, off, fl, usz, csz)) in rows.iter().enumerate() {
+            let base = 32 + i * 32;
+            buf[base..base + 8].copy_from_slice(&h.to_le_bytes());
+            buf[base + 8..base + 16].copy_from_slice(&off.to_le_bytes());
+            buf[base + 16..base + 20].copy_from_slice(&fl.to_le_bytes());
+            buf[base + 24..base + 28].copy_from_slice(&usz.to_le_bytes());
+            buf[base + 28..base + 32].copy_from_slice(&csz.to_le_bytes());
+        }
+
+        std::fs::write(&scs_path, &buf).unwrap();
+
+        let mut arc = HashFsArchive::open(&scs_path).unwrap();
+        assert_eq!(arc.version(), 1);
+        let paths = arc.list_all_paths(100);
+        assert!(paths.contains(&"manifest.sii".to_string()));
+        assert!(paths.contains(&"def/test.sii".to_string()));
+        let mf = arc.read_entry("manifest.sii", 65536).unwrap();
+        assert_eq!(mf, manifest_raw);
+    }
+
+    #[test]
+    fn reads_synthetic_hashfs_v2_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scs_path = tmp.path().join("test_v2.scs");
+
+        // Root directory payload: 1 file "manifest.sii"
+        let mut root_raw = Vec::new();
+        root_raw.extend_from_slice(&1u32.to_le_bytes());
+        root_raw.push(12u8);
+        root_raw.extend_from_slice(b"manifest.sii");
+        let root_comp = zlib_compress(&root_raw);
+
+        let manifest_raw = b"SiiNunit { mod_package : .pkg { author: \"BelkaTest\" } }";
+        let manifest_comp = zlib_compress(manifest_raw);
+
+        let mut buf = vec![0u8; 64]; // header padded to 16-byte block
+        let root_block = (buf.len() / 16) as u32;
+        buf.extend_from_slice(&root_comp);
+        while !buf.len().is_multiple_of(16) {
+            buf.push(0);
+        }
+        let mf_block = (buf.len() / 16) as u32;
+        buf.extend_from_slice(&manifest_comp);
+        while !buf.len().is_multiple_of(16) {
+            buf.push(0);
+        }
+
+        let mut meta_words: Vec<u32> = Vec::new();
+        // Entry 0 (root dir) at meta_idx = 0
+        meta_words.extend_from_slice(&[
+            0x8100_0001,
+            (1u32 << 28) | (root_comp.len() as u32),
+            root_raw.len() as u32,
+            0,
+            root_block,
+        ]);
+        // Entry 1 (manifest.sii) at meta_idx = 5
+        meta_words.extend_from_slice(&[
+            0x8000_0002,
+            (1u32 << 28) | (manifest_comp.len() as u32),
+            manifest_raw.len() as u32,
+            0,
+            mf_block,
+        ]);
+        let mt_bytes: Vec<u8> = meta_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mt_comp = zlib_compress(&mt_bytes);
+
+        let mut et_bytes = Vec::new();
+        // entry 0: root
+        et_bytes.extend_from_slice(&cityhash64(b"").to_le_bytes());
+        et_bytes.extend_from_slice(&0u32.to_le_bytes());
+        et_bytes.extend_from_slice(&1u16.to_le_bytes());
+        et_bytes.push(1u8);
+        et_bytes.push(0u8);
+        // entry 1: manifest.sii
+        et_bytes.extend_from_slice(&cityhash64(b"manifest.sii").to_le_bytes());
+        et_bytes.extend_from_slice(&5u32.to_le_bytes());
+        et_bytes.extend_from_slice(&1u16.to_le_bytes());
+        et_bytes.push(0u8);
+        et_bytes.push(0u8);
+        let et_comp = zlib_compress(&et_bytes);
+
+        let et_start = buf.len() as u64;
+        buf.extend_from_slice(&et_comp);
+        let mt_start = buf.len() as u64;
+        buf.extend_from_slice(&mt_comp);
+
+        buf[0..4].copy_from_slice(b"SCS#");
+        buf[4..6].copy_from_slice(&2u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+        buf[8..12].copy_from_slice(b"CITY");
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&(et_comp.len() as u32).to_le_bytes());
+        buf[20..24].copy_from_slice(&(meta_words.len() as u32).to_le_bytes());
+        buf[24..28].copy_from_slice(&(mt_comp.len() as u32).to_le_bytes());
+        buf[28..36].copy_from_slice(&et_start.to_le_bytes());
+        buf[36..44].copy_from_slice(&mt_start.to_le_bytes());
+
+        std::fs::write(&scs_path, &buf).unwrap();
+
+        let mut arc = HashFsArchive::open(&scs_path).unwrap();
+        assert_eq!(arc.version(), 2);
+        let paths = arc.list_all_paths(100);
+        assert_eq!(paths, vec!["manifest.sii".to_string()]);
+        let mf = arc.read_entry("manifest.sii", 65536).unwrap();
+        assert_eq!(mf, manifest_raw);
+    }
+
+    #[test]
+    fn reads_real_local_belka_hashfs_v2_if_installed() {
+        let p = Path::new(
+            r"C:\Program Files (x86)\Steam\steamapps\workshop\content\227300\2661499223\universal.scs",
+        );
+        if !p.is_file() {
+            return;
+        }
+        let mut arc = HashFsArchive::open(p).unwrap();
+        assert_eq!(arc.version(), 2);
+        let paths = arc.list_all_paths(5000);
+        assert!(paths.iter().any(|x| x.eq_ignore_ascii_case("manifest.sii")));
+        assert!(paths.iter().any(|x| x.starts_with("def/")));
+        let mf = arc.read_entry("manifest.sii", 512 * 1024).unwrap();
+        let mf_txt = String::from_utf8_lossy(&mf);
+        assert!(mf_txt.contains("SiiNunit"));
+        let icon = arc.read_entry("bc.jpg", 5 * 1024 * 1024).unwrap();
+        assert!(icon.len() > 1000);
+    }
+}

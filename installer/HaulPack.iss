@@ -1,6 +1,6 @@
 [Setup]
 AppName=HaulPack
-AppVersion=1.1.0
+AppVersion=1.2.0
 AppPublisher=HaulPack
 DefaultDirName={localappdata}\Programs\HaulPack
 DefaultGroupName=HaulPack

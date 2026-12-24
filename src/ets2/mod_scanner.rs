@@ -7,6 +7,7 @@ use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
 
 use crate::ets2::discovery::DiscoveredPaths;
+use crate::ets2::hashfs::{compute_dir_fingerprint, compute_file_fingerprint, HashFsArchive};
 use crate::ets2::sii_parser::{
     parse_manifest_sii, parse_versions_sii, select_workshop_version_entry,
 };
@@ -150,6 +151,17 @@ fn read_zip_mod(
 
     if &magic == b"SCS#" {
         archive_type = ArchiveType::Hashfs;
+        if let Ok(mut arc) = HashFsArchive::open(file_path) {
+            internal_paths = arc.list_all_paths(5000);
+            let manifest_path = internal_paths
+                .iter()
+                .find(|p| p.eq_ignore_ascii_case("manifest.sii"))
+                .cloned()
+                .unwrap_or_else(|| "manifest.sii".to_string());
+            if let Some(mf_bytes) = arc.read_entry(&manifest_path, 512 * 1024) {
+                manifest_text = String::from_utf8_lossy(&mf_bytes).into_owned();
+            }
+        }
     } else if magic[0] == 0x50 && magic[1] == 0x4B {
         archive_type = ArchiveType::Zip;
         if let Ok(file) = File::open(file_path) {
@@ -218,6 +230,33 @@ fn read_zip_mod(
                     .cloned();
             }
         }
+    } else if archive_type == ArchiveType::Hashfs {
+        if let Ok(mut arc) = HashFsArchive::open(file_path) {
+            if let Some(ref desc_file) = parsed.description_file {
+                let clean = desc_file.replace('\\', "/");
+                let clean = clean.trim_start_matches('/');
+                if !clean.contains("..") {
+                    let target = internal_paths
+                        .iter()
+                        .find(|p| p.eq_ignore_ascii_case(clean))
+                        .map(String::as_str)
+                        .unwrap_or(clean);
+                    if let Some(bytes) = arc.read_entry(target, 64 * 1024) {
+                        description_text = String::from_utf8_lossy(&bytes).into_owned();
+                    }
+                }
+            }
+            if let Some(ref icon_file) = parsed.icon {
+                let clean = icon_file.replace('\\', "/");
+                let clean = clean.trim_start_matches('/');
+                if !clean.contains("..") {
+                    icon_rel_path = internal_paths
+                        .iter()
+                        .find(|p| p.eq_ignore_ascii_case(clean))
+                        .cloned();
+                }
+            }
+        }
     }
 
     let fallback_name = file_path
@@ -254,6 +293,7 @@ fn read_zip_mod(
         local_mtime_secs: mtime_secs,
         mp_optional: parsed.mp_optional,
         workshop_updated_at: None,
+        content_fingerprint: compute_file_fingerprint(file_path),
     };
 
     CachedMod {
@@ -313,6 +353,7 @@ fn read_directory_mod(
         known_titles,
     );
 
+    let content_fingerprint = Some(compute_dir_fingerprint(&internal_paths, size_bytes));
     let info = ModInfo {
         package_id,
         display_name,
@@ -334,6 +375,7 @@ fn read_directory_mod(
         local_mtime_secs: mtime_secs,
         mp_optional: parsed.mp_optional,
         workshop_updated_at: None,
+        content_fingerprint,
     };
 
     CachedMod {
@@ -538,7 +580,10 @@ pub fn get_mod_icon_bytes(mod_info: &ModInfo, icon_rel_path: &str) -> Option<Vec
             }
             found_bytes?
         }
-        ArchiveType::Hashfs => return None,
+        ArchiveType::Hashfs => {
+            let mut arc = HashFsArchive::open(Path::new(&mod_info.file_path)).ok()?;
+            arc.read_entry(icon_rel_path, 5 * 1024 * 1024)?
+        }
     };
 
     Some(bytes)

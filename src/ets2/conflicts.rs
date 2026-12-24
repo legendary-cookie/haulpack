@@ -167,16 +167,34 @@ const VANILLA_TRUCK_IDS: &[&str] = &[
     "westernstar.5700xe",
 ];
 
-fn detect_file_dependencies(
-    pack: &Modpack,
-    mods_by_id: &HashMap<String, ModInfo>,
+const VANILLA_TRAILER_PREFIXES: &[&str] = &[
+    "scs.",
+    "krone.",
+    "schwarzmuller.",
+    "feldbinder.",
+    "wielton.",
+    "tirsan.",
+    "kassbohrer.",
+    "koegel.",
+    "schmitz.",
+];
+
+fn is_vanilla_trailer(id: &str) -> bool {
+    VANILLA_TRAILER_PREFIXES.iter().any(|p| id.starts_with(p))
+}
+
+type DepProviders = HashMap<String, (usize, String)>;
+type DepAddonUses = Vec<(usize, String, String, &'static str)>;
+
+fn collect_dependency_edges(
+    pack_items: &[ModpackItem],
     internal_paths_by_pkg: &HashMap<String, Vec<String>>,
-) -> Vec<DependencyHint> {
+) -> (DepProviders, DepAddonUses) {
     let mut providers: HashMap<String, (usize, String)> = HashMap::new();
-    let mut addon_uses: Vec<(usize, String, String)> = Vec::new();
+    let mut addon_uses: Vec<(usize, String, String, &'static str)> = Vec::new();
     let mut seen_uses: HashSet<(String, String)> = HashSet::new();
 
-    for (idx, item) in pack.items.iter().enumerate() {
+    for (idx, item) in pack_items.iter().enumerate() {
         if !item.enabled {
             continue;
         }
@@ -184,42 +202,64 @@ fn detect_file_dependencies(
             continue;
         };
         let mut provided_here: HashSet<String> = HashSet::new();
-        let mut used_here: HashSet<String> = HashSet::new();
+        let mut used_here: HashSet<(String, &'static str)> = HashSet::new();
 
         for p in paths {
             let lower = p.to_lowercase();
-            let Some(rest) = lower.strip_prefix("def/vehicle/truck/") else {
-                continue;
-            };
-            let Some((truck_id, sub)) = rest.split_once('/') else {
-                continue;
-            };
-            if truck_id.is_empty() || VANILLA_TRUCK_IDS.contains(&truck_id) {
-                continue;
-            }
-            if sub == "data.sii" || sub.starts_with("chassis/") {
-                provided_here.insert(truck_id.to_string());
-            } else if sub.starts_with("accessory/")
-                || sub.starts_with("paint_job/")
-                || sub.starts_with("interior/")
-            {
-                used_here.insert(truck_id.to_string());
+            if let Some(rest) = lower.strip_prefix("def/vehicle/truck/") {
+                if let Some((truck_id, sub)) = rest.split_once('/') {
+                    if !truck_id.is_empty() && !VANILLA_TRUCK_IDS.contains(&truck_id) {
+                        let key = format!("truck:{truck_id}");
+                        if sub == "data.sii" || sub.starts_with("chassis/") {
+                            provided_here.insert(key);
+                        } else if sub.starts_with("accessory/")
+                            || sub.starts_with("paint_job/")
+                            || sub.starts_with("interior/")
+                        {
+                            used_here.insert((key, "custom truck"));
+                        }
+                    }
+                }
+            } else if let Some(rest) = lower.strip_prefix("def/vehicle/trailer_owned/") {
+                if let Some((trailer_id, sub)) = rest.split_once('/') {
+                    if !trailer_id.is_empty() && !is_vanilla_trailer(trailer_id) {
+                        let key = format!("trailer:{trailer_id}");
+                        if sub == "data.sii" || sub.starts_with("chassis/") {
+                            provided_here.insert(key);
+                        } else if sub.starts_with("accessory/")
+                            || sub.starts_with("paint_job/")
+                            || sub.starts_with("body/")
+                        {
+                            used_here.insert((key, "custom trailer"));
+                        }
+                    }
+                }
             }
         }
 
-        for tid in &provided_here {
+        for key in &provided_here {
             providers
-                .entry(tid.clone())
+                .entry(key.clone())
                 .or_insert((idx, item.package_id.clone()));
         }
-        for tid in used_here {
-            if !provided_here.contains(&tid)
-                && seen_uses.insert((item.package_id.clone(), tid.clone()))
+        for (key, kind) in used_here {
+            if !provided_here.contains(&key)
+                && seen_uses.insert((item.package_id.clone(), key.clone()))
             {
-                addon_uses.push((idx, item.package_id.clone(), tid));
+                addon_uses.push((idx, item.package_id.clone(), key, kind));
             }
         }
     }
+
+    (providers, addon_uses)
+}
+
+fn detect_file_dependencies(
+    pack: &Modpack,
+    mods_by_id: &HashMap<String, ModInfo>,
+    internal_paths_by_pkg: &HashMap<String, Vec<String>>,
+) -> Vec<DependencyHint> {
+    let (providers, addon_uses) = collect_dependency_edges(&pack.items, internal_paths_by_pkg);
 
     let name_of = |pkg: &str| -> String {
         mods_by_id
@@ -229,17 +269,18 @@ fn detect_file_dependencies(
     };
 
     let mut hints = Vec::new();
-    for (addon_idx, addon_pkg, truck_id) in addon_uses {
+    for (addon_idx, addon_pkg, key, kind) in addon_uses {
         if hints.len() >= 15 {
             break;
         }
+        let target_id = key.split_once(':').map(|(_, id)| id).unwrap_or(&key);
         let addon_name = name_of(&addon_pkg);
-        match providers.get(&truck_id) {
+        match providers.get(&key) {
             None => hints.push(DependencyHint {
                 mod_package_id: addon_pkg,
                 related_package_id: None,
                 message: format!(
-                    "Missing base truck: \"{addon_name}\" modifies custom truck '{truck_id}', which is not active in this pack."
+                    "Missing base {kind}: \"{addon_name}\" modifies '{target_id}', which is not active in this pack."
                 ),
             }),
             Some((prov_idx, prov_pkg)) if *prov_idx < addon_idx => {
@@ -248,7 +289,7 @@ fn detect_file_dependencies(
                     mod_package_id: addon_pkg,
                     related_package_id: Some(prov_pkg.clone()),
                     message: format!(
-                        "Addon order: \"{addon_name}\" modifies '{truck_id}' and should load ABOVE \"{prov_name}\"."
+                        "Addon order: \"{addon_name}\" modifies {kind} '{target_id}' and should load ABOVE \"{prov_name}\"."
                     ),
                 });
             }
@@ -482,6 +523,7 @@ fn get_priority_bucket(item: &ModpackItem, mod_info: Option<&ModInfo>) -> u8 {
 pub fn auto_sort_mods(
     items: &[ModpackItem],
     mods_by_id: &HashMap<String, ModInfo>,
+    internal_paths_by_pkg: &HashMap<String, Vec<String>>,
 ) -> Vec<ModpackItem> {
     let mut indexed: Vec<(u8, u8, usize, ModpackItem)> = items
         .iter()
@@ -510,7 +552,61 @@ pub fn auto_sort_mods(
         .collect();
 
     indexed.sort_by_key(|(bucket, sub, idx, _)| (*bucket, *sub, *idx));
-    indexed.into_iter().map(|(_, _, _, item)| item).collect()
+    let sorted: Vec<ModpackItem> = indexed.into_iter().map(|(_, _, _, item)| item).collect();
+
+    let n = sorted.len();
+    if n <= 1 || internal_paths_by_pkg.is_empty() {
+        return sorted;
+    }
+    let pos_by_pkg: HashMap<&str, usize> = sorted
+        .iter()
+        .enumerate()
+        .map(|(i, it)| (it.package_id.as_str(), i))
+        .collect();
+    let (providers, addon_uses) = collect_dependency_edges(&sorted, internal_paths_by_pkg);
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg: Vec<usize> = vec![0; n];
+    let mut edges_seen: HashSet<(usize, usize)> = HashSet::new();
+
+    for (_, addon_pkg, key, _) in addon_uses {
+        if let Some((_, prov_pkg)) = providers.get(&key) {
+            if let (Some(&u), Some(&v)) = (
+                pos_by_pkg.get(addon_pkg.as_str()),
+                pos_by_pkg.get(prov_pkg.as_str()),
+            ) {
+                if u != v && edges_seen.insert((u, v)) {
+                    adj[u].push(v);
+                    indeg[v] += 1;
+                }
+            }
+        }
+    }
+
+    if edges_seen.is_empty() {
+        return sorted;
+    }
+
+    let mut heap = std::collections::BinaryHeap::new();
+    for (i, &d) in indeg.iter().enumerate() {
+        if d == 0 {
+            heap.push(std::cmp::Reverse(i));
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some(std::cmp::Reverse(u)) = heap.pop() {
+        order.push(u);
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                heap.push(std::cmp::Reverse(v));
+            }
+        }
+    }
+
+    if order.len() != n {
+        return sorted;
+    }
+    order.into_iter().map(|i| sorted[i].clone()).collect()
 }
 
 #[cfg(test)]
@@ -542,6 +638,7 @@ mod tests {
                 local_mtime_secs: 0,
                 mp_optional: None,
                 workshop_updated_at: None,
+                content_fingerprint: None,
             },
         );
         mods.insert(
@@ -565,6 +662,7 @@ mod tests {
                 local_mtime_secs: 0,
                 mp_optional: None,
                 workshop_updated_at: None,
+                content_fingerprint: None,
             },
         );
 
@@ -650,7 +748,7 @@ mod tests {
             .contains("ProMods order"));
         assert!(report.map_order_warnings[1].message.contains("Patch order"));
 
-        let sorted = auto_sort_mods(&pack.items, &HashMap::new());
+        let sorted = auto_sort_mods(&pack.items, &HashMap::new(), &HashMap::new());
         let ids: Vec<&str> = sorted.iter().map(|i| i.package_id.as_str()).collect();
         assert_eq!(
             ids,
@@ -684,7 +782,7 @@ mod tests {
         assert_eq!(rep1.dependency_hints.len(), 1);
         assert!(rep1.dependency_hints[0]
             .message
-            .contains("Missing base truck"));
+            .contains("Missing base custom truck"));
 
         paths.insert(
             "rjl_base".into(),
@@ -693,12 +791,31 @@ mod tests {
         let pack_wrong_order = Modpack {
             items: vec![
                 mk_item("rjl_base", "Scania RJL"),
-                mk_item("rjl_addon", "RJL Exhaust Addon"),
+                mk_item("rjl_addon", "RJL Exhaust"),
             ],
             ..pack_missing
         };
         let rep2 = analyze_modpack(&pack_wrong_order, &HashMap::new(), &paths, None);
         assert_eq!(rep2.dependency_hints.len(), 1);
         assert!(rep2.dependency_hints[0].message.contains("Addon order"));
+
+        let topo = auto_sort_mods(&pack_wrong_order.items, &HashMap::new(), &paths);
+        assert_eq!(topo[0].package_id, "rjl_addon");
+        assert_eq!(topo[1].package_id, "rjl_base");
+
+        let mut trailer_paths = HashMap::new();
+        trailer_paths.insert(
+            "kast_addon".into(),
+            vec!["def/vehicle/trailer_owned/kast.ekeri/accessory/mudflap.sii".into()],
+        );
+        let pack_trailer = Modpack {
+            items: vec![mk_item("kast_addon", "Kast Ekeri Mudflap")],
+            ..pack_wrong_order
+        };
+        let rep3 = analyze_modpack(&pack_trailer, &HashMap::new(), &trailer_paths, None);
+        assert_eq!(rep3.dependency_hints.len(), 1);
+        assert!(rep3.dependency_hints[0]
+            .message
+            .contains("Missing base custom trailer"));
     }
 }

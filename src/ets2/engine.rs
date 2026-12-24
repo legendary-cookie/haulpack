@@ -515,7 +515,7 @@ impl Engine {
     }
 
     pub fn auto_sort(&self, items: &[ModpackItem]) -> Vec<ModpackItem> {
-        auto_sort_mods(items, &self.mods_by_id)
+        auto_sort_mods(items, &self.mods_by_id, &self.internal_paths_by_pkg)
     }
 
     pub fn analyze_conflicts(&self, pack: &Modpack) -> ConflictReport {
@@ -539,7 +539,7 @@ impl Engine {
     }
 
     pub fn parse_share(&self, input: &str) -> Result<ShareImportPreview, String> {
-        parse_shared_load_order(input, &self.mods)
+        parse_shared_load_order(input, &self.mods, self.paths.ets2_version.as_deref())
     }
 
     pub fn save_settings(&mut self, settings: AppSettings) -> Result<AppSettings, String> {

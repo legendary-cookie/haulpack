@@ -86,6 +86,8 @@ pub struct ModInfo {
     pub mp_optional: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workshop_updated_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_fingerprint: Option<String>,
 }
 
 impl ModInfo {
@@ -201,6 +203,15 @@ pub struct ConflictReport {
     pub dependency_hints: Vec<DependencyHint>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConvoyReadiness {
+    Ready,
+    #[default]
+    PartiallyVerified,
+    NotReady,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareParsedItem {
@@ -221,6 +232,12 @@ pub struct ShareParsedItem {
     #[serde(default)]
     pub version_mismatch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_fingerprint: Option<String>,
+    #[serde(default)]
+    pub fingerprint_mismatch: bool,
+    #[serde(default)]
+    pub unverified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mp_optional: Option<bool>,
 }
 
@@ -233,6 +250,12 @@ pub struct ShareImportPreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub game_version: Option<String>,
     pub items: Vec<ShareParsedItem>,
+    #[serde(default)]
+    pub convoy_readiness: ConvoyReadiness,
+    #[serde(default)]
+    pub unverified_count: usize,
+    #[serde(default)]
+    pub game_version_mismatch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

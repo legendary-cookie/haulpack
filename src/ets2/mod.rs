@@ -3,6 +3,7 @@ pub mod crash_log;
 pub mod discovery;
 pub mod downloads;
 pub mod engine;
+pub mod hashfs;
 pub mod mod_scanner;
 pub mod share_codec;
 pub mod sii_crypto;

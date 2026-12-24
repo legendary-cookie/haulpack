@@ -181,6 +181,7 @@ mod tests {
                 local_mtime_secs: 0,
                 mp_optional: None,
                 workshop_updated_at: None,
+                content_fingerprint: None,
             },
         );
         mods.insert(
@@ -204,6 +205,7 @@ mod tests {
                 local_mtime_secs: 0,
                 mp_optional: None,
                 workshop_updated_at: None,
+                content_fingerprint: None,
             },
         );
 

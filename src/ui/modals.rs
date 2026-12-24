@@ -6,8 +6,8 @@ use crate::ets2::downloads::{DownloadCandidate, DownloadKind};
 use crate::ets2::engine::{open_external_url, Engine};
 use crate::ets2::steam_api::extract_workshop_id_from_url;
 use crate::types::{
-    ApplyDiffResult, ConflictReport, GameId, ModInfo, ModSource, Modpack, ModpackItem,
-    ShareExportResult, ShareImportPreview,
+    ApplyDiffResult, ConflictReport, ConvoyReadiness, GameId, ModInfo, ModSource, Modpack,
+    ModpackItem, ShareExportResult, ShareImportPreview,
 };
 use crate::ui::load_order::render_mod_thumb;
 use crate::ui::theme::{
@@ -342,9 +342,13 @@ pub fn render_paste_modal(
                     .collect();
                 let missing_required = missing
                     .iter()
-                    .filter(|i| i.mp_optional != Some(true))
+                    .filter(|i| i.enabled && i.mp_optional != Some(true))
                     .count();
-                let mismatch_count = prev.items.iter().filter(|i| i.version_mismatch).count();
+                let mismatch_count = prev
+                    .items
+                    .iter()
+                    .filter(|i| i.enabled && (i.version_mismatch || i.fingerprint_mismatch))
+                    .count();
 
                 ui.horizontal(|ui| {
                     pill_badge(
@@ -354,8 +358,24 @@ pub fn render_paste_modal(
                         TEAL_DIM,
                         TEAL,
                     );
-                    if missing_required == 0 && mismatch_count == 0 {
-                        pill_badge(ui, "Convoy Ready", TEAL, TEAL_DIM, TEAL);
+                    match prev.convoy_readiness {
+                        ConvoyReadiness::Ready => {
+                            pill_badge(ui, "Convoy Ready", TEAL, TEAL_DIM, TEAL);
+                        }
+                        ConvoyReadiness::PartiallyVerified => {
+                            let lbl = if prev.unverified_count > 0 {
+                                format!("Partially Verified ({} unverified)", prev.unverified_count)
+                            } else {
+                                "Partially Verified".into()
+                            };
+                            pill_badge(ui, &lbl, AMBER, AMBER_DIM, AMBER);
+                        }
+                        ConvoyReadiness::NotReady => {
+                            pill_badge(ui, "Not Ready", CRIMSON, CRIMSON_DIM, CRIMSON);
+                        }
+                    }
+                    if prev.game_version_mismatch {
+                        pill_badge(ui, "Game Version Mismatch", CRIMSON, CRIMSON_DIM, CRIMSON);
                     }
                     ui.label(
                         egui::RichText::new(format!("{matched} matched"))
@@ -371,8 +391,8 @@ pub fn render_paste_modal(
                     }
                     if mismatch_count > 0 {
                         ui.label(
-                            egui::RichText::new(format!("{mismatch_count} version mismatch"))
-                                .color(AMBER)
+                            egui::RichText::new(format!("{mismatch_count} mismatch"))
+                                .color(CRIMSON)
                                 .strong(),
                         );
                     }
@@ -401,11 +421,20 @@ pub fn render_paste_modal(
                                 }
                             }
                         }
-                        if (missing_required > 0 || mismatch_count > 0)
+                        if (missing_required > 0 || mismatch_count > 0 || prev.game_version_mismatch)
                             && ui.add(subtle_button("Copy Convoy Checklist")).clicked()
                         {
                             let mut lines = vec!["HaulPack Convoy Checklist:".to_string()];
+                            if prev.game_version_mismatch {
+                                lines.push(format!(
+                                    "- [GAME] Pack expects game version {}",
+                                    prev.game_version.as_deref().unwrap_or("?")
+                                ));
+                            }
                             for it in &prev.items {
+                                if !it.enabled {
+                                    continue;
+                                }
                                 if it.status == "missing" && it.mp_optional != Some(true) {
                                     let url = it.workshop_url.as_deref().unwrap_or("");
                                     lines.push(format!("- [MISSING] {} {url}", it.display_name));
@@ -418,6 +447,11 @@ pub fn render_paste_modal(
                                         .unwrap_or("?");
                                     lines.push(format!(
                                         "- [VERSION] {}: have v{act}, need v{exp}",
+                                        it.display_name
+                                    ));
+                                } else if it.fingerprint_mismatch {
+                                    lines.push(format!(
+                                        "- [HASH] {}: local file differs from host mod file",
                                         it.display_name
                                     ));
                                 }
@@ -451,7 +485,9 @@ pub fn render_paste_modal(
                                                 .size(11.5)
                                                 .color(TEXT_MUTED),
                                         );
-                                        if item.status == "matched" {
+                                        if !item.enabled {
+                                            quiet_badge(ui, "DISABLED");
+                                        } else if item.status == "matched" {
                                             pill_badge(ui, "OK", TEAL, TEAL_DIM, TEAL);
                                         } else if item.mp_optional == Some(true) {
                                             quiet_badge(ui, "OPTIONAL");
@@ -468,10 +504,15 @@ pub fn render_paste_modal(
                                             pill_badge(
                                                 ui,
                                                 &format!("v{act} != v{exp}"),
-                                                AMBER,
-                                                AMBER_DIM,
-                                                AMBER,
+                                                CRIMSON,
+                                                CRIMSON_DIM,
+                                                CRIMSON,
                                             );
+                                        }
+                                        if item.fingerprint_mismatch {
+                                            pill_badge(ui, "HASH DIFF", CRIMSON, CRIMSON_DIM, CRIMSON);
+                                        } else if item.unverified && item.enabled {
+                                            quiet_badge(ui, "UNVERIFIED");
                                         }
                                         ui.label(
                                             egui::RichText::new(&item.display_name)
