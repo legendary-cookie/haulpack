@@ -342,7 +342,7 @@ pub fn render_profiles_view(
         card_frame().show(ui, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "No backups yet. HaulPack automatically creates a backup every time you apply a modpack.",
+                    "No backups yet for this game. HaulPack automatically creates a backup every time you apply a modpack.",
                 )
                 .size(12.0)
                 .color(TEXT_MUTED),
@@ -356,11 +356,23 @@ pub fn render_profiles_view(
                     card_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(&b.profile_name).strong());
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(&b.profile_name).strong());
+                                    let g_lbl =
+                                        b.game.unwrap_or(crate::types::GameId::Ets2).short_name();
+                                    quiet_badge(ui, g_lbl);
+                                });
+                                let nice_time = chrono::DateTime::parse_from_rfc3339(&b.created_at)
+                                    .map(|dt| {
+                                        dt.with_timezone(&chrono::Local)
+                                            .format("%Y-%m-%d %H:%M")
+                                            .to_string()
+                                    })
+                                    .unwrap_or_else(|_| b.created_at.clone());
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "{} · {:.1} KB",
-                                        b.created_at,
+                                        nice_time,
                                         b.size_bytes as f64 / 1024.0
                                     ))
                                     .monospace()

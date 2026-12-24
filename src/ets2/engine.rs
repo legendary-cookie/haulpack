@@ -10,7 +10,11 @@ use crate::ets2::discovery::{
     collect_known_workshop_titles, discover_ets2_paths, discover_profiles, hidden_command,
     is_ets2_running, DiscoveredPaths,
 };
-use crate::ets2::downloads::{install_download_candidate, scan_downloads_dir, DownloadCandidate};
+use crate::ets2::downloads::{
+    check_duplicate_destinations, commit_staged_files, install_download_candidate,
+    scan_downloads_dir, DownloadCandidate,
+};
+use crate::ets2::hashfs::{compute_full_dir_fingerprint, compute_full_file_fingerprint};
 use crate::ets2::mod_scanner::{get_mod_icon_bytes, scan_all_mods, CachedMod};
 use crate::ets2::share_codec::{export_readable_text, export_share_code, parse_shared_load_order};
 use crate::ets2::sii_crypto::decrypt_sii_bytes;
@@ -240,31 +244,51 @@ impl Engine {
             .paths
             .local_mod_dir
             .clone()
-            .ok_or_else(|| "Local ETS2 mod directory is not configured.".to_string())?;
+            .ok_or_else(|| "Local mod directory is not configured.".to_string())?;
         fs::create_dir_all(&local_dir).map_err(|e| e.to_string())?;
 
-        let mut installed_ids = Vec::new();
-        for src in paths {
-            if !src.is_file() {
-                continue;
-            }
+        let valid_paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+        let entry_names: Vec<String> = valid_paths
+            .iter()
+            .filter_map(|p| p.to_str().map(str::to_string))
+            .collect();
+        check_duplicate_destinations(&entry_names)?;
+
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for src in valid_paths {
             let Some(file_name) = src.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
             let lower = file_name.to_lowercase();
             if !lower.ends_with(".scs") && !lower.ends_with(".zip") {
+                for (tmp, _) in &staged {
+                    let _ = fs::remove_file(tmp);
+                }
                 return Err(format!(
                     "Unsupported file type: {file_name}. Only .scs and .zip are supported."
                 ));
             }
             let dest = local_dir.join(file_name);
             let tmp = local_dir.join(format!("{file_name}.{}.tmp", Uuid::new_v4()));
-            fs::copy(&src, &tmp).map_err(|e| e.to_string())?;
-            fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
-            if let Some(stem) = dest.file_stem().and_then(|s| s.to_str()) {
-                installed_ids.push(stem.to_string());
+            if let Err(e) = fs::copy(&src, &tmp) {
+                let _ = fs::remove_file(&tmp);
+                for (t, _) in &staged {
+                    let _ = fs::remove_file(t);
+                }
+                return Err(e.to_string());
             }
+            staged.push((tmp, dest));
         }
+
+        commit_staged_files(&staged)?;
+        let installed_ids: Vec<String> = staged
+            .into_iter()
+            .filter_map(|(_, dest)| {
+                dest.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+            .collect();
 
         self.refresh();
         Ok(installed_ids
@@ -310,8 +334,13 @@ impl Engine {
             .collect();
 
         self.store.create_pack(
+            self.paths.active_game,
             pack_name,
-            format!("Imported from ETS2 profile \"{}\"", profile.profile_name),
+            format!(
+                "Imported from {} profile \"{}\"",
+                self.paths.active_game.short_name(),
+                profile.profile_name
+            ),
             self.paths.ets2_version.clone(),
             Some(profile.id),
             items,
@@ -323,6 +352,14 @@ impl Engine {
         profile_id: &str,
         pack: &Modpack,
     ) -> Result<ApplyDiffResult, String> {
+        if pack.game != self.paths.active_game {
+            return Err(format!(
+                "Cannot apply a {} modpack to a {} profile.",
+                pack.game.short_name(),
+                self.paths.active_game.short_name()
+            ));
+        }
+
         let profile = self
             .profiles()
             .into_iter()
@@ -337,6 +374,12 @@ impl Engine {
                 package_id: i.package_id.clone(),
                 display_name: i.display_name.clone(),
             })
+            .collect();
+
+        let missing_enabled: Vec<ProfileActiveMod> = desired
+            .iter()
+            .filter(|m| !self.mods_by_id.contains_key(&m.package_id))
+            .cloned()
             .collect();
 
         let current_set: HashSet<&str> = profile
@@ -358,22 +401,25 @@ impl Engine {
             .cloned()
             .collect();
 
-        let current_order: HashMap<&str, usize> = profile
+        let shared_before: Vec<&str> = profile
             .active_mods
             .iter()
-            .enumerate()
-            .map(|(i, m)| (m.package_id.as_str(), i))
+            .map(|m| m.package_id.as_str())
+            .filter(|id| desired_set.contains(id))
+            .collect();
+        let shared_after: Vec<&str> = desired
+            .iter()
+            .map(|m| m.package_id.as_str())
+            .filter(|id| current_set.contains(id))
             .collect();
 
         let mut reordered_count = 0usize;
         let mut unchanged_count = 0usize;
-        for (idx, m) in desired.iter().enumerate() {
-            if let Some(&old_idx) = current_order.get(m.package_id.as_str()) {
-                if old_idx != idx {
-                    reordered_count += 1;
-                } else {
-                    unchanged_count += 1;
-                }
+        for (a, b) in shared_before.iter().zip(shared_after.iter()) {
+            if a != b {
+                reordered_count += 1;
+            } else {
+                unchanged_count += 1;
             }
         }
 
@@ -388,6 +434,7 @@ impl Engine {
             unchanged_count,
             total_before: profile.active_mods.len(),
             total_after: desired.len(),
+            missing_enabled,
         })
     }
 
@@ -397,6 +444,14 @@ impl Engine {
         pack: &Modpack,
         force: bool,
     ) -> Result<ApplyProfileResult, String> {
+        if pack.game != self.paths.active_game {
+            return Err(format!(
+                "Refusing cross-game apply: {} modpack cannot overwrite a {} profile.",
+                pack.game.short_name(),
+                self.paths.active_game.short_name()
+            ));
+        }
+
         let profile = self
             .profiles()
             .into_iter()
@@ -404,10 +459,24 @@ impl Engine {
             .ok_or_else(|| "Profile not found.".to_string())?;
 
         if !force && is_ets2_running(self.paths.active_game) {
-            return Err(
-                "Euro Truck Simulator 2 is currently running. Close ETS2 first so it does not overwrite profile.sii."
-                    .into(),
-            );
+            return Err(format!(
+                "{} is currently running. Close it first so it does not overwrite profile.sii.",
+                self.paths.active_game.short_name()
+            ));
+        }
+
+        let missing: Vec<String> = pack
+            .items
+            .iter()
+            .filter(|i| i.enabled && !self.mods_by_id.contains_key(&i.package_id))
+            .map(|i| i.display_name.clone())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Cannot apply modpack with {} missing enabled mod(s): {}. Disable or install them first.",
+                missing.len(),
+                missing.join(", ")
+            ));
         }
 
         let sii_path = Path::new(&profile.profile_sii_path);
@@ -539,7 +608,51 @@ impl Engine {
     }
 
     pub fn parse_share(&self, input: &str) -> Result<ShareImportPreview, String> {
-        parse_shared_load_order(input, &self.mods, self.paths.ets2_version.as_deref())
+        parse_shared_load_order(
+            input,
+            &self.mods,
+            self.paths.active_game,
+            self.paths.ets2_version.as_deref(),
+        )
+    }
+
+    pub fn compute_full_fingerprints_for_pack(&mut self, pack: &Modpack) {
+        let mut updated = HashMap::new();
+        for item in &pack.items {
+            if !item.enabled {
+                continue;
+            }
+            if let Some(m) = self.mods_by_id.get(&item.package_id) {
+                if m.content_fingerprint
+                    .as_deref()
+                    .map(|f| f.starts_with("sha256:"))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let p = Path::new(&m.file_path);
+                let fp = if m.archive_type == crate::types::ArchiveType::Directory {
+                    self.internal_paths_by_pkg
+                        .get(&m.package_id)
+                        .and_then(|paths| compute_full_dir_fingerprint(p, paths))
+                } else {
+                    compute_full_file_fingerprint(p)
+                };
+                if let Some(hash) = fp {
+                    updated.insert(m.package_id.clone(), hash);
+                }
+            }
+        }
+        for m in &mut self.mods {
+            if let Some(h) = updated.get(&m.package_id) {
+                m.content_fingerprint = Some(h.clone());
+            }
+        }
+        for (pkg, h) in updated {
+            if let Some(m) = self.mods_by_id.get_mut(&pkg) {
+                m.content_fingerprint = Some(h);
+            }
+        }
     }
 
     pub fn save_settings(&mut self, settings: AppSettings) -> Result<AppSettings, String> {
@@ -628,4 +741,82 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::GamePathOverrides;
+
+    #[test]
+    fn refuses_cross_game_apply_and_missing_enabled_mods_leaving_profile_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ats_docs = tmp.path().join("ats_docs");
+        let prof_dir = ats_docs.join("profiles").join("5141");
+        fs::create_dir_all(&prof_dir).unwrap();
+        let sii_path = prof_dir.join("profile.sii");
+        let original = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"QA ats\"\n active_mods: 0\n}\n}\n";
+        fs::write(&sii_path, original).unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ats,
+            ats_paths: GamePathOverrides {
+                docs_dir: Some(ats_docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(ats_docs.join("mod").to_string_lossy().into_owned()),
+                steam_workshop_dir: None,
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let paths = discover_ets2_paths(&settings);
+        let engine = Engine {
+            store,
+            paths,
+            mods: Vec::new(),
+            mods_by_id: HashMap::new(),
+            internal_paths_by_pkg: HashMap::new(),
+            scan_cache: HashMap::new(),
+        };
+
+        // 1. ETS2 pack cannot apply to ATS profile
+        let ets2_pack = Modpack {
+            id: "p1".into(),
+            game: GameId::Ets2,
+            name: "ETS2 Pack".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: Vec::new(),
+        };
+        assert!(engine
+            .apply_profile("ats:local:5141", &ets2_pack, true)
+            .is_err());
+        assert_eq!(fs::read_to_string(&sii_path).unwrap(), original);
+
+        // 2. ATS pack with missing enabled mod cannot apply
+        let ats_missing_pack = Modpack {
+            game: GameId::Ats,
+            items: vec![ModpackItem {
+                package_id: "missing_mod".into(),
+                display_name: "Missing Mod".into(),
+                enabled: true,
+                source: None,
+                workshop_id: None,
+                version: None,
+                note: None,
+            }],
+            ..ets2_pack
+        };
+        let diff = engine
+            .diff_profile("ats:local:5141", &ats_missing_pack)
+            .unwrap();
+        assert_eq!(diff.missing_enabled.len(), 1);
+        assert!(engine
+            .apply_profile("ats:local:5141", &ats_missing_pack, true)
+            .is_err());
+        assert_eq!(fs::read_to_string(&sii_path).unwrap(), original);
+    }
 }

@@ -374,6 +374,9 @@ pub fn render_paste_modal(
                             pill_badge(ui, "Not Ready", CRIMSON, CRIMSON_DIM, CRIMSON);
                         }
                     }
+                    if prev.game_mismatch {
+                        pill_badge(ui, "Wrong Game (ETS2/ATS)", CRIMSON, CRIMSON_DIM, CRIMSON);
+                    }
                     if prev.game_version_mismatch {
                         pill_badge(ui, "Game Version Mismatch", CRIMSON, CRIMSON_DIM, CRIMSON);
                     }
@@ -726,9 +729,9 @@ pub fn render_apply_modal(
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
                             ui.label(
-                                egui::RichText::new(
-                                    "Steam Cloud profile: Keep ETS2 closed while applying. Steam Cloud will sync your updated profile.sii on next launch.",
-                                )
+                                egui::RichText::new(format!(
+                                    "Steam Cloud profile: Keep {game_short_name} closed while applying. Steam Cloud will sync your updated profile.sii on next launch."
+                                ))
                                 .size(11.5)
                                 .color(TEAL),
                             );
@@ -743,13 +746,39 @@ pub fn render_apply_modal(
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
                             ui.label(
-                                egui::RichText::new(
-                                    "ETS2 is currently running! Close the game before applying.",
-                                )
+                                egui::RichText::new(format!(
+                                    "{game_short_name} is currently running! Close the game before applying."
+                                ))
                                 .size(12.0)
                                 .color(AMBER)
                                 .strong(),
                             );
+                        });
+                }
+
+                if !diff.missing_enabled.is_empty() {
+                    egui::Frame::NONE
+                        .fill(CRIMSON_DIM)
+                        .stroke(Stroke::new(1.0, CRIMSON))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Blocked: {} enabled mod(s) are missing locally. Disable or install them first:",
+                                    diff.missing_enabled.len()
+                                ))
+                                .size(12.0)
+                                .color(CRIMSON)
+                                .strong(),
+                            );
+                            for m in diff.missing_enabled.iter().take(6) {
+                                ui.label(
+                                    egui::RichText::new(format!("• {}", m.display_name))
+                                        .size(11.5)
+                                        .color(TEXT_PRIMARY),
+                                );
+                            }
                         });
                 }
 
@@ -819,7 +848,7 @@ pub fn render_apply_modal(
                 let can_apply = state
                     .diff
                     .as_ref()
-                    .map(|d| !d.ets2_running)
+                    .map(|d| !d.ets2_running && d.missing_enabled.is_empty())
                     .unwrap_or(false);
                 if ui
                     .add_enabled(can_apply, amber_button("Backup & Apply to Profile"))

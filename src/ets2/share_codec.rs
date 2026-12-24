@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ets2::mod_scanner::workshop_id_to_package_id;
 use crate::ets2::sii_parser::parse_profile_sii;
-use crate::types::{ConvoyReadiness, ModInfo, Modpack, ShareImportPreview, ShareParsedItem};
+use crate::types::{
+    ConvoyReadiness, GameId, ModInfo, Modpack, ShareImportPreview, ShareParsedItem,
+};
 
 const MAX_SHARE_DECODE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -32,6 +34,8 @@ struct CompactShareItem {
 #[derive(Serialize, Deserialize)]
 struct CompactSharePayload {
     v: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gid: Option<GameId>,
     n: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     g: Option<String>,
@@ -52,6 +56,7 @@ pub fn export_share_code(
 ) -> Result<String, String> {
     let payload = CompactSharePayload {
         v: 1,
+        gid: Some(pack.game),
         n: pack.name.clone(),
         g: pack.game_version.clone(),
         m: pack
@@ -216,21 +221,35 @@ fn evaluate_item_verification(
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
     let fingerprint_mismatch = match (&exp_f, &act_f) {
-        (Some(e), Some(a)) => e != a,
+        (Some(e), Some(a)) => {
+            // Only compare fingerprints of the same algorithm family (both sha256: or both q1:)
+            let same_scheme = (e.starts_with("sha256:") && a.starts_with("sha256:"))
+                || (e.starts_with("q1:") && a.starts_with("q1:"))
+                || (!e.contains(':') && !a.contains(':'));
+            same_scheme && e != a
+        }
         _ => false,
     };
 
-    let unverified = mp_optional != Some(true)
-        && (exp_v.is_none() || act_v.is_none() || exp_f.is_none() || act_f.is_none());
+    let full_fp_verified = match (&exp_f, &act_f) {
+        (Some(e), Some(a)) => e.starts_with("sha256:") && a.starts_with("sha256:") && e == a,
+        _ => false,
+    };
+
+    // Only full SHA-256 content hashes + known matching versions qualify as fully verified
+    let unverified =
+        mp_optional != Some(true) && (exp_v.is_none() || act_v.is_none() || !full_fp_verified);
 
     (version_mismatch, fingerprint_mismatch, unverified)
 }
 
 fn finalize_preview(
     detected_format: String,
+    game: Option<GameId>,
     pack_name: Option<String>,
     game_version: Option<String>,
     items: Vec<ShareParsedItem>,
+    current_game: GameId,
     current_game_version: Option<&str>,
 ) -> ShareImportPreview {
     let mut missing_required = 0usize;
@@ -238,13 +257,11 @@ fn finalize_preview(
     let mut unverified_count = 0usize;
 
     for it in &items {
-        if !it.enabled {
+        if !it.enabled || it.mp_optional == Some(true) {
             continue;
         }
         if it.status == "missing" {
-            if it.mp_optional != Some(true) {
-                missing_required += 1;
-            }
+            missing_required += 1;
         } else {
             if it.version_mismatch || it.fingerprint_mismatch {
                 mismatch_count += 1;
@@ -255,6 +272,11 @@ fn finalize_preview(
         }
     }
 
+    let (game_mismatch, game_unknown) = match game {
+        Some(g) => (g != current_game, false),
+        None => (false, true),
+    };
+
     let (game_version_mismatch, game_version_unknown) = match (
         game_version.as_deref().and_then(major_minor),
         current_game_version.and_then(major_minor),
@@ -263,28 +285,32 @@ fn finalize_preview(
         _ => (false, true),
     };
 
-    let convoy_readiness = if missing_required > 0 || mismatch_count > 0 || game_version_mismatch {
-        ConvoyReadiness::NotReady
-    } else if unverified_count > 0 || game_version_unknown {
-        ConvoyReadiness::PartiallyVerified
-    } else {
-        ConvoyReadiness::Ready
-    };
+    let convoy_readiness =
+        if missing_required > 0 || mismatch_count > 0 || game_version_mismatch || game_mismatch {
+            ConvoyReadiness::NotReady
+        } else if unverified_count > 0 || game_version_unknown || game_unknown {
+            ConvoyReadiness::PartiallyVerified
+        } else {
+            ConvoyReadiness::Ready
+        };
 
     ShareImportPreview {
         detected_format,
+        game,
         pack_name,
         game_version,
         items,
         convoy_readiness,
         unverified_count,
         game_version_mismatch,
+        game_mismatch,
     }
 }
 
 pub fn parse_shared_load_order(
     raw_input: &str,
     all_mods: &[ModInfo],
+    current_game: GameId,
     current_game_version: Option<&str>,
 ) -> Result<ShareImportPreview, String> {
     let trimmed = raw_input.trim();
@@ -293,7 +319,9 @@ pub fn parse_shared_load_order(
             "text".into(),
             None,
             None,
+            None,
             Vec::new(),
+            current_game,
             current_game_version,
         ));
     }
@@ -363,9 +391,11 @@ pub fn parse_shared_load_order(
 
         return Ok(finalize_preview(
             "haulpack1".into(),
+            payload.gid,
             Some(payload.n),
             payload.g,
             items,
+            current_game,
             current_game_version,
         ));
     }
@@ -454,13 +484,18 @@ pub fn parse_shared_load_order(
                     })
                     .collect();
 
+                let json_game = val
+                    .get("game")
+                    .and_then(|v| serde_json::from_value::<GameId>(v.clone()).ok());
                 return Ok(finalize_preview(
                     "json".into(),
+                    json_game,
                     val.get("name").and_then(|v| v.as_str()).map(str::to_string),
                     val.get("gameVersion")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
                     items,
+                    current_game,
                     current_game_version,
                 ));
             }
@@ -516,6 +551,7 @@ pub fn parse_shared_load_order(
 
         return Ok(finalize_preview(
             "profile_sii".into(),
+            None,
             if parsed.profile_name.is_empty() {
                 Some("Imported Profile".into())
             } else {
@@ -523,6 +559,7 @@ pub fn parse_shared_load_order(
             },
             None,
             items,
+            current_game,
             current_game_version,
         ));
     }
@@ -624,7 +661,9 @@ pub fn parse_shared_load_order(
         "text".into(),
         None,
         None,
+        None,
         items,
+        current_game,
         current_game_version,
     ))
 }
@@ -664,11 +703,12 @@ mod tests {
             "mod_workshop_package.00000000267A5DC4",
             "SiSL's Mega Pack",
             "3.3",
-            Some("abcdef0123456789"),
+            Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
         );
         let mods = vec![m1.clone()];
         let pack = Modpack {
             id: "p1".into(),
+            game: GameId::Ets2,
             name: "Convoy".into(),
             description: String::new(),
             game_version: Some("1.58.1.4s".into()),
@@ -685,7 +725,6 @@ mod tests {
                     version: None,
                     note: None,
                 },
-                // Missing disabled mod must NOT block Convoy readiness
                 ModpackItem {
                     package_id: "disabled_missing_mod".into(),
                     display_name: "Disabled Mod".into(),
@@ -703,28 +742,49 @@ mod tests {
         let code = export_share_code(&pack, &mods_map).unwrap();
         assert!(code.starts_with("HAULPACK1:"));
 
-        // 1. Exact match + matching game version => Convoy Ready
-        let ready = parse_shared_load_order(&code, &mods, Some("1.58.2.0")).unwrap();
+        // 1. Exact full sha256 match + matching game & version => Convoy Ready
+        let ready = parse_shared_load_order(&code, &mods, GameId::Ets2, Some("1.58.2.0")).unwrap();
         assert_eq!(ready.convoy_readiness, ConvoyReadiness::Ready);
         assert_eq!(ready.unverified_count, 0);
         assert!(!ready.game_version_mismatch);
+        assert!(!ready.game_mismatch);
+
+        // 1b. Cross-game (ETS2 pack pasted in ATS) => NotReady
+        let wrong_gid =
+            parse_shared_load_order(&code, &mods, GameId::Ats, Some("1.58.2.0")).unwrap();
+        assert_eq!(wrong_gid.convoy_readiness, ConvoyReadiness::NotReady);
+        assert!(wrong_gid.game_mismatch);
+
+        // 1c. Sampled q1: fingerprint only => PartiallyVerified (never false Ready!)
+        let mut sampled_mods = mods.clone();
+        sampled_mods[0].content_fingerprint = Some("q1:abcdef0123456789".into());
+        let sampled_prev =
+            parse_shared_load_order(&code, &sampled_mods, GameId::Ets2, Some("1.58.1")).unwrap();
+        assert_eq!(
+            sampled_prev.convoy_readiness,
+            ConvoyReadiness::PartiallyVerified
+        );
 
         // 2. Game version mismatch => NotReady
-        let wrong_game = parse_shared_load_order(&code, &mods, Some("1.57.0")).unwrap();
+        let wrong_game =
+            parse_shared_load_order(&code, &mods, GameId::Ets2, Some("1.57.0")).unwrap();
         assert_eq!(wrong_game.convoy_readiness, ConvoyReadiness::NotReady);
         assert!(wrong_game.game_version_mismatch);
 
-        // 3. Same version label, different fingerprint => NotReady
+        // 3. Same version label, different full sha256 fingerprint => NotReady
         let mut diff_fp = mods.clone();
-        diff_fp[0].content_fingerprint = Some("0000000000000000".into());
-        let fp_bad = parse_shared_load_order(&code, &diff_fp, Some("1.58.1")).unwrap();
+        diff_fp[0].content_fingerprint =
+            Some("sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into());
+        let fp_bad =
+            parse_shared_load_order(&code, &diff_fp, GameId::Ets2, Some("1.58.1")).unwrap();
         assert_eq!(fp_bad.convoy_readiness, ConvoyReadiness::NotReady);
         assert!(fp_bad.items[0].fingerprint_mismatch);
 
         // 4. Unknown local version => PartiallyVerified (never false Ready!)
         let mut unknown_ver = mods.clone();
         unknown_ver[0].version = String::new();
-        let partial = parse_shared_load_order(&code, &unknown_ver, Some("1.58.1")).unwrap();
+        let partial =
+            parse_shared_load_order(&code, &unknown_ver, GameId::Ets2, Some("1.58.1")).unwrap();
         assert_eq!(partial.convoy_readiness, ConvoyReadiness::PartiallyVerified);
         assert_eq!(partial.unverified_count, 1);
 
@@ -733,9 +793,10 @@ mod tests {
             "different_pkg_id",
             "SiSL's Mega Pack",
             "3.3",
-            Some("abcdef0123456789"),
+            Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
         )];
-        let no_match = parse_shared_load_order(&code, &fake_same_name, Some("1.58.1")).unwrap();
+        let no_match =
+            parse_shared_load_order(&code, &fake_same_name, GameId::Ets2, Some("1.58.1")).unwrap();
         assert_eq!(no_match.items[0].status, "missing");
         assert_eq!(no_match.convoy_readiness, ConvoyReadiness::NotReady);
     }
@@ -747,6 +808,6 @@ mod tests {
         enc.write_all(&huge).unwrap();
         let comp = enc.finish().unwrap();
         let code = format!("HAULPACK1:{}", URL_SAFE_NO_PAD.encode(comp));
-        assert!(parse_shared_load_order(&code, &[], None).is_err());
+        assert!(parse_shared_load_order(&code, &[], GameId::Ets2, None).is_err());
     }
 }

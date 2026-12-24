@@ -24,6 +24,7 @@ pub enum LoadOrderAction {
     Notify(String, bool),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_load_order(
     ui: &mut egui::Ui,
     state: &mut LoadOrderState,
@@ -32,6 +33,7 @@ pub fn render_load_order(
     conflicts: Option<&ConflictReport>,
     textures: &HashMap<String, Option<egui::TextureHandle>>,
     filter_query: &str,
+    game_short_name: &str,
 ) -> Option<LoadOrderAction> {
     let mut action: Option<LoadOrderAction> = None;
     let normalized_filter = filter_query.trim().to_lowercase();
@@ -68,9 +70,9 @@ pub fn render_load_order(
             ui.horizontal(|ui| {
                 pill_badge(ui, "TOP = Highest Priority", AMBER, AMBER_DIM, AMBER);
                 ui.label(
-                    egui::RichText::new(
-                        "Loads last in ETS2 & wins file conflicts (matches in-game Mod Manager)",
-                    )
+                    egui::RichText::new(format!(
+                        "Loads last in {game_short_name} & wins file conflicts (matches in-game Mod Manager)"
+                    ))
                     .size(12.0)
                     .color(TEXT_MUTED),
                 );
@@ -293,13 +295,16 @@ pub fn render_load_order(
                     BORDER
                 };
 
-                let frame_resp = egui::Frame::NONE
-                    .fill(row_bg)
-                    .stroke(Stroke::new(1.0, row_border))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                let mut title_ctx_resp: Option<egui::Response> = None;
+                let frame_resp = ui
+                    .push_id(&item.package_id, |ui| {
+                        egui::Frame::NONE
+                            .fill(row_bg)
+                            .stroke(Stroke::new(1.0, row_border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
                             // Checkbox
                             let mut checked = is_selected;
                             if ui.checkbox(&mut checked, "").changed() {
@@ -372,6 +377,7 @@ pub fn render_load_order(
                                             item.package_id.clone(),
                                         ));
                                     }
+                                    title_ctx_resp = Some(title_resp);
 
                                     if is_missing {
                                         pill_badge(ui, "Missing", CRIMSON, CRIMSON_DIM, CRIMSON);
@@ -561,7 +567,9 @@ pub fn render_load_order(
                                 },
                             );
                         });
-                    });
+                            })
+                    })
+                    .inner;
 
                 // Left 3px vertical priority spine
                 let spine_color = if idx < top_zone {
@@ -579,48 +587,51 @@ pub fn render_load_order(
                     spine_color,
                 );
 
-                // Right-click context menu
-                frame_resp.response.context_menu(|ui| {
-                    if !is_filtered && ui.button("Move to Top").clicked() {
-                        let mut next = items.to_vec();
-                        let moved = next.remove(idx);
-                        next.insert(0, moved);
-                        action = Some(LoadOrderAction::UpdateItems(next));
-                        ui.close_menu();
-                    }
-                    if !is_filtered && ui.button("Move to Bottom").clicked() {
-                        let mut next = items.to_vec();
-                        let moved = next.remove(idx);
-                        next.push(moved);
-                        action = Some(LoadOrderAction::UpdateItems(next));
-                        ui.close_menu();
-                    }
-                    let toggle_lbl = if item.enabled { "Disable" } else { "Enable" };
-                    if ui.button(toggle_lbl).clicked() {
-                        let next = items
-                            .iter()
-                            .map(|i| {
-                                let mut c = i.clone();
-                                if c.package_id == item.package_id {
-                                    c.enabled = !c.enabled;
-                                }
-                                c
-                            })
-                            .collect();
-                        action = Some(LoadOrderAction::UpdateItems(next));
-                        ui.close_menu();
-                    }
-                    if ui.button("Remove from Modpack").clicked() {
-                        let next = items
-                            .iter()
-                            .filter(|i| i.package_id != item.package_id)
-                            .cloned()
-                            .collect();
-                        state.selected_ids.remove(&item.package_id);
-                        action = Some(LoadOrderAction::UpdateItems(next));
-                        ui.close_menu();
-                    }
-                });
+                // Attach right-click context menu ONLY to the title response (not the whole row rect!)
+                // so it never steals left-clicks from the toggle switch or Move Up/Down buttons.
+                if let Some(ctx_resp) = title_ctx_resp {
+                    ctx_resp.context_menu(|ui| {
+                        if !is_filtered && ui.button("Move to Top").clicked() {
+                            let mut next = items.to_vec();
+                            let moved = next.remove(idx);
+                            next.insert(0, moved);
+                            action = Some(LoadOrderAction::UpdateItems(next));
+                            ui.close_menu();
+                        }
+                        if !is_filtered && ui.button("Move to Bottom").clicked() {
+                            let mut next = items.to_vec();
+                            let moved = next.remove(idx);
+                            next.push(moved);
+                            action = Some(LoadOrderAction::UpdateItems(next));
+                            ui.close_menu();
+                        }
+                        let toggle_lbl = if item.enabled { "Disable" } else { "Enable" };
+                        if ui.button(toggle_lbl).clicked() {
+                            let next = items
+                                .iter()
+                                .map(|i| {
+                                    let mut c = i.clone();
+                                    if c.package_id == item.package_id {
+                                        c.enabled = !c.enabled;
+                                    }
+                                    c
+                                })
+                                .collect();
+                            action = Some(LoadOrderAction::UpdateItems(next));
+                            ui.close_menu();
+                        }
+                        if ui.button("Remove from Modpack").clicked() {
+                            let next = items
+                                .iter()
+                                .filter(|i| i.package_id != item.package_id)
+                                .cloned()
+                                .collect();
+                            state.selected_ids.remove(&item.package_id);
+                            action = Some(LoadOrderAction::UpdateItems(next));
+                            ui.close_menu();
+                        }
+                    });
+                }
 
                 if state.dragging_idx.is_some() && !is_filtered {
                     if let Some(pos) = pointer_pos {
@@ -719,5 +730,115 @@ pub fn render_mod_thumb(
                     });
                 });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_item(id: &str, name: &str, enabled: bool) -> ModpackItem {
+        ModpackItem {
+            package_id: id.into(),
+            display_name: name.into(),
+            enabled,
+            source: Some(ModSource::Local),
+            workshop_id: None,
+            version: None,
+            note: None,
+        }
+    }
+
+    fn run_click(
+        ctx: &egui::Context,
+        state: &mut LoadOrderState,
+        items: &[ModpackItem],
+        click_pos: Option<egui::Pos2>,
+    ) -> (Option<LoadOrderAction>, egui::Rect) {
+        let mut out_action = None;
+        let mut panel_rect = egui::Rect::NOTHING;
+        let mut events = Vec::new();
+        if let Some(pos) = click_pos {
+            events.push(egui::Event::PointerMoved(pos));
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                panel_rect = ui.max_rect();
+                out_action = render_load_order(
+                    ui,
+                    state,
+                    items,
+                    &HashMap::new(),
+                    None,
+                    &HashMap::new(),
+                    "",
+                    "ETS2",
+                );
+            });
+        });
+        (out_action, panel_rect)
+    }
+
+    #[test]
+    fn individual_toggle_switch_and_move_down_arrow_respond_to_clicks() {
+        let ctx = egui::Context::default();
+        let mut state = LoadOrderState::default();
+        let items = vec![
+            mk_item("mod_a", "Mod A", true),
+            mk_item("mod_b", "Mod B", true),
+        ];
+
+        // Warm-up layout pass
+        let _ = run_click(&ctx, &mut state, &items, None);
+
+        // Locate row 0's toggle switch (rightmost widget in row 0) by scanning across the top row
+        let mut toggled = None;
+        let mut moved_down = None;
+        for y in (55..115).step_by(6) {
+            for x in (780..985).step_by(8) {
+                let (act, _) = run_click(
+                    &ctx,
+                    &mut state,
+                    &items,
+                    Some(egui::pos2(x as f32, y as f32)),
+                );
+                if let Some(LoadOrderAction::UpdateItems(next)) = act {
+                    if next.len() == 2 && !next[0].enabled && next[0].package_id == "mod_a" {
+                        toggled = Some(next);
+                    } else if next.len() == 2 && next[0].package_id == "mod_b" {
+                        moved_down = Some(next);
+                    }
+                }
+            }
+        }
+
+        assert!(
+            toggled.is_some(),
+            "Clicking row 0 toggle switch must disable Mod A"
+        );
+        assert!(
+            moved_down.is_some(),
+            "Clicking row 0 Move Down arrow must swap Mod A below Mod B"
+        );
     }
 }

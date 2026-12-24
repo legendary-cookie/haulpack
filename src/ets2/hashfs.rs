@@ -4,6 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use flate2::read::ZlibDecoder;
+use sha2::{Digest, Sha256};
 
 // Google CityHash64 v1.0.3 (exact version used by SCS Prism3D HashFS v1 and v2)
 const K0: u64 = 0xc3a5c85c97cb3127;
@@ -226,7 +227,7 @@ pub fn compute_file_fingerprint(path: &Path) -> Option<String> {
     }
 
     let h = cityhash64(&buf);
-    Some(format!("{h:016x}"))
+    Some(format!("q1:{h:016x}"))
 }
 
 pub fn compute_dir_fingerprint(internal_paths: &[String], size_bytes: u64) -> String {
@@ -240,7 +241,56 @@ pub fn compute_dir_fingerprint(internal_paths: &[String], size_bytes: u64) -> St
         buf.push(0);
     }
     let h = cityhash64(&buf);
-    format!("{h:016x}")
+    format!("q1:{h:016x}")
+}
+
+fn format_sha256_hex(digest: &[u8]) -> String {
+    let mut s = String::with_capacity(7 + digest.len() * 2);
+    s.push_str("sha256:");
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Streaming full-file SHA-256 hash for cryptographically verified Convoy fingerprints.
+pub fn compute_full_file_fingerprint(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(format_sha256_hex(&hasher.finalize()))
+}
+
+/// Streaming full-directory SHA-256 hash over sorted relative paths and full file contents.
+pub fn compute_full_dir_fingerprint(dir_path: &Path, internal_paths: &[String]) -> Option<String> {
+    let mut sorted: Vec<&str> = internal_paths.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    for rel in sorted {
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        let full = dir_path.join(rel);
+        let mut f = File::open(&full).ok()?;
+        let len = f.metadata().ok()?.len();
+        hasher.update(len.to_le_bytes());
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+    Some(format_sha256_hex(&hasher.finalize()))
 }
 
 #[derive(Debug, Clone)]
@@ -709,6 +759,21 @@ mod tests {
         assert_eq!(paths, vec!["manifest.sii".to_string()]);
         let mf = arc.read_entry("manifest.sii", 65536).unwrap();
         assert_eq!(mf, manifest_raw);
+    }
+
+    #[test]
+    fn full_sha256_fingerprint_detects_middle_byte_modification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("big.scs");
+        let mut data = vec![0x42u8; 200_000];
+        std::fs::write(&p, &data).unwrap();
+        let fp1 = compute_full_file_fingerprint(&p).unwrap();
+        assert!(fp1.starts_with("sha256:"));
+
+        data[100_000] ^= 0xFF;
+        std::fs::write(&p, &data).unwrap();
+        let fp2 = compute_full_file_fingerprint(&p).unwrap();
+        assert_ne!(fp1, fp2);
     }
 
     #[test]

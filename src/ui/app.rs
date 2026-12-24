@@ -52,8 +52,8 @@ pub struct HaulPackApp {
 
     draft_name: String,
     pack_filter: String,
-    history: Vec<Vec<ModpackItem>>,
-    future: Vec<Vec<ModpackItem>>,
+    history_by_pack: HashMap<String, Vec<Vec<ModpackItem>>>,
+    future_by_pack: HashMap<String, Vec<Vec<ModpackItem>>>,
     conflicts: Option<ConflictReport>,
 
     load_order_state: LoadOrderState,
@@ -94,10 +94,20 @@ impl HaulPackApp {
     ) -> Self {
         apply_theme(&cc.egui_ctx);
         let engine = Engine::new();
+        let active_game = engine.paths.active_game;
         let status = engine.status();
         let profiles = engine.profiles();
-        let backups = engine.list_backups();
-        let mut packs = engine.store.list_packs();
+        let backups: Vec<BackupEntry> = engine
+            .list_backups()
+            .into_iter()
+            .filter(|b| b.game.unwrap_or(GameId::Ets2) == active_game)
+            .collect();
+        let mut packs: Vec<Modpack> = engine
+            .store
+            .list_packs()
+            .into_iter()
+            .filter(|p| p.game == active_game)
+            .collect();
         if auto_import_first && packs.is_empty() {
             if let Some(first_prof) = profiles.first() {
                 if let Ok(created) = engine.snapshot_profile(&first_prof.id, None) {
@@ -152,8 +162,8 @@ impl HaulPackApp {
             active_tab: initial_tab,
             draft_name,
             pack_filter: String::new(),
-            history: Vec::new(),
-            future: Vec::new(),
+            history_by_pack: HashMap::new(),
+            future_by_pack: HashMap::new(),
             conflicts,
             load_order_state: LoadOrderState::default(),
             share_modal: ShareModalState::default(),
@@ -188,20 +198,105 @@ impl HaulPackApp {
 
     fn refresh_all(&mut self) {
         self.engine.refresh();
+        let active_game = self.engine.paths.active_game;
         self.status = self.engine.status();
         self.profiles = self.engine.profiles();
-        self.backups = self.engine.list_backups();
-        self.packs = self.engine.store.list_packs();
+        self.backups = self
+            .engine
+            .list_backups()
+            .into_iter()
+            .filter(|b| b.game.unwrap_or(GameId::Ets2) == active_game)
+            .collect();
+        self.packs = self
+            .engine
+            .store
+            .list_packs()
+            .into_iter()
+            .filter(|p| p.game == active_game)
+            .collect();
         self.crash_log = self.engine.analyze_crash_log();
         self.downloads = self.engine.scan_downloads();
-        if let Some(ref sel) = self.selected_pack_id {
-            if !self.packs.iter().any(|p| &p.id == sel) {
-                self.selected_pack_id = self.packs.first().map(|p| p.id.clone());
-            }
+        let sel_valid = self
+            .selected_pack_id
+            .as_deref()
+            .map(|id| self.packs.iter().any(|p| p.id == id))
+            .unwrap_or(false);
+        if !sel_valid {
+            let next_id = self.packs.first().map(|p| p.id.clone());
+            self.select_pack(next_id, false);
         } else {
-            self.selected_pack_id = self.packs.first().map(|p| p.id.clone());
+            self.sync_active_pack_state();
+        }
+        if let Some(w) = self.engine.store.take_warning() {
+            self.notify(w, true);
+        }
+    }
+
+    fn select_pack(&mut self, pack_id: Option<String>, open_tab: bool) {
+        if self.selected_pack_id != pack_id {
+            self.selected_pack_id = pack_id;
+            self.pack_filter.clear();
+            self.load_order_state.selected_ids.clear();
+            self.load_order_state.dragging_idx = None;
+        }
+        if open_tab && self.selected_pack_id.is_some() {
+            self.active_tab = ActiveTab::Pack;
         }
         self.sync_active_pack_state();
+    }
+
+    fn can_undo(&self) -> bool {
+        self.selected_pack_id
+            .as_deref()
+            .and_then(|id| self.history_by_pack.get(id))
+            .map(|h| !h.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn can_redo(&self) -> bool {
+        self.selected_pack_id
+            .as_deref()
+            .and_then(|id| self.future_by_pack.get(id))
+            .map(|f| !f.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn perform_undo(&mut self) {
+        let Some(pack) = self.active_pack().cloned() else {
+            return;
+        };
+        let prev_items = self.history_by_pack.get_mut(&pack.id).and_then(|h| h.pop());
+        if let Some(prev) = prev_items {
+            self.future_by_pack
+                .entry(pack.id.clone())
+                .or_default()
+                .insert(0, pack.items.clone());
+            let mut updated = pack;
+            updated.items = prev;
+            self.save_pack_update(updated, false);
+        }
+    }
+
+    fn perform_redo(&mut self) {
+        let Some(pack) = self.active_pack().cloned() else {
+            return;
+        };
+        let next_items = self.future_by_pack.get_mut(&pack.id).and_then(|f| {
+            if f.is_empty() {
+                None
+            } else {
+                Some(f.remove(0))
+            }
+        });
+        if let Some(next) = next_items {
+            self.history_by_pack
+                .entry(pack.id.clone())
+                .or_default()
+                .push(pack.items.clone());
+            let mut updated = pack;
+            updated.items = next;
+            self.save_pack_update(updated, false);
+        }
     }
 
     fn sync_active_pack_state(&mut self) {
@@ -221,12 +316,15 @@ impl HaulPackApp {
 
     fn save_pack_update(&mut self, updated: Modpack, push_history: bool) {
         if push_history {
-            if let Some(cur) = self.active_pack() {
-                self.history.push(cur.items.clone());
-                if self.history.len() > 20 {
-                    self.history.remove(0);
+            if let Some(cur) = self.active_pack().cloned() {
+                if cur.id == updated.id {
+                    let h = self.history_by_pack.entry(cur.id.clone()).or_default();
+                    h.push(cur.items);
+                    if h.len() > 20 {
+                        h.remove(0);
+                    }
+                    self.future_by_pack.entry(cur.id).or_default().clear();
                 }
-                self.future.clear();
             }
         }
         match self.engine.store.save_pack(updated) {
@@ -393,28 +491,13 @@ impl eframe::App for HaulPackApp {
 
         // Global keyboard shortcuts
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z) && !i.modifiers.shift) {
-            if let Some(pack) = self.active_pack().cloned() {
-                if let Some(prev_items) = self.history.pop() {
-                    self.future.insert(0, pack.items.clone());
-                    let mut updated = pack;
-                    updated.items = prev_items;
-                    self.save_pack_update(updated, false);
-                }
-            }
+            self.perform_undo();
         } else if ctx.input(|i| {
             i.modifiers.ctrl
                 && (i.key_pressed(egui::Key::Y)
                     || (i.modifiers.shift && i.key_pressed(egui::Key::Z)))
         }) {
-            if let Some(pack) = self.active_pack().cloned() {
-                if !self.future.is_empty() {
-                    let next_items = self.future.remove(0);
-                    self.history.push(pack.items.clone());
-                    let mut updated = pack;
-                    updated.items = next_items;
-                    self.save_pack_update(updated, false);
-                }
-            }
+            self.perform_redo();
         }
 
         // Left Sidebar
@@ -480,8 +563,7 @@ impl eframe::App for HaulPackApp {
                             self.textures.clear();
                             self.settings_draft.loaded = false;
                             self.apply_modal.open = false;
-                            self.history.clear();
-                            self.future.clear();
+                            self.select_pack(None, false);
                             self.refresh_all();
                         }
                     }
@@ -496,8 +578,7 @@ impl eframe::App for HaulPackApp {
                             self.textures.clear();
                             self.settings_draft.loaded = false;
                             self.apply_modal.open = false;
-                            self.history.clear();
-                            self.future.clear();
+                            self.select_pack(None, false);
                             self.refresh_all();
                         }
                     }
@@ -612,6 +693,7 @@ impl eframe::App for HaulPackApp {
                             let name = format!("Modpack {}", self.packs.len() + 1);
                             let target = self.profiles.first().map(|p| p.id.clone());
                             match self.engine.store.create_pack(
+                                self.engine.paths.active_game,
                                 name,
                                 String::new(),
                                 self.status.ets2_version.clone(),
@@ -620,11 +702,7 @@ impl eframe::App for HaulPackApp {
                             ) {
                                 Ok(created) => {
                                     self.packs.insert(0, created.clone());
-                                    self.selected_pack_id = Some(created.id);
-                                    self.active_tab = ActiveTab::Pack;
-                                    self.history.clear();
-                                    self.future.clear();
-                                    self.sync_active_pack_state();
+                                    self.select_pack(Some(created.id), true);
                                 }
                                 Err(e) => self.notify(e, true),
                             }
@@ -682,13 +760,7 @@ impl eframe::App for HaulPackApp {
                                                     .sense(egui::Sense::click()),
                                                 );
                                                 if title_resp.clicked() {
-                                                    self.selected_pack_id = Some(p.id.clone());
-                                                    self.active_tab = ActiveTab::Pack;
-                                                    self.history.clear();
-                                                    self.future.clear();
-                                                    self.pack_filter.clear();
-                                                    self.load_order_state.selected_ids.clear();
-                                                    self.sync_active_pack_state();
+                                                    self.select_pack(Some(p.id.clone()), true);
                                                 }
                                                 let active_cnt =
                                                     p.items.iter().filter(|i| i.enabled).count();
@@ -738,9 +810,9 @@ impl eframe::App for HaulPackApp {
                                                             self.engine.store.duplicate_pack(&p.id)
                                                         {
                                                             let name = copy.name.clone();
-                                                            self.selected_pack_id =
-                                                                Some(copy.id.clone());
+                                                            let copy_id = copy.id.clone();
                                                             self.refresh_all();
+                                                            self.select_pack(Some(copy_id), true);
                                                             self.notify(
                                                                 format!("Duplicated \"{name}\""),
                                                                 false,
@@ -875,12 +947,14 @@ impl eframe::App for HaulPackApp {
                             ViewAction::ImportProfile(pid) => {
                                 match self.engine.snapshot_profile(&pid, None) {
                                     Ok(pack) => {
-                                        self.selected_pack_id = Some(pack.id);
-                                        self.active_tab = ActiveTab::Pack;
-                                        self.history.clear();
-                                        self.future.clear();
+                                        let g = self.engine.paths.active_game.short_name();
+                                        let new_id = pack.id.clone();
                                         self.refresh_all();
-                                        self.notify("Imported ETS2 profile as Modpack!", false);
+                                        self.select_pack(Some(new_id), true);
+                                        self.notify(
+                                            format!("Imported {g} profile as Modpack!"),
+                                            false,
+                                        );
                                     }
                                     Err(e) => self.notify(e, true),
                                 }
@@ -923,10 +997,11 @@ impl eframe::App for HaulPackApp {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(16.0);
                                 ui.heading("Welcome to HaulPack");
+                                let g_short = self.engine.paths.active_game.short_name();
                                 ui.label(
-                                    egui::RichText::new(
-                                        "Manage ETS2 modpacks, drag-and-drop load orders, and share them with friends in one click.",
-                                    )
+                                    egui::RichText::new(format!(
+                                        "Manage {g_short} modpacks, drag-and-drop load orders, and share them with friends in one click."
+                                    ))
                                     .color(TEXT_MUTED),
                                 );
                                 ui.add_space(12.0);
@@ -959,14 +1034,16 @@ impl eframe::App for HaulPackApp {
                                         let name = format!("Modpack {}", self.packs.len() + 1);
                                         let target = self.profiles.first().map(|p| p.id.clone());
                                         if let Ok(created) = self.engine.store.create_pack(
+                                            self.engine.paths.active_game,
                                             name,
                                             String::new(),
                                             self.status.ets2_version.clone(),
                                             target,
                                             Vec::new(),
                                         ) {
-                                            self.selected_pack_id = Some(created.id);
+                                            let cid = created.id.clone();
                                             self.refresh_all();
+                                            self.select_pack(Some(cid), true);
                                         }
                                     }
                                     if ui.add(teal_button("Paste Load Order")).clicked() {
@@ -1111,12 +1188,18 @@ impl eframe::App for HaulPackApp {
                                 }
                             }
 
+                            let game_short = self.engine.paths.active_game.short_name();
+                            let fallback_prof_lbl = if self.profiles.is_empty() {
+                                format!("No {game_short} profiles")
+                            } else {
+                                format!("Select {game_short} profile")
+                            };
                             let selected_label = self
                                 .profiles
                                 .iter()
                                 .find(|p| p.id == target_profile_id)
                                 .map(|p| p.profile_name.as_str())
-                                .unwrap_or("No ETS2 profiles");
+                                .unwrap_or(fallback_prof_lbl.as_str());
                             egui::ComboBox::from_id_salt("target_profile_combo")
                                 .selected_text(format!("Profile: {selected_label}"))
                                 .show_ui(ui, |ui| {
@@ -1143,6 +1226,7 @@ impl eframe::App for HaulPackApp {
                             self.add_mods_modal.open = true;
                         }
                         if ui.add(subtle_button("Copy Load Order")).clicked() {
+                            self.engine.compute_full_fingerprints_for_pack(&pack);
                             match self.engine.export_share(&pack) {
                                 Ok(exp) => {
                                     self.share_modal.export_data = Some(exp);
@@ -1184,25 +1268,16 @@ impl eframe::App for HaulPackApp {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(!self.future.is_empty(), subtle_button("Redo"))
+                                .add_enabled(self.can_redo(), subtle_button("Redo"))
                                 .clicked()
                             {
-                                let next_items = self.future.remove(0);
-                                self.history.push(pack.items.clone());
-                                let mut updated = pack.clone();
-                                updated.items = next_items;
-                                self.save_pack_update(updated, false);
+                                self.perform_redo();
                             }
                             if ui
-                                .add_enabled(!self.history.is_empty(), subtle_button("Undo"))
+                                .add_enabled(self.can_undo(), subtle_button("Undo"))
                                 .clicked()
                             {
-                                if let Some(prev_items) = self.history.pop() {
-                                    self.future.insert(0, pack.items.clone());
-                                    let mut updated = pack.clone();
-                                    updated.items = prev_items;
-                                    self.save_pack_update(updated, false);
-                                }
+                                self.perform_undo();
                             }
                             if !self.pack_filter.is_empty()
                                 && icon_button(
@@ -1233,6 +1308,7 @@ impl eframe::App for HaulPackApp {
                         self.conflicts.as_ref(),
                         &self.textures,
                         &self.pack_filter,
+                        self.engine.paths.active_game.short_name(),
                     ) {
                         match act {
                             LoadOrderAction::UpdateItems(next_items) => {
@@ -1274,6 +1350,7 @@ impl eframe::App for HaulPackApp {
                     let target = self.profiles.first().map(|p| p.id.clone());
                     let count = items.len();
                     match self.engine.store.create_pack(
+                        self.engine.paths.active_game,
                         name.clone(),
                         String::new(),
                         game_version.or_else(|| self.status.ets2_version.clone()),
@@ -1281,11 +1358,9 @@ impl eframe::App for HaulPackApp {
                         items,
                     ) {
                         Ok(created) => {
-                            self.selected_pack_id = Some(created.id);
-                            self.active_tab = ActiveTab::Pack;
-                            self.history.clear();
-                            self.future.clear();
+                            let cid = created.id.clone();
                             self.refresh_all();
+                            self.select_pack(Some(cid), true);
                             self.notify(format!("Imported \"{name}\" ({count} mods)"), false);
                         }
                         Err(e) => self.notify(e, true),
@@ -1630,11 +1705,18 @@ impl eframe::App for HaulPackApp {
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new(msg).size(12.5).color(if is_err {
-                                    CRIMSON
-                                } else {
-                                    TEXT_PRIMARY
-                                }));
+                                ui.set_min_width(220.0);
+                                ui.set_max_width(420.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(msg).size(12.5).color(if is_err {
+                                            CRIMSON
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }),
+                                    )
+                                    .wrap(),
+                                );
                             });
                     });
             } else {

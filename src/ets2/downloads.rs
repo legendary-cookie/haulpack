@@ -144,7 +144,31 @@ pub fn validate_tar_entries(
     Ok(())
 }
 
-fn commit_staged_files(staged: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+pub fn check_duplicate_destinations(entries: &[String]) -> Result<(), String> {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    for entry_path in entries {
+        let Some(base_name) = Path::new(entry_path).file_name().and_then(|s| s.to_str()) else {
+            return Err(format!("Invalid archive entry filename: {entry_path}"));
+        };
+        if base_name.is_empty()
+            || base_name.contains("..")
+            || base_name.contains(':')
+            || base_name.contains('\\')
+            || base_name.contains('/')
+        {
+            return Err(format!("Unsafe archive entry filename: {entry_path}"));
+        }
+        let key = base_name.to_lowercase();
+        if let Some(prev) = seen.insert(key, entry_path.clone()) {
+            return Err(format!(
+                "Duplicate destination filename '{base_name}' in archive: '{prev}' and '{entry_path}'. Aborting to prevent silent overwrite."
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn commit_staged_files(staged: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut committed: Vec<PathBuf> = Vec::new();
 
@@ -393,6 +417,7 @@ pub fn install_download_candidate(
             }
         }
         DownloadKind::ZipWithScs(entries) => {
+            check_duplicate_destinations(entries)?;
             let file = File::open(&cand.file_path).map_err(|e| e.to_string())?;
             let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
             let mut declared_total: u64 = 0;
@@ -470,6 +495,7 @@ pub fn install_download_candidate(
             }
         }
         DownloadKind::ArchiveWithScs(entries) => {
+            check_duplicate_destinations(entries)?;
             let list_out = hidden_command("tar")
                 .arg("-tvf")
                 .arg(&cand.file_path)
@@ -516,9 +542,10 @@ pub fn install_download_candidate(
                         continue;
                     }
                     let extracted = extract_dir.join(entry_path.replace('/', "\\"));
-                    let Ok(meta) = fs::symlink_metadata(&extracted) else {
-                        continue;
-                    };
+                    let meta = fs::symlink_metadata(&extracted).map_err(|_| {
+                        rollback_staged(&staged, &[], &[]);
+                        format!("Expected archive entry was not extracted: {entry_path}")
+                    })?;
                     if meta.file_type().is_symlink() || !meta.is_file() {
                         rollback_staged(&staged, &[], &[]);
                         return Err(format!("Blocked non-regular/symlink file: {base_name}"));
@@ -655,5 +682,34 @@ mod tests {
         let res = commit_staged_files(&[(tmp1, existing.clone()), (missing_tmp2, dest2)]);
         assert!(res.is_err());
         assert_eq!(fs::read(&existing).unwrap(), b"original_v1");
+    }
+
+    #[test]
+    fn rejects_zip_with_duplicate_destination_filenames_and_preserves_existing() {
+        let dl_dir = tempfile::tempdir().unwrap();
+        let mod_dir = tempfile::tempdir().unwrap();
+        let existing = mod_dir.path().join("map.scs");
+        fs::write(&existing, b"keep_me").unwrap();
+
+        let zip_path = dl_dir.path().join("dup.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("a/map.scs", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"first").unwrap();
+            zw.start_file("b/map.scs", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"second").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cands = scan_downloads_dir(dl_dir.path(), &HashMap::new());
+        assert_eq!(cands.len(), 1);
+        let res = install_download_candidate(&cands[0], mod_dir.path());
+        assert!(res.is_err());
+        let err = res.unwrap_err();
+        assert!(err.contains("a/map.scs") && err.contains("b/map.scs"));
+        assert_eq!(fs::read(&existing).unwrap(), b"keep_me");
     }
 }

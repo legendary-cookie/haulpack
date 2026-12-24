@@ -19,15 +19,18 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Check formatting, lints, and tests
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
 
       - name: Build release binary
         run: |
-          cargo build --release
+          cargo build --release --locked
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\haulpack.exe dist\HaulPack.exe -Force
           $hash = (Get-FileHash dist\HaulPack.exe -Algorithm SHA256).Hash.ToLower()

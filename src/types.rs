@@ -124,6 +124,8 @@ pub struct ModpackItem {
 #[serde(rename_all = "camelCase")]
 pub struct Modpack {
     pub id: String,
+    #[serde(default)]
+    pub game: GameId,
     pub name: String,
     pub description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -245,6 +247,8 @@ pub struct ShareParsedItem {
 #[serde(rename_all = "camelCase")]
 pub struct ShareImportPreview {
     pub detected_format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<GameId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pack_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,6 +260,8 @@ pub struct ShareImportPreview {
     pub unverified_count: usize,
     #[serde(default)]
     pub game_version_mismatch: bool,
+    #[serde(default)]
+    pub game_mismatch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,6 +335,8 @@ pub struct ApplyDiffResult {
     pub unchanged_count: usize,
     pub total_before: usize,
     pub total_after: usize,
+    #[serde(default)]
+    pub missing_enabled: Vec<ProfileActiveMod>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

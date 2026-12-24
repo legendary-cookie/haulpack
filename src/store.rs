@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -16,6 +18,7 @@ pub struct PackStore {
     backups_index_file: PathBuf,
     pub backups_dir: PathBuf,
     last_warning: Mutex<Option<String>>,
+    corrupt_files: Mutex<HashSet<PathBuf>>,
 }
 
 impl PackStore {
@@ -42,6 +45,7 @@ impl PackStore {
             backups_index_file,
             backups_dir,
             last_warning: Mutex::new(None),
+            corrupt_files: Mutex::new(HashSet::new()),
         }
     }
 
@@ -49,37 +53,77 @@ impl PackStore {
         self.last_warning.lock().ok().and_then(|mut g| g.take())
     }
 
-    fn read_json<T: DeserializeOwned + Default>(&self, path: &Path) -> T {
-        let Ok(txt) = fs::read_to_string(path) else {
-            return T::default();
+    fn preserve_corrupt_file(&self, path: &Path, reason: &str) -> String {
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("data.json");
+        let bak = path.with_file_name(format!("{file_name}.{stamp}.corrupt.bak"));
+        let copy_note = if path.exists() {
+            match fs::copy(path, &bak) {
+                Ok(_) => format!("Original bytes preserved at {}", bak.display()),
+                Err(ce) => format!("Failed to copy recovery backup ({ce})"),
+            }
+        } else {
+            "File could not be accessed".into()
+        };
+        let msg = format!(
+            "Corrupt or unreadable {file_name} ({reason}). {copy_note}. Writes to {file_name} are blocked until repaired or removed."
+        );
+        if let Ok(mut set) = self.corrupt_files.lock() {
+            set.insert(path.to_path_buf());
+        }
+        if let Ok(mut w) = self.last_warning.lock() {
+            *w = Some(msg.clone());
+        }
+        msg
+    }
+
+    fn read_json_checked<T: DeserializeOwned + Default>(&self, path: &Path) -> Result<T, String> {
+        let raw = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+            Err(e) => return Err(self.preserve_corrupt_file(path, &e.to_string())),
+        };
+        let txt = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(e) => return Err(self.preserve_corrupt_file(path, &format!("invalid UTF-8: {e}"))),
         };
         match serde_json::from_str(&txt) {
-            Ok(v) => v,
-            Err(e) => {
-                let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
-                let file_name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("data.json");
-                let bak = path.with_file_name(format!("{file_name}.{stamp}.corrupt.bak"));
-                let _ = fs::copy(path, &bak);
-                if let Ok(mut w) = self.last_warning.lock() {
-                    *w = Some(format!(
-                        "Corrupt {} ({e}); saved backup to {}",
-                        file_name,
-                        bak.display()
-                    ));
+            Ok(v) => {
+                if let Ok(mut set) = self.corrupt_files.lock() {
+                    set.remove(path);
                 }
-                T::default()
+                Ok(v)
             }
+            Err(e) => Err(self.preserve_corrupt_file(path, &e.to_string())),
         }
     }
 
+    fn read_json<T: DeserializeOwned + Default>(&self, path: &Path) -> T {
+        self.read_json_checked(path).unwrap_or_default()
+    }
+
     fn write_json_atomic<T: Serialize>(&self, path: &Path, val: &T) -> Result<(), String> {
+        if let Ok(set) = self.corrupt_files.lock() {
+            if set.contains(path) {
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("storage file");
+                return Err(format!(
+                    "Refusing to overwrite corrupted {file_name}. Repair or move it after inspecting the .corrupt.bak copy."
+                ));
+            }
+        }
         let json = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
         let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
         fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
         Ok(())
     }
 
@@ -88,12 +132,22 @@ impl PackStore {
     }
 
     pub fn save_settings(&self, settings: AppSettings) -> Result<AppSettings, String> {
+        // Ensure existing settings file is not corrupt before overwriting
+        let _: AppSettings = self.read_json_checked(&self.settings_file)?;
         self.write_json_atomic(&self.settings_file, &settings)?;
         Ok(settings)
     }
 
     pub fn list_packs(&self) -> Vec<Modpack> {
-        self.read_json(&self.packs_file)
+        let mut packs: Vec<Modpack> = self.read_json(&self.packs_file);
+        for p in &mut packs {
+            if let Some(ref pid) = p.target_profile_id {
+                if pid.starts_with("ats:") {
+                    p.game = GameId::Ats;
+                }
+            }
+        }
+        packs
     }
 
     pub fn get_pack(&self, id: &str) -> Option<Modpack> {
@@ -102,15 +156,18 @@ impl PackStore {
 
     pub fn create_pack(
         &self,
+        game: GameId,
         name: String,
         description: String,
         game_version: Option<String>,
         target_profile_id: Option<String>,
         items: Vec<ModpackItem>,
     ) -> Result<Modpack, String> {
+        let mut packs: Vec<Modpack> = self.read_json_checked(&self.packs_file)?;
         let now = chrono::Utc::now().to_rfc3339();
         let pack = Modpack {
             id: Uuid::new_v4().to_string(),
+            game,
             name,
             description,
             game_version,
@@ -119,14 +176,13 @@ impl PackStore {
             updated_at: now,
             items,
         };
-        let mut packs = self.list_packs();
         packs.insert(0, pack.clone());
         self.write_json_atomic(&self.packs_file, &packs)?;
         Ok(pack)
     }
 
     pub fn save_pack(&self, mut pack: Modpack) -> Result<Modpack, String> {
-        let mut packs = self.list_packs();
+        let mut packs: Vec<Modpack> = self.read_json_checked(&self.packs_file)?;
         let existing_idx = packs.iter().position(|p| p.id == pack.id);
         pack.updated_at = chrono::Utc::now().to_rfc3339();
         if let Some(idx) = existing_idx {
@@ -140,7 +196,7 @@ impl PackStore {
     }
 
     pub fn delete_pack(&self, id: &str) -> Result<bool, String> {
-        let packs = self.list_packs();
+        let packs: Vec<Modpack> = self.read_json_checked(&self.packs_file)?;
         let len_before = packs.len();
         let next: Vec<Modpack> = packs.into_iter().filter(|p| p.id != id).collect();
         if next.len() == len_before {
@@ -155,6 +211,7 @@ impl PackStore {
             return Ok(None);
         };
         let copy = self.create_pack(
+            src.game,
             format!("{} (Copy)", src.name),
             src.description,
             src.game_version,
@@ -175,6 +232,7 @@ impl PackStore {
         profile_name: &str,
         raw_profile_sii_path: &Path,
     ) -> Result<BackupEntry, String> {
+        let mut list: Vec<BackupEntry> = self.read_json_checked(&self.backups_index_file)?;
         let safe_profile: String = profile_id
             .chars()
             .map(|c| {
@@ -205,7 +263,6 @@ impl PackStore {
             profile_sii_path: Some(raw_profile_sii_path.to_string_lossy().into_owned()),
         };
 
-        let mut list = self.list_backups();
         list.insert(0, entry.clone());
         list.truncate(100);
         self.write_json_atomic(&self.backups_index_file, &list)?;
@@ -252,27 +309,48 @@ mod tests {
         assert_eq!(parsed.active_mods.len(), 1);
         assert_eq!(parsed.active_mods[0].package_id, "mod_a");
 
-        // Restore backup
         let raw_backup = fs::read(&backup.file_path).unwrap();
         fs::write(&prof_path, raw_backup).unwrap();
         assert_eq!(fs::read(&prof_path).unwrap(), encrypted);
     }
 
     #[test]
-    fn corrupt_json_creates_bak_and_warning() {
+    fn corrupt_json_and_invalid_utf8_block_writes_and_preserve_bytes() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         fs::create_dir_all(&data_dir).unwrap();
-        fs::write(data_dir.join("modpacks.json"), "{ not valid json").unwrap();
+
+        // Case 1: Invalid UTF-8 bytes in modpacks.json
+        let bad_bytes = vec![0xFF, 0xFE, 0x00, 0xD8, b'{'];
+        let mp_path = data_dir.join("modpacks.json");
+        fs::write(&mp_path, &bad_bytes).unwrap();
 
         let store = PackStore::new(Some(data_dir.clone()));
-        let packs = store.list_packs();
-        assert!(packs.is_empty());
+        let create_res = store.create_pack(
+            GameId::Ets2,
+            "New".into(),
+            String::new(),
+            None,
+            None,
+            vec![],
+        );
+        assert!(create_res.is_err());
+        assert_eq!(fs::read(&mp_path).unwrap(), bad_bytes);
         assert!(store.take_warning().is_some());
         let has_bak = fs::read_dir(&data_dir)
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_string_lossy().contains(".corrupt.bak"));
         assert!(has_bak);
+
+        // Case 2: Malformed JSON in backups.json blocks backup overwrite
+        let bk_path = data_dir.join("backups.json");
+        fs::write(&bk_path, b"{ broken json").unwrap();
+        let dummy_sii = tmp.path().join("profile.sii");
+        fs::write(&dummy_sii, b"SiiNunit {}").unwrap();
+        assert!(store
+            .create_backup(GameId::Ets2, "ets2:local:1", "P", &dummy_sii)
+            .is_err());
+        assert_eq!(fs::read(&bk_path).unwrap(), b"{ broken json");
     }
 }

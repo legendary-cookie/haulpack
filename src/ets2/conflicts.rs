@@ -111,7 +111,14 @@ pub fn analyze_modpack(
         .collect();
 
     let map_order_warnings = detect_map_order_warnings(pack, mods_by_id);
-    let dependency_hints = detect_file_dependencies(pack, mods_by_id, internal_paths_by_pkg);
+    let mut dependency_hints = detect_file_dependencies(pack, mods_by_id, internal_paths_by_pkg);
+    if has_dependency_cycle(&pack.items, internal_paths_by_pkg) {
+        dependency_hints.push(DependencyHint {
+            mod_package_id: String::new(),
+            related_package_id: None,
+            message: "Dependency cycle detected: Auto-Sort cannot satisfy all circular addon/base dependencies simultaneously. Adjust order manually.".into(),
+        });
+    }
 
     ConflictReport {
         file_conflicts,
@@ -520,6 +527,53 @@ fn get_priority_bucket(item: &ModpackItem, mod_info: Option<&ModInfo>) -> u8 {
     4
 }
 
+fn has_dependency_cycle(
+    items: &[ModpackItem],
+    internal_paths_by_pkg: &HashMap<String, Vec<String>>,
+) -> bool {
+    let n = items.len();
+    if n <= 1 || internal_paths_by_pkg.is_empty() {
+        return false;
+    }
+    let pos_by_pkg: HashMap<&str, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| (it.package_id.as_str(), i))
+        .collect();
+    let (providers, addon_uses) = collect_dependency_edges(items, internal_paths_by_pkg);
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg: Vec<usize> = vec![0; n];
+    let mut edges_seen: HashSet<(usize, usize)> = HashSet::new();
+    for (_, addon_pkg, key, _) in addon_uses {
+        if let Some((_, prov_pkg)) = providers.get(&key) {
+            if let (Some(&u), Some(&v)) = (
+                pos_by_pkg.get(addon_pkg.as_str()),
+                pos_by_pkg.get(prov_pkg.as_str()),
+            ) {
+                if u != v && edges_seen.insert((u, v)) {
+                    adj[u].push(v);
+                    indeg[v] += 1;
+                }
+            }
+        }
+    }
+    if edges_seen.is_empty() {
+        return false;
+    }
+    let mut queue: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop() {
+        visited += 1;
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                queue.push(v);
+            }
+        }
+    }
+    visited != n
+}
+
 pub fn auto_sort_mods(
     items: &[ModpackItem],
     mods_by_id: &HashMap<String, ModInfo>,
@@ -678,6 +732,7 @@ mod tests {
 
         let pack = Modpack {
             id: "1".into(),
+            game: crate::types::GameId::Ets2,
             name: "Test".into(),
             description: String::new(),
             game_version: None,
@@ -727,6 +782,7 @@ mod tests {
     fn detects_promods_and_patch_order_warnings_and_autosort_fixes_them() {
         let pack = Modpack {
             id: "1".into(),
+            game: crate::types::GameId::Ets2,
             name: "Map Combo".into(),
             description: String::new(),
             game_version: None,
@@ -770,6 +826,7 @@ mod tests {
         );
         let pack_missing = Modpack {
             id: "1".into(),
+            game: crate::types::GameId::Ets2,
             name: "T".into(),
             description: String::new(),
             game_version: None,
