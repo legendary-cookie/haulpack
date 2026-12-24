@@ -506,7 +506,7 @@ impl eframe::App for HaulPackApp {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .stroke(Stroke::new(1.0_f32, BORDER))
                     .inner_margin(Margin::same(12)),
             )
             .show(ctx, |ui| {
@@ -596,7 +596,7 @@ impl eframe::App for HaulPackApp {
                         Color32::TRANSPARENT
                     };
                     let stroke = if active {
-                        Stroke::new(1.0, BORDER)
+                        Stroke::new(1.0_f32, BORDER)
                     } else {
                         Stroke::NONE
                     };
@@ -737,7 +737,7 @@ impl eframe::App for HaulPackApp {
                                     Color32::TRANSPARENT
                                 };
                                 let stroke = if is_sel {
-                                    Stroke::new(1.0, AMBER)
+                                    Stroke::new(1.0_f32, AMBER)
                                 } else {
                                     Stroke::NONE
                                 };
@@ -1632,7 +1632,7 @@ impl eframe::App for HaulPackApp {
                         ui.centered_and_justified(|ui| {
                             egui::Frame::NONE
                                 .fill(BG_CARD)
-                                .stroke(Stroke::new(2.0, AMBER))
+                                .stroke(Stroke::new(2.0_f32, AMBER))
                                 .corner_radius(CornerRadius::same(14))
                                 .inner_margin(Margin::same(28))
                                 .show(ui, |ui| {
@@ -1701,7 +1701,7 @@ impl eframe::App for HaulPackApp {
                     .show(ctx, |ui| {
                         egui::Frame::NONE
                             .fill(BG_CARD)
-                            .stroke(Stroke::new(1.0, if is_err { CRIMSON } else { AMBER }))
+                            .stroke(Stroke::new(1.0_f32, if is_err { CRIMSON } else { AMBER }))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {

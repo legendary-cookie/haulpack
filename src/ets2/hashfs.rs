@@ -415,8 +415,10 @@ impl HashFsArchive {
                 }
 
                 let meta_words: Vec<u32> = mt_raw
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
                     .collect();
 
                 entries.reserve(entry_count);

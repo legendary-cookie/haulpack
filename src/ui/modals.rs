@@ -325,7 +325,7 @@ pub fn render_paste_modal(
             if let Some(ref err) = state.parse_error {
                 egui::Frame::NONE
                     .fill(CRIMSON_DIM)
-                    .stroke(Stroke::new(1.0, CRIMSON))
+                    .stroke(Stroke::new(1.0_f32, CRIMSON))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
@@ -477,7 +477,7 @@ pub fn render_paste_modal(
                         for (idx, item) in prev.items.iter().enumerate() {
                             egui::Frame::NONE
                                 .fill(BG_INPUT)
-                                .stroke(Stroke::new(1.0, BORDER))
+                                .stroke(Stroke::new(1.0_f32, BORDER))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
@@ -699,7 +699,7 @@ pub fn render_apply_modal(
             if let Some(ref err) = state.error {
                 egui::Frame::NONE
                     .fill(CRIMSON_DIM)
-                    .stroke(Stroke::new(1.0, CRIMSON))
+                    .stroke(Stroke::new(1.0_f32, CRIMSON))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
@@ -724,7 +724,7 @@ pub fn render_apply_modal(
                 if diff.storage_type == "steam_cloud" {
                     egui::Frame::NONE
                         .fill(TEAL_DIM)
-                        .stroke(Stroke::new(1.0, TEAL))
+                        .stroke(Stroke::new(1.0_f32, TEAL))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
@@ -741,7 +741,7 @@ pub fn render_apply_modal(
                 if diff.ets2_running {
                     egui::Frame::NONE
                         .fill(AMBER_DIM)
-                        .stroke(Stroke::new(1.0, AMBER))
+                        .stroke(Stroke::new(1.0_f32, AMBER))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
@@ -759,7 +759,7 @@ pub fn render_apply_modal(
                 if !diff.missing_enabled.is_empty() {
                     egui::Frame::NONE
                         .fill(CRIMSON_DIM)
-                        .stroke(Stroke::new(1.0, CRIMSON))
+                        .stroke(Stroke::new(1.0_f32, CRIMSON))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
@@ -936,7 +936,7 @@ pub fn render_conflict_modal(
                         for w in &rep.map_order_warnings {
                             egui::Frame::NONE
                                 .fill(AMBER_DIM)
-                                .stroke(Stroke::new(1.0, AMBER))
+                                .stroke(Stroke::new(1.0_f32, AMBER))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::same(8))
                                 .show(ui, |ui| {
@@ -960,7 +960,7 @@ pub fn render_conflict_modal(
                         for h in &rep.dependency_hints {
                             egui::Frame::NONE
                                 .fill(AMBER_DIM)
-                                .stroke(Stroke::new(1.0, AMBER))
+                                .stroke(Stroke::new(1.0_f32, AMBER))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::same(8))
                                 .show(ui, |ui| {
@@ -1026,7 +1026,7 @@ pub fn render_conflict_modal(
                         for fc in &rep.file_conflicts {
                             egui::Frame::NONE
                                 .fill(BG_INPUT)
-                                .stroke(Stroke::new(1.0, BORDER))
+                                .stroke(Stroke::new(1.0_f32, BORDER))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::same(8))
                                 .show(ui, |ui| {
@@ -1138,7 +1138,7 @@ pub fn render_add_mods_modal(
                         let in_pack = active_ids.contains(m.package_id.as_str());
                         egui::Frame::NONE
                             .fill(BG_CAB)
-                            .stroke(Stroke::new(1.0, BORDER))
+                            .stroke(Stroke::new(1.0_f32, BORDER))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(10, 6))
                             .show(ui, |ui| {
@@ -1420,7 +1420,7 @@ pub fn render_downloads_modal(
                     for (idx, d) in downloads.iter().enumerate() {
                         egui::Frame::NONE
                             .fill(BG_CAB)
-                            .stroke(Stroke::new(1.0, BORDER))
+                            .stroke(Stroke::new(1.0_f32, BORDER))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(10, 6))
                             .show(ui, |ui| {

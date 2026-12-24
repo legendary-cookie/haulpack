@@ -659,7 +659,7 @@ pub fn render_crash_log_view(
                 egui::Frame::NONE
                     .fill(BG_INPUT)
                     .stroke(eframe::egui::Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if is_err { CRIMSON_DIM } else { BORDER },
                     ))
                     .corner_radius(eframe::egui::CornerRadius::same(6))

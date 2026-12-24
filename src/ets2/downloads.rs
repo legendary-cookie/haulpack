@@ -272,7 +272,7 @@ pub fn scan_downloads_dir(
         files.push((mtime, path, name, meta.len()));
     }
 
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     files.truncate(50);
 
     let mut candidates = Vec::new();

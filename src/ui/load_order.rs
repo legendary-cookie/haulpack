@@ -63,7 +63,7 @@ pub fn render_load_order(
     // Priority Banner
     egui::Frame::NONE
         .fill(BG_CAB)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -101,7 +101,7 @@ pub fn render_load_order(
     if !state.selected_ids.is_empty() {
         egui::Frame::NONE
             .fill(BG_SELECTED)
-            .stroke(Stroke::new(1.0, AMBER))
+            .stroke(Stroke::new(1.0_f32, AMBER))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
@@ -207,7 +207,7 @@ pub fn render_load_order(
     if is_filtered {
         egui::Frame::NONE
             .fill(AMBER_DIM)
-            .stroke(Stroke::new(1.0, AMBER))
+            .stroke(Stroke::new(1.0_f32, AMBER))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
@@ -224,7 +224,7 @@ pub fn render_load_order(
     if items.is_empty() {
         egui::Frame::NONE
             .fill(BG_CAB)
-            .stroke(Stroke::new(1.0, BORDER))
+            .stroke(Stroke::new(1.0_f32, BORDER))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(32))
             .show(ui, |ui| {
@@ -300,7 +300,7 @@ pub fn render_load_order(
                     .push_id(&item.package_id, |ui| {
                         egui::Frame::NONE
                             .fill(row_bg)
-                            .stroke(Stroke::new(1.0, row_border))
+                            .stroke(Stroke::new(1.0_f32, row_border))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
@@ -400,7 +400,7 @@ pub fn render_load_order(
                                                         .color(AMBER),
                                                 )
                                                 .fill(AMBER_DIM)
-                                                .stroke(Stroke::new(1.0, AMBER))
+                                                .stroke(Stroke::new(1.0_f32, AMBER))
                                                 .corner_radius(CornerRadius::same(6)),
                                             )
                                             .clicked()
@@ -647,7 +647,7 @@ pub fn render_load_order(
                                     egui::pos2(frame_resp.response.rect.left() + 8.0, y),
                                     egui::pos2(frame_resp.response.rect.right() - 8.0, y),
                                 ],
-                                Stroke::new(2.5, AMBER),
+                                Stroke::new(2.5_f32, AMBER),
                             );
                             ui.painter().circle_filled(
                                 egui::pos2(frame_resp.response.rect.left() + 8.0, y),
@@ -672,7 +672,7 @@ pub fn render_load_order(
                 .show(ui.ctx(), |ui| {
                     egui::Frame::NONE
                         .fill(BG_SELECTED)
-                        .stroke(Stroke::new(1.0, AMBER))
+                        .stroke(Stroke::new(1.0_f32, AMBER))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
@@ -716,7 +716,7 @@ pub fn render_mod_thumb(
     } else {
         egui::Frame::NONE
             .fill(BG_INPUT)
-            .stroke(Stroke::new(1.0, BORDER))
+            .stroke(Stroke::new(1.0_f32, BORDER))
             .corner_radius(CornerRadius::same(7))
             .show(ui, |ui| {
                 ui.allocate_ui(egui::vec2(size, size), |ui| {

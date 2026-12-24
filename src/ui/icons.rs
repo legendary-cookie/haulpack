@@ -32,7 +32,7 @@ pub enum Icon {
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let c = rect.center();
     let s = rect.width().min(rect.height()) * 0.36;
-    let stroke = Stroke::new(1.5, color);
+    let stroke = Stroke::new(1.5_f32, color);
 
     match icon {
         Icon::Grip => {

@@ -95,31 +95,31 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.window_fill = BG_SIDEBAR;
     visuals.extreme_bg_color = BG_INPUT;
     visuals.faint_bg_color = BG_CARD;
-    visuals.window_stroke = Stroke::new(1.0, BORDER);
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.window_corner_radius = CornerRadius::same(12);
 
     visuals.widgets.noninteractive.bg_fill = BG_CAB;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.inactive.bg_fill = BG_CARD;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_HOVER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_HOVER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 46, 66);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_HOVER);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_HOVER);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.active.bg_fill = BG_SELECTED;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, AMBER);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, AMBER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
     visuals.selection.bg_fill = AMBER_DIM;
-    visuals.selection.stroke = Stroke::new(1.0, AMBER);
+    visuals.selection.stroke = Stroke::new(1.0_f32, AMBER);
 
     style.visuals = visuals;
     ctx.set_style(style);
@@ -139,14 +139,14 @@ pub fn primary_button(label: &str) -> egui::Button<'_> {
 pub fn secondary_button(label: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(label).color(TEXT_PRIMARY))
         .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(8))
 }
 
 pub fn danger_button(label: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(label).color(CRIMSON).strong())
         .fill(CRIMSON_DIM)
-        .stroke(Stroke::new(1.0, CRIMSON))
+        .stroke(Stroke::new(1.0_f32, CRIMSON))
         .corner_radius(CornerRadius::same(8))
 }
 
@@ -157,7 +157,7 @@ pub fn quiet_badge(ui: &mut egui::Ui, text: &str) {
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
     egui::Frame::NONE
         .fill(bg)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
@@ -168,7 +168,7 @@ pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, borde
 pub fn card_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(BG_CAB)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(14))
 }
