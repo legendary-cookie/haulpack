@@ -24,6 +24,7 @@ pub struct ShareModalState {
     pub include_links: bool,
     pub export_data: Option<ShareExportResult>,
     pub pack_name: String,
+    pub hashing_progress: Option<(usize, usize)>,
 }
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
@@ -52,6 +53,7 @@ pub struct PasteModalState {
     pub mode: PasteMode,
     pub new_name: String,
     pub fetching_collection: bool,
+    pub verifying_progress: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -96,6 +98,9 @@ pub enum ModalAction {
     InstallDownload(usize),
     InstallAllDownloads,
     FetchWorkshopCollection(String),
+    SwitchGame(GameId),
+    CancelShareHashing,
+    CancelPasteVerify,
 }
 
 pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> Option<ModalAction> {
@@ -112,6 +117,7 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
     let mut keep_open = state.open;
 
     egui::Window::new(format!("Copy Load Order — {}", state.pack_name))
+        .order(egui::Order::Foreground)
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
@@ -144,6 +150,34 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
                     });
                 }
             });
+
+            if let Some((done, total)) = state.hashing_progress {
+                egui::Frame::NONE
+                    .fill(AMBER_DIM)
+                    .stroke(Stroke::new(1.0_f32, AMBER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Computing full SHA-256 Convoy fingerprints ({done}/{total})..."
+                                ))
+                                .size(12.0)
+                                .color(AMBER)
+                                .strong(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(subtle_button("Cancel")).clicked() {
+                                        action = Some(ModalAction::CancelShareHashing);
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
 
             let mut display_text = match &state.export_data {
                 None => "Generating...".to_string(),
@@ -261,6 +295,7 @@ pub fn render_paste_modal(
     }
 
     egui::Window::new("Paste or Import Load Order")
+        .order(egui::Order::Foreground)
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
@@ -333,7 +368,72 @@ pub fn render_paste_modal(
                     });
             }
 
+            if let Some((done, total)) = state.verifying_progress {
+                egui::Frame::NONE
+                    .fill(AMBER_DIM)
+                    .stroke(Stroke::new(1.0_f32, AMBER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Verifying local mod SHA-256 fingerprints ({done}/{total})..."
+                                ))
+                                .size(12.0)
+                                .color(AMBER)
+                                .strong(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(subtle_button("Cancel")).clicked() {
+                                        action = Some(ModalAction::CancelPasteVerify);
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+
             if let Some(ref prev) = state.preview {
+                if prev.game_mismatch {
+                    if let Some(expected_game) = prev.game {
+                        egui::Frame::NONE
+                            .fill(CRIMSON_DIM)
+                            .stroke(Stroke::new(1.0_f32, CRIMSON))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Blocked: this share code is for {}. Switch to {} before importing.",
+                                            expected_game.short_name(),
+                                            expected_game.short_name()
+                                        ))
+                                        .size(12.0)
+                                        .color(CRIMSON)
+                                        .strong(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(amber_button(&format!(
+                                                    "Switch to {}",
+                                                    expected_game.short_name()
+                                                )))
+                                                .clicked()
+                                            {
+                                                action = Some(ModalAction::SwitchGame(expected_game));
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                }
                 let matched = prev.items.iter().filter(|i| i.status == "matched").count();
                 let missing: Vec<_> = prev
                     .items
@@ -574,7 +674,7 @@ pub fn render_paste_modal(
                 let can_import = state
                     .preview
                     .as_ref()
-                    .map(|p| !p.items.is_empty())
+                    .map(|p| !p.items.is_empty() && !p.game_mismatch)
                     .unwrap_or(false);
                 if ui
                     .add_enabled(can_import, amber_button("Import Load Order"))
@@ -690,6 +790,7 @@ pub fn render_apply_modal(
     let mut close_now = false;
 
     egui::Window::new(format!("Apply Load Order to {game_short_name} Profile"))
+        .order(egui::Order::Foreground)
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(false)
@@ -897,6 +998,7 @@ pub fn render_conflict_modal(
     };
 
     egui::Window::new("Load Order Diagnostics & File Conflicts")
+        .order(egui::Order::Foreground)
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
@@ -1090,6 +1192,7 @@ pub fn render_add_mods_modal(
         .unwrap_or_default();
 
     egui::Window::new("Add Mods to Pack")
+        .order(egui::Order::Foreground)
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
@@ -1219,6 +1322,7 @@ pub fn render_mod_details_modal(
     let mut keep_open = true;
 
     egui::Window::new(format!("Mod Details — {}", m.display_name))
+        .order(egui::Order::Foreground)
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
@@ -1385,6 +1489,7 @@ pub fn render_downloads_modal(
     let mut keep_open = *open;
 
     egui::Window::new("Downloads Ready to Install")
+        .order(egui::Order::Foreground)
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
@@ -1490,4 +1595,146 @@ pub fn render_downloads_modal(
 
     *open = keep_open;
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ConvoyReadiness, ShareParsedItem};
+    use tempfile::tempdir;
+
+    #[test]
+    fn cross_game_paste_modal_blocks_import_and_offers_switch_button() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::new_empty_in(dir.path().to_path_buf());
+        let mut state = PasteModalState {
+            open: true,
+            input: "HAULPACK1:stub".into(),
+            last_parsed_input: "HAULPACK1:stub".into(),
+            preview: Some(ShareImportPreview {
+                detected_format: "haulpack".into(),
+                pack_name: Some("ATS Pack".into()),
+                game: Some(GameId::Ats),
+                game_mismatch: true,
+                game_version: Some("1.54".into()),
+                game_version_mismatch: false,
+                convoy_readiness: ConvoyReadiness::NotReady,
+                unverified_count: 0,
+                items: vec![ShareParsedItem {
+                    raw: "ats_mod".into(),
+                    display_name: "ATS Mod".into(),
+                    package_id: Some("ats_mod".into()),
+                    enabled: true,
+                    workshop_id: None,
+                    workshop_url: None,
+                    status: "matched".into(),
+                    matched_mod: None,
+                    expected_version: Some("1.0".into()),
+                    expected_fingerprint: None,
+                    mp_optional: Some(false),
+                    version_mismatch: false,
+                    fingerprint_mismatch: false,
+                    unverified: false,
+                }],
+            }),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        fn find_text_center(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_text_center(s, needle)),
+                _ => None,
+            }
+        }
+
+        // Render four warm-up frames so anchored Window layout fully settles
+        let mut switch_center = None;
+        let mut import_center = None;
+        for frame_i in 0..4 {
+            raw.time = Some(frame_i as f64 * 0.1);
+            raw.events.clear();
+            let out = ctx.run(raw.clone(), |ctx| {
+                let _ = render_paste_modal(ctx, &mut state, &engine, false, None);
+            });
+            switch_center = None;
+            import_center = None;
+            for cs in &out.shapes {
+                if let Some(p) = find_text_center(&cs.shape, "Switch to ATS") {
+                    switch_center = Some(p);
+                }
+                if let Some(p) = find_text_center(&cs.shape, "Import Load Order") {
+                    import_center = Some(p);
+                }
+            }
+        }
+        let import_pt = import_center.expect("Import Load Order button should be rendered");
+        let switch_pt = switch_center.expect("Switch to ATS button should be rendered");
+
+        // Clicking disabled Import Load Order must NOT produce an Import action
+        let mut click_import_action = None;
+        raw.time = Some(0.5);
+        raw.events = vec![
+            egui::Event::PointerMoved(import_pt),
+            egui::Event::PointerButton {
+                pos: import_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: import_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(raw.clone(), |ctx| {
+            click_import_action = render_paste_modal(ctx, &mut state, &engine, false, None);
+        });
+        assert!(
+            click_import_action.is_none(),
+            "Disabled Import button must not fire when game_mismatch is true"
+        );
+
+        // Clicking Switch to ATS must emit ModalAction::SwitchGame(GameId::Ats)
+        let mut click_switch_action = None;
+        raw.time = Some(0.7);
+        raw.events = vec![
+            egui::Event::PointerMoved(switch_pt),
+            egui::Event::PointerButton {
+                pos: switch_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: switch_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(raw.clone(), |ctx| {
+            click_switch_action = render_paste_modal(ctx, &mut state, &engine, false, None);
+        });
+        assert!(
+            matches!(
+                click_switch_action,
+                Some(ModalAction::SwitchGame(GameId::Ats))
+            ),
+            "Expected SwitchGame(Ats) when clicking Switch to ATS button at {switch_pt:?}"
+        );
+    }
 }

@@ -4,7 +4,40 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use flate2::read::ZlibDecoder;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedSha256 {
+    pub mtime_secs: u64,
+    pub size_bytes: u64,
+    pub hash: String,
+}
+
+pub fn load_sha256_cache(data_dir: &Path) -> HashMap<String, CachedSha256> {
+    let path = data_dir.join("sha256_cache.json");
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&txt).unwrap_or_default()
+}
+
+pub fn save_sha256_cache(
+    data_dir: &Path,
+    cache: &HashMap<String, CachedSha256>,
+) -> Result<(), String> {
+    let path = data_dir.join("sha256_cache.json");
+    let json = serde_json::to_string_pretty(cache).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    Ok(())
+}
 
 // Google CityHash64 v1.0.3 (exact version used by SCS Prism3D HashFS v1 and v2)
 const K0: u64 = 0xc3a5c85c97cb3127;

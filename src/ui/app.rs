@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Sense, Stroke, Vec2};
 
 use crate::ets2::downloads::DownloadCandidate;
-use crate::ets2::engine::Engine;
+use crate::ets2::engine::{run_hash_jobs, Engine, HashJobResult};
 use crate::ets2::steam_api::{fetch_workshop_collection, fetch_workshop_metadata, WorkshopMeta};
 use crate::types::{
     BackupEntry, ConflictReport, CrashLogReport, GameId, Modpack, ModpackItem, ProfileInfo,
@@ -41,6 +43,14 @@ pub enum ActiveTab {
 
 type CollectionResult = Result<(String, Vec<(String, String)>), String>;
 
+struct BackgroundHashTask {
+    rx: Receiver<HashJobResult>,
+    progress: Arc<AtomicUsize>,
+    total: usize,
+    cancel: Arc<AtomicBool>,
+    export_pack: Option<Modpack>,
+}
+
 pub struct HaulPackApp {
     engine: Engine,
     status: SystemStatus,
@@ -69,6 +79,9 @@ pub struct HaulPackApp {
     show_downloads: bool,
     workshop_rx: Option<Receiver<HashMap<String, WorkshopMeta>>>,
     collection_rx: Option<Receiver<CollectionResult>>,
+    share_hash_task: Option<BackgroundHashTask>,
+    paste_hash_task: Option<BackgroundHashTask>,
+    paste_verify_dismissed_input: String,
     crash_log: CrashLogReport,
 
     library_state: LibraryState,
@@ -178,6 +191,9 @@ impl HaulPackApp {
             show_downloads: false,
             workshop_rx,
             collection_rx: None,
+            share_hash_task: None,
+            paste_hash_task: None,
+            paste_verify_dismissed_input: String::new(),
             crash_log,
             library_state: LibraryState::default(),
             profiles_state: ProfilesState::default(),
@@ -454,6 +470,39 @@ impl eframe::App for HaulPackApp {
                         self.paste_modal.parse_error = Some(e);
                     }
                 }
+                ctx.request_repaint();
+            }
+        }
+
+        if let Some(ref task) = self.share_hash_task {
+            let done = task.progress.load(Ordering::Relaxed);
+            self.share_modal.hashing_progress = Some((done, task.total));
+            if let Ok(computed) = task.rx.try_recv() {
+                let pack_opt = self.share_hash_task.take().and_then(|t| t.export_pack);
+                self.share_modal.hashing_progress = None;
+                self.engine.apply_computed_hashes(computed);
+                if let Some(pack) = pack_opt {
+                    match self.engine.export_share(&pack) {
+                        Ok(exp) => {
+                            self.share_modal.export_data = Some(exp);
+                            self.share_modal.pack_name = pack.name;
+                        }
+                        Err(e) => self.notify(e, true),
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        if let Some(ref task) = self.paste_hash_task {
+            let done = task.progress.load(Ordering::Relaxed);
+            self.paste_modal.verifying_progress = Some((done, task.total));
+            if let Ok(computed) = task.rx.try_recv() {
+                self.paste_hash_task = None;
+                self.paste_modal.verifying_progress = None;
+                self.engine.apply_computed_hashes(computed);
+                // Re-parse so Convoy readiness upgrades automatically
+                self.paste_modal.last_parsed_input.clear();
                 ctx.request_repaint();
             }
         }
@@ -1226,14 +1275,43 @@ impl eframe::App for HaulPackApp {
                             self.add_mods_modal.open = true;
                         }
                         if ui.add(subtle_button("Copy Load Order")).clicked() {
-                            self.engine.compute_full_fingerprints_for_pack(&pack);
-                            match self.engine.export_share(&pack) {
-                                Ok(exp) => {
-                                    self.share_modal.export_data = Some(exp);
-                                    self.share_modal.pack_name = pack.name.clone();
-                                    self.share_modal.open = true;
+                            let ids: Vec<String> = pack
+                                .items
+                                .iter()
+                                .filter(|i| i.enabled)
+                                .map(|i| i.package_id.clone())
+                                .collect();
+                            let jobs = self.engine.collect_hash_jobs_for_ids(&ids);
+                            self.share_modal.pack_name = pack.name.clone();
+                            self.share_modal.open = true;
+                            if jobs.is_empty() {
+                                self.share_modal.hashing_progress = None;
+                                match self.engine.export_share(&pack) {
+                                    Ok(exp) => self.share_modal.export_data = Some(exp),
+                                    Err(e) => self.notify(e, true),
                                 }
-                                Err(e) => self.notify(e, true),
+                            } else {
+                                self.share_modal.export_data = None;
+                                let total = jobs.len();
+                                let progress = Arc::new(AtomicUsize::new(0));
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                let (tx, rx) = mpsc::channel();
+                                let p_bg = Arc::clone(&progress);
+                                let c_bg = Arc::clone(&cancel);
+                                let ctx_wake = ctx.clone();
+                                std::thread::spawn(move || {
+                                    let res = run_hash_jobs(&jobs, Some(&p_bg), Some(&c_bg));
+                                    let _ = tx.send(res);
+                                    ctx_wake.request_repaint();
+                                });
+                                self.share_modal.hashing_progress = Some((0, total));
+                                self.share_hash_task = Some(BackgroundHashTask {
+                                    rx,
+                                    progress,
+                                    total,
+                                    cancel,
+                                    export_pack: Some(pack.clone()),
+                                });
                             }
                         }
                         if ui.add(subtle_button("Paste / Import")).clicked() {
@@ -1329,8 +1407,26 @@ impl eframe::App for HaulPackApp {
             });
 
         // Modals
-        if let Some(ModalAction::Notify(m, err)) = render_share_modal(ctx, &mut self.share_modal) {
-            self.notify(m, err);
+        if let Some(act) = render_share_modal(ctx, &mut self.share_modal) {
+            match act {
+                ModalAction::Notify(m, err) => self.notify(m, err),
+                ModalAction::CancelShareHashing => {
+                    if let Some(task) = self.share_hash_task.take() {
+                        task.cancel.store(true, Ordering::Relaxed);
+                        self.share_modal.hashing_progress = None;
+                        if let Some(pack) = task.export_pack {
+                            if let Ok(exp) = self.engine.export_share(&pack) {
+                                self.share_modal.export_data = Some(exp);
+                            }
+                        }
+                        self.notify(
+                            "Cancelled full SHA-256 hashing; exported quick fingerprints",
+                            false,
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
 
         let active_pack_name = self.active_pack().map(|p| p.name.clone());
@@ -1342,6 +1438,26 @@ impl eframe::App for HaulPackApp {
             active_pack_name.as_deref(),
         ) {
             match act {
+                ModalAction::SwitchGame(target_game) => {
+                    if let Err(e) = self.engine.switch_game(target_game) {
+                        self.notify(e, true);
+                    } else {
+                        self.textures.clear();
+                        self.settings_draft.loaded = false;
+                        self.apply_modal.open = false;
+                        self.select_pack(None, false);
+                        self.refresh_all();
+                        self.paste_modal.last_parsed_input.clear();
+                        self.notify(format!("Switched to {}", target_game.short_name()), false);
+                    }
+                }
+                ModalAction::CancelPasteVerify => {
+                    if let Some(task) = self.paste_hash_task.take() {
+                        task.cancel.store(true, Ordering::Relaxed);
+                        self.paste_modal.verifying_progress = None;
+                    }
+                    self.paste_verify_dismissed_input = self.paste_modal.input.clone();
+                }
                 ModalAction::ImportNewPack {
                     name,
                     items,
@@ -1401,6 +1517,74 @@ impl eframe::App for HaulPackApp {
                     });
                 }
                 _ => {}
+            }
+        }
+
+        // Cancel in-flight background hashing if user closed the corresponding modal
+        if !self.share_modal.open {
+            if let Some(task) = self.share_hash_task.take() {
+                task.cancel.store(true, Ordering::Relaxed);
+                self.share_modal.hashing_progress = None;
+            }
+        }
+        if !self.paste_modal.open {
+            if let Some(task) = self.paste_hash_task.take() {
+                task.cancel.store(true, Ordering::Relaxed);
+                self.paste_modal.verifying_progress = None;
+            }
+        }
+
+        // Automatically trigger background full SHA-256 verification for pasted Convoy share codes
+        if self.paste_modal.open
+            && self.paste_hash_task.is_none()
+            && self.paste_verify_dismissed_input != self.paste_modal.input
+        {
+            if let Some(ref prev) = self.paste_modal.preview {
+                if !prev.game_mismatch {
+                    let need_ids: Vec<String> = prev
+                        .items
+                        .iter()
+                        .filter(|it| {
+                            it.enabled
+                                && it.status == "matched"
+                                && it.mp_optional != Some(true)
+                                && it
+                                    .expected_fingerprint
+                                    .as_deref()
+                                    .map(|f| f.starts_with("sha256:"))
+                                    .unwrap_or(false)
+                        })
+                        .filter_map(|it| {
+                            it.matched_mod
+                                .as_ref()
+                                .map(|m| m.package_id.clone())
+                                .or_else(|| it.package_id.clone())
+                        })
+                        .collect();
+                    let jobs = self.engine.collect_hash_jobs_for_ids(&need_ids);
+                    if !jobs.is_empty() {
+                        let total = jobs.len();
+                        let progress = Arc::new(AtomicUsize::new(0));
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let (tx, rx) = mpsc::channel();
+                        let p_bg = Arc::clone(&progress);
+                        let c_bg = Arc::clone(&cancel);
+                        let ctx_wake = ctx.clone();
+                        std::thread::spawn(move || {
+                            let res = run_hash_jobs(&jobs, Some(&p_bg), Some(&c_bg));
+                            let _ = tx.send(res);
+                            ctx_wake.request_repaint();
+                        });
+                        self.paste_modal.verifying_progress = Some((0, total));
+                        self.paste_hash_task = Some(BackgroundHashTask {
+                            rx,
+                            progress,
+                            total,
+                            cancel,
+                            export_pack: None,
+                        });
+                    }
+                }
             }
         }
 

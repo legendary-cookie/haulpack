@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use uuid::Uuid;
 
@@ -14,7 +16,10 @@ use crate::ets2::downloads::{
     check_duplicate_destinations, commit_staged_files, install_download_candidate,
     scan_downloads_dir, DownloadCandidate,
 };
-use crate::ets2::hashfs::{compute_full_dir_fingerprint, compute_full_file_fingerprint};
+use crate::ets2::hashfs::{
+    compute_full_dir_fingerprint, compute_full_file_fingerprint, load_sha256_cache,
+    save_sha256_cache, CachedSha256,
+};
 use crate::ets2::mod_scanner::{get_mod_icon_bytes, scan_all_mods, CachedMod};
 use crate::ets2::share_codec::{export_readable_text, export_share_code, parse_shared_load_order};
 use crate::ets2::sii_crypto::decrypt_sii_bytes;
@@ -26,6 +31,47 @@ use crate::types::{
     GameId, ModInfo, Modpack, ModpackItem, ProfileActiveMod, ProfileInfo, ShareExportResult,
     ShareImportPreview, SystemStatus,
 };
+
+#[derive(Debug, Clone)]
+pub struct HashJob {
+    pub package_id: String,
+    pub file_path: String,
+    pub is_dir: bool,
+    pub mtime_secs: u64,
+    pub size_bytes: u64,
+    pub internal_paths: Vec<String>,
+}
+
+pub type HashJobResult = HashMap<String, (String, u64, u64, String)>;
+
+pub fn run_hash_jobs(
+    jobs: &[HashJob],
+    progress: Option<&Arc<AtomicUsize>>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> HashJobResult {
+    let mut out = HashMap::new();
+    for job in jobs {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            break;
+        }
+        let p = Path::new(&job.file_path);
+        let fp = if job.is_dir {
+            compute_full_dir_fingerprint(p, &job.internal_paths)
+        } else {
+            compute_full_file_fingerprint(p)
+        };
+        if let Some(hash) = fp {
+            out.insert(
+                job.package_id.clone(),
+                (job.file_path.clone(), job.mtime_secs, job.size_bytes, hash),
+            );
+        }
+        if let Some(p_cnt) = progress {
+            p_cnt.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    out
+}
 
 pub fn profile_id_matches(profile_id: &str, query_id: &str, game: GameId) -> bool {
     if profile_id == query_id {
@@ -65,11 +111,20 @@ impl Engine {
         let mut scan_cache = HashMap::new();
         let (mut mods, internal_paths_by_pkg) =
             scan_all_mods(&paths, &known_titles, &mut scan_cache);
+        let sha_cache = load_sha256_cache(&store.data_dir);
         for m in &mut mods {
             if let Some(ref ws_id) = m.workshop_id {
                 if let Some(meta) = ws_cache.get(ws_id) {
                     if meta.time_updated > 0 {
                         m.workshop_updated_at = Some(meta.time_updated);
+                    }
+                }
+            }
+            if m.archive_type != crate::types::ArchiveType::Directory {
+                if let Some(cached) = sha_cache.get(&m.file_path) {
+                    if cached.mtime_secs == m.local_mtime_secs && cached.size_bytes == m.size_bytes
+                    {
+                        m.content_fingerprint = Some(cached.hash.clone());
                     }
                 }
             }
@@ -88,6 +143,20 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
+    pub fn new_empty_in(data_dir: PathBuf) -> Self {
+        let store = PackStore::new(Some(data_dir));
+        let paths = discover_ets2_paths(&AppSettings::default());
+        Self {
+            store,
+            paths,
+            mods: Vec::new(),
+            mods_by_id: HashMap::new(),
+            internal_paths_by_pkg: HashMap::new(),
+            scan_cache: HashMap::new(),
+        }
+    }
+
     pub fn refresh(&mut self) {
         self.paths = discover_ets2_paths(&self.store.get_settings());
         let mut known_titles = collect_known_workshop_titles(&self.paths);
@@ -102,11 +171,20 @@ impl Engine {
         }
         let (mut mods, internal_paths_by_pkg) =
             scan_all_mods(&self.paths, &known_titles, &mut self.scan_cache);
+        let sha_cache = load_sha256_cache(&self.store.data_dir);
         for m in &mut mods {
             if let Some(ref ws_id) = m.workshop_id {
                 if let Some(meta) = ws_cache.get(ws_id) {
                     if meta.time_updated > 0 {
                         m.workshop_updated_at = Some(meta.time_updated);
+                    }
+                }
+            }
+            if m.archive_type != crate::types::ArchiveType::Directory {
+                if let Some(cached) = sha_cache.get(&m.file_path) {
+                    if cached.mtime_secs == m.local_mtime_secs && cached.size_bytes == m.size_bytes
+                    {
+                        m.content_fingerprint = Some(cached.hash.clone());
                     }
                 }
             }
@@ -347,6 +425,17 @@ impl Engine {
         )
     }
 
+    pub fn is_mod_available_on_disk(&self, package_id: &str) -> bool {
+        let Some(m) = self.mods_by_id.get(package_id) else {
+            return false;
+        };
+        let p = Path::new(&m.file_path);
+        match m.archive_type {
+            crate::types::ArchiveType::Directory => p.is_dir(),
+            crate::types::ArchiveType::Zip | crate::types::ArchiveType::Hashfs => p.is_file(),
+        }
+    }
+
     pub fn diff_profile(
         &self,
         profile_id: &str,
@@ -378,7 +467,7 @@ impl Engine {
 
         let missing_enabled: Vec<ProfileActiveMod> = desired
             .iter()
-            .filter(|m| !self.mods_by_id.contains_key(&m.package_id))
+            .filter(|m| !self.is_mod_available_on_disk(&m.package_id))
             .cloned()
             .collect();
 
@@ -465,15 +554,16 @@ impl Engine {
             ));
         }
 
+        // Revalidate every enabled mod directly against the filesystem immediately before writing
         let missing: Vec<String> = pack
             .items
             .iter()
-            .filter(|i| i.enabled && !self.mods_by_id.contains_key(&i.package_id))
+            .filter(|i| i.enabled && !self.is_mod_available_on_disk(&i.package_id))
             .map(|i| i.display_name.clone())
             .collect();
         if !missing.is_empty() {
             return Err(format!(
-                "Cannot apply modpack with {} missing enabled mod(s): {}. Disable or install them first.",
+                "Cannot apply modpack: {} enabled mod(s) are missing or unavailable on disk: {}. Rescan, install, or disable them first.",
                 missing.len(),
                 missing.join(", ")
             ));
@@ -616,43 +706,140 @@ impl Engine {
         )
     }
 
-    pub fn compute_full_fingerprints_for_pack(&mut self, pack: &Modpack) {
-        let mut updated = HashMap::new();
-        for item in &pack.items {
-            if !item.enabled {
+    pub fn collect_hash_jobs_for_ids(&self, package_ids: &[String]) -> Vec<HashJob> {
+        let mut jobs = Vec::new();
+        for pkg_id in package_ids {
+            let Some(m) = self.mods_by_id.get(pkg_id) else {
+                continue;
+            };
+            let is_dir = m.archive_type == crate::types::ArchiveType::Directory;
+            let (live_mtime, live_size) = if !is_dir {
+                fs::metadata(&m.file_path)
+                    .map(|meta| {
+                        let mt = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        (mt, meta.len())
+                    })
+                    .unwrap_or((m.local_mtime_secs, m.size_bytes))
+            } else {
+                (m.local_mtime_secs, m.size_bytes)
+            };
+            let file_changed =
+                !is_dir && (live_mtime != m.local_mtime_secs || live_size != m.size_bytes);
+            let has_full = m
+                .content_fingerprint
+                .as_deref()
+                .map(|f| f.starts_with("sha256:"))
+                .unwrap_or(false);
+            if has_full && !file_changed && !is_dir {
                 continue;
             }
-            if let Some(m) = self.mods_by_id.get(&item.package_id) {
-                if m.content_fingerprint
-                    .as_deref()
-                    .map(|f| f.starts_with("sha256:"))
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let p = Path::new(&m.file_path);
-                let fp = if m.archive_type == crate::types::ArchiveType::Directory {
-                    self.internal_paths_by_pkg
-                        .get(&m.package_id)
-                        .and_then(|paths| compute_full_dir_fingerprint(p, paths))
-                } else {
-                    compute_full_file_fingerprint(p)
-                };
-                if let Some(hash) = fp {
-                    updated.insert(m.package_id.clone(), hash);
+            jobs.push(HashJob {
+                package_id: m.package_id.clone(),
+                file_path: m.file_path.clone(),
+                is_dir,
+                mtime_secs: live_mtime,
+                size_bytes: live_size,
+                internal_paths: self
+                    .internal_paths_by_pkg
+                    .get(&m.package_id)
+                    .cloned()
+                    .unwrap_or_default(),
+            });
+        }
+        jobs
+    }
+
+    pub fn apply_computed_hashes(&mut self, computed: HashMap<String, (String, u64, u64, String)>) {
+        if computed.is_empty() {
+            return;
+        }
+        let mut sha_cache = load_sha256_cache(&self.store.data_dir);
+        for (pkg_id, (file_path, mtime_secs, size_bytes, hash)) in &computed {
+            let is_dir = self
+                .mods_by_id
+                .get(pkg_id)
+                .map(|m| m.archive_type == crate::types::ArchiveType::Directory)
+                .unwrap_or(false);
+            if !is_dir {
+                sha_cache.insert(
+                    file_path.clone(),
+                    CachedSha256 {
+                        mtime_secs: *mtime_secs,
+                        size_bytes: *size_bytes,
+                        hash: hash.clone(),
+                    },
+                );
+            }
+            if let Some(m) = self.mods_by_id.get_mut(pkg_id) {
+                m.content_fingerprint = Some(hash.clone());
+                if !is_dir {
+                    m.local_mtime_secs = *mtime_secs;
+                    m.size_bytes = *size_bytes;
                 }
             }
         }
         for m in &mut self.mods {
-            if let Some(h) = updated.get(&m.package_id) {
-                m.content_fingerprint = Some(h.clone());
+            if let Some((_, mtime_secs, size_bytes, hash)) = computed.get(&m.package_id) {
+                m.content_fingerprint = Some(hash.clone());
+                if m.archive_type != crate::types::ArchiveType::Directory {
+                    m.local_mtime_secs = *mtime_secs;
+                    m.size_bytes = *size_bytes;
+                }
             }
         }
-        for (pkg, h) in updated {
-            if let Some(m) = self.mods_by_id.get_mut(&pkg) {
-                m.content_fingerprint = Some(h);
+        let _ = save_sha256_cache(&self.store.data_dir, &sha_cache);
+    }
+
+    #[allow(dead_code)]
+    pub fn compute_full_fingerprints_for_pack(&mut self, pack: &Modpack) {
+        let ids: Vec<String> = pack
+            .items
+            .iter()
+            .filter(|i| i.enabled)
+            .map(|i| i.package_id.clone())
+            .collect();
+        let jobs = self.collect_hash_jobs_for_ids(&ids);
+        let computed = run_hash_jobs(&jobs, None, None);
+        self.apply_computed_hashes(computed);
+    }
+
+    #[allow(dead_code)]
+    pub fn parse_share_verified(&mut self, input: &str) -> Result<ShareImportPreview, String> {
+        let initial = self.parse_share(input)?;
+        let need_ids: Vec<String> = initial
+            .items
+            .iter()
+            .filter(|it| {
+                it.enabled
+                    && it.status == "matched"
+                    && it.mp_optional != Some(true)
+                    && it
+                        .expected_fingerprint
+                        .as_deref()
+                        .map(|f| f.starts_with("sha256:"))
+                        .unwrap_or(false)
+            })
+            .filter_map(|it| {
+                it.matched_mod
+                    .as_ref()
+                    .map(|m| m.package_id.clone())
+                    .or_else(|| it.package_id.clone())
+            })
+            .collect();
+        if !need_ids.is_empty() {
+            let jobs = self.collect_hash_jobs_for_ids(&need_ids);
+            if !jobs.is_empty() {
+                let computed = run_hash_jobs(&jobs, None, None);
+                self.apply_computed_hashes(computed);
+                return self.parse_share(input);
             }
         }
+        Ok(initial)
     }
 
     pub fn save_settings(&mut self, settings: AppSettings) -> Result<AppSettings, String> {
@@ -818,5 +1005,174 @@ mod tests {
             .apply_profile("ats:local:5141", &ats_missing_pack, true)
             .is_err());
         assert_eq!(fs::read_to_string(&sii_path).unwrap(), original);
+    }
+
+    #[test]
+    fn apply_refuses_when_cached_mod_vanishes_between_diff_and_confirm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let prof_dir = docs.join("profiles").join("5141");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&prof_dir).unwrap();
+
+        let sii_path = prof_dir.join("profile.sii");
+        let original = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"QA\"\n active_mods: 0\n}\n}\n";
+        fs::write(&sii_path, original).unwrap();
+
+        let mod_file = mod_dir.join("vanish_mod.scs");
+        fs::write(&mod_file, b"dummy").unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: None,
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg) = scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+        };
+
+        let pack = Modpack {
+            id: "p1".into(),
+            game: GameId::Ets2,
+            name: "Pack".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "vanish_mod".into(),
+                display_name: "Vanish Mod".into(),
+                enabled: true,
+                source: None,
+                workshop_id: None,
+                version: None,
+                note: None,
+            }],
+        };
+
+        // Preview succeeds while file exists
+        let diff = engine.diff_profile("ets2:local:5141", &pack).unwrap();
+        assert!(diff.missing_enabled.is_empty());
+
+        // Delete the mod file AFTER preview, WITHOUT rescanning engine
+        fs::remove_file(&mod_file).unwrap();
+
+        // Final apply MUST revalidate filesystem and abort, leaving profile.sii untouched
+        assert!(engine
+            .apply_profile("ets2:local:5141", &pack, true)
+            .is_err());
+        assert_eq!(fs::read_to_string(&sii_path).unwrap(), original);
+    }
+
+    #[test]
+    fn fresh_recipient_automatically_verifies_identical_convoy_pack_as_ready() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_env = |name: &str| {
+            let docs = tmp.path().join(format!("{name}_docs"));
+            let mod_dir = docs.join("mod");
+            fs::create_dir_all(&mod_dir).unwrap();
+            fs::write(
+                docs.join("game.log.txt"),
+                "00:00:01.000 : Euro Truck Simulator 2 init ver.1.58.1.4s\n",
+            )
+            .unwrap();
+            let f = fs::File::create(mod_dir.join("shared_truck.zip")).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(
+                "manifest.sii",
+                SimpleFileOptions::default().last_modified_time(zip::DateTime::default()),
+            )
+            .unwrap();
+            zw.write_all(
+                b"SiiNunit\n{\nmod_package : .p {\n display_name: \"Shared Truck\"\n package_version: \"2.0\"\n}\n}\n",
+            )
+            .unwrap();
+            zw.finish().unwrap();
+
+            let store = PackStore::new(Some(tmp.path().join(format!("{name}_data"))));
+            let settings = AppSettings {
+                active_game: GameId::Ets2,
+                ets2_paths: GamePathOverrides {
+                    docs_dir: Some(docs.to_string_lossy().into_owned()),
+                    local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                    steam_workshop_dir: None,
+                },
+                ..Default::default()
+            };
+            store.save_settings(settings.clone()).unwrap();
+            let paths = discover_ets2_paths(&settings);
+            let mut scan_cache = HashMap::new();
+            let (mods, internal_paths_by_pkg) =
+                scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+            let mods_by_id = mods
+                .iter()
+                .map(|m| (m.package_id.clone(), m.clone()))
+                .collect();
+            Engine {
+                store,
+                paths,
+                mods,
+                mods_by_id,
+                internal_paths_by_pkg,
+                scan_cache,
+            }
+        };
+
+        let mut sender = make_env("sender");
+        let mut recipient = make_env("recipient");
+
+        let pack = Modpack {
+            id: "p1".into(),
+            game: GameId::Ets2,
+            name: "Convoy".into(),
+            description: String::new(),
+            game_version: Some("1.58.1.4s".into()),
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "shared_truck".into(),
+                display_name: "Shared Truck".into(),
+                enabled: true,
+                source: Some(crate::types::ModSource::Local),
+                workshop_id: None,
+                version: Some("2.0".into()),
+                note: None,
+            }],
+        };
+
+        sender.compute_full_fingerprints_for_pack(&pack);
+        let code = sender.export_share(&pack).unwrap().share_code;
+
+        // Fresh recipient has never hashed before, calls parse_share_verified => Ready!
+        let preview = recipient.parse_share_verified(&code).unwrap();
+        assert_eq!(
+            preview.convoy_readiness,
+            crate::types::ConvoyReadiness::Ready
+        );
+        assert_eq!(preview.unverified_count, 0);
     }
 }
