@@ -21,15 +21,45 @@ pub struct PackStore {
     corrupt_files: Mutex<HashSet<PathBuf>>,
 }
 
+fn normalize_backup_profile_key(profile_id: &str) -> String {
+    if let Some(stripped) = profile_id.strip_prefix("ets2:local:") {
+        format!("local:{stripped}")
+    } else {
+        profile_id.to_string()
+    }
+}
+
+pub fn resolve_data_dir(
+    custom_data_dir: Option<PathBuf>,
+    env_data_dir: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    portable_flag: bool,
+) -> PathBuf {
+    if let Some(dir) = custom_data_dir.or(env_data_dir) {
+        return dir;
+    }
+    if let Some(ed) = exe_dir {
+        if portable_flag || ed.join("portable.txt").is_file() {
+            return ed.join("haulpack_data");
+        }
+    }
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("HaulPack")
+}
+
 impl PackStore {
     pub fn new(custom_data_dir: Option<PathBuf>) -> Self {
-        let data_dir = custom_data_dir
-            .or_else(|| std::env::var_os("HAULPACK_DATA_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| {
-                dirs::data_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join("HaulPack")
-            });
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let portable_flag = std::env::args().any(|a| a == "--portable");
+        let data_dir = resolve_data_dir(
+            custom_data_dir,
+            std::env::var_os("HAULPACK_DATA_DIR").map(PathBuf::from),
+            exe_dir.as_deref(),
+            portable_flag,
+        );
         let packs_file = data_dir.join("modpacks.json");
         let settings_file = data_dir.join("settings.json");
         let backups_index_file = data_dir.join("backups.json");
@@ -62,7 +92,7 @@ impl PackStore {
     }
 
     pub fn corrupt_warning(&self) -> Option<String> {
-        let files: Vec<String> = self
+        let mut files: Vec<String> = self
             .corrupt_files
             .lock()
             .ok()?
@@ -72,6 +102,7 @@ impl PackStore {
         if files.is_empty() {
             return None;
         }
+        files.sort_unstable();
         Some(format!(
             "Recovery mode: corrupt or unreadable store file(s) detected ({}). Writes are blocked to protect your data; inspect the .corrupt.bak copy in {}.",
             files.join(", "),
@@ -296,7 +327,22 @@ impl PackStore {
         let stamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ").to_string();
         let dest = dir.join(format!("{stamp}_{}.profile.sii", &id[..8]));
         let raw_bytes = fs::read(raw_profile_sii_path).map_err(|e| e.to_string())?;
-        fs::write(&dest, &raw_bytes).map_err(|e| e.to_string())?;
+        let tmp = dir.join(format!("{}.tmp", Uuid::new_v4()));
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&raw_bytes).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+            f.sync_all().map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+        }
+        fs::rename(&tmp, &dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
 
         let entry = BackupEntry {
             id,
@@ -314,16 +360,18 @@ impl PackStore {
         let mut counts_by_profile: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         for b in &list {
-            *counts_by_profile.entry(b.profile_id.clone()).or_insert(0) += 1;
+            let key = normalize_backup_profile_key(&b.profile_id);
+            *counts_by_profile.entry(key).or_insert(0) += 1;
         }
         let mut seen_by_profile: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         let mut kept = Vec::with_capacity(list.len());
         let mut dropped = Vec::new();
         for b in list {
-            let total_for_prof = counts_by_profile.get(&b.profile_id).copied().unwrap_or(0);
+            let key = normalize_backup_profile_key(&b.profile_id);
+            let total_for_prof = counts_by_profile.get(&key).copied().unwrap_or(0);
             let idx_in_prof = {
-                let c = seen_by_profile.entry(b.profile_id.clone()).or_insert(0);
+                let c = seen_by_profile.entry(key).or_insert(0);
                 let cur = *c;
                 *c += 1;
                 cur
@@ -338,7 +386,7 @@ impl PackStore {
         self.write_json_atomic(&self.backups_index_file, &kept)?;
         for old in dropped {
             let old_path = Path::new(&old.file_path);
-            if old_path.is_file() && old_path.starts_with(&self.backups_dir) {
+            if is_safe_prunable_backup(&self.backups_dir, old_path) {
                 let _ = fs::remove_file(old_path);
             }
         }
@@ -347,6 +395,67 @@ impl PackStore {
 
     pub fn get_backup(&self, id: &str) -> Option<BackupEntry> {
         self.list_backups().into_iter().find(|b| b.id == id)
+    }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_prunable_backup(backups_dir: &Path, candidate: &Path) -> bool {
+    use std::path::Component;
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(file_name) = candidate.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !file_name.ends_with(".profile.sii") {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return false;
+    }
+    if let Some(parent) = candidate.parent() {
+        let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+            return false;
+        };
+        if is_symlink_or_reparse(&parent_meta) || !parent_meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    let Ok(canon_backups) = fs::canonicalize(backups_dir) else {
+        return false;
+    };
+    let Ok(canon_candidate) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    if !canon_candidate.starts_with(&canon_backups) {
+        return false;
+    }
+    // Backups live either directly inside backups_dir or one profile subdirectory deep
+    // (backups_dir/<safe_profile>/<timestamp>_<id8>.profile.sii).
+    match canon_candidate.parent() {
+        Some(p) if p == canon_backups.as_path() => true,
+        Some(p) if p.parent() == Some(canon_backups.as_path()) => true,
+        _ => false,
     }
 }
 
@@ -498,5 +607,90 @@ mod tests {
         assert_eq!(count_b, 2);
         assert!(profile_b_paths[0].exists());
         assert!(profile_b_paths[1].exists());
+    }
+
+    #[test]
+    fn portable_mode_and_legacy_backup_key_normalization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_dir = tmp.path().join("app");
+        fs::create_dir_all(&exe_dir).unwrap();
+        assert_eq!(
+            resolve_data_dir(None, None, Some(&exe_dir), true),
+            exe_dir.join("haulpack_data")
+        );
+        fs::write(exe_dir.join("portable.txt"), b"").unwrap();
+        assert_eq!(
+            resolve_data_dir(None, None, Some(&exe_dir), false),
+            exe_dir.join("haulpack_data")
+        );
+        assert_eq!(
+            normalize_backup_profile_key("ets2:local:54657374"),
+            normalize_backup_profile_key("local:54657374")
+        );
+    }
+
+    #[test]
+    fn pruning_rejects_path_traversal_and_non_backup_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let store = PackStore::new(Some(data_dir.clone()));
+
+        let outside_txt = data_dir.join("outside.txt");
+        let outside_sii = data_dir.join("outside.profile.sii");
+        fs::write(&outside_txt, b"keep-txt").unwrap();
+        fs::write(&outside_sii, b"keep-sii").unwrap();
+
+        let prof_path = tmp.path().join("profile.sii");
+        fs::write(&prof_path, b"SiiNunit {}").unwrap();
+
+        // Seed 26 normal backups for the same profile so older entries get pruned
+        for i in 0..26 {
+            store
+                .create_backup(GameId::Ets2, "ets2:local:T", &format!("T{i}"), &prof_path)
+                .unwrap();
+        }
+
+        // Tamper backups.json by inserting traversal entries in the prunable middle slot
+        let mut list: Vec<BackupEntry> =
+            serde_json::from_str(&fs::read_to_string(data_dir.join("backups.json")).unwrap())
+                .unwrap();
+        let traversal_txt = store.backups_dir.join("..").join("outside.txt");
+        let traversal_sii = store.backups_dir.join("..").join("outside.profile.sii");
+        for (idx, bad_path) in [traversal_txt, traversal_sii].into_iter().enumerate() {
+            list.insert(
+                25,
+                BackupEntry {
+                    id: format!("evil-{idx}"),
+                    profile_id: "ets2:local:T".into(),
+                    profile_name: "Evil".into(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                    file_path: bad_path.to_string_lossy().into_owned(),
+                    size_bytes: 8,
+                    game: Some(GameId::Ets2),
+                    profile_sii_path: Some(prof_path.to_string_lossy().into_owned()),
+                },
+            );
+        }
+        fs::write(
+            data_dir.join("backups.json"),
+            serde_json::to_string_pretty(&list).unwrap(),
+        )
+        .unwrap();
+
+        // Trigger pruning
+        store
+            .create_backup(GameId::Ets2, "ets2:local:T", "Final", &prof_path)
+            .unwrap();
+
+        assert_eq!(fs::read(&outside_txt).unwrap(), b"keep-txt");
+        assert_eq!(fs::read(&outside_sii).unwrap(), b"keep-sii");
+        assert!(!is_safe_prunable_backup(
+            &store.backups_dir,
+            &store.backups_dir.join("not_a_backup.txt")
+        ));
+        assert!(!is_safe_prunable_backup(
+            &store.backups_dir,
+            &store.backups_dir.join("..").join("outside.profile.sii")
+        ));
     }
 }

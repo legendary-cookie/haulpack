@@ -4,6 +4,7 @@ use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 
 use crate::ets2::downloads::{DownloadCandidate, DownloadKind};
 use crate::ets2::engine::{open_external_url, Engine};
+use crate::ets2::sii_crypto::decrypt_sii_bytes;
 use crate::ets2::steam_api::extract_workshop_id_from_url;
 use crate::types::{
     ApplyDiffResult, ConflictReport, ConvoyReadiness, GameId, ModInfo, ModSource, Modpack,
@@ -32,6 +33,32 @@ pub enum ShareTab {
     Code,
     Text,
     Json,
+    ConvoyServer,
+}
+
+#[derive(Default)]
+pub struct ArchiveBrowserState {
+    pub open: bool,
+    pub loaded_for: Option<String>,
+    pub filter: String,
+    pub selected_path: Option<String>,
+    pub preview_text: Option<String>,
+    pub preview_error: Option<String>,
+}
+
+#[derive(Default, Clone)]
+pub struct ConflictDiffState {
+    pub file_path: String,
+    pub winner_name: String,
+    pub overridden_name: String,
+    pub lines: Vec<(char, String)>,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct CompareMergeModalState {
+    pub open: bool,
+    pub other_pack_id: Option<String>,
 }
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
@@ -101,6 +128,8 @@ pub enum ModalAction {
     CancelShareHashing,
     CancelPasteVerify,
     RecheckApplyStatus,
+    MergeMissingBottom(Vec<ModpackItem>),
+    PrependAsTopLayer(Vec<ModpackItem>),
 }
 
 pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> Option<ModalAction> {
@@ -132,6 +161,7 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
                         (ShareTab::Code, "Share Code"),
                         (ShareTab::Text, "Discord / Reddit"),
                         (ShareTab::Json, ".haulpack.json"),
+                        (ShareTab::ConvoyServer, "Convoy Server"),
                     ],
                     false,
                 );
@@ -182,8 +212,32 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
                         }
                     }
                     ShareTab::Json => d.json.clone(),
+                    ShareTab::ConvoyServer => d.server_packages_sii.clone(),
                 },
             };
+
+            if state.tab == ShareTab::ConvoyServer {
+                if let Some(ref d) = state.export_data {
+                    if !d.server_packages_summary.is_empty() {
+                        let is_warn = d.server_packages_summary.contains("WARNING");
+                        pill_badge(
+                            ui,
+                            &d.server_packages_summary,
+                            if is_warn { p.crimson } else { p.emerald },
+                            if is_warn {
+                                p.crimson_dim
+                            } else {
+                                p.emerald_dim
+                            },
+                            if is_warn {
+                                p.crimson_border
+                            } else {
+                                p.emerald_border
+                            },
+                        );
+                    }
+                }
+            }
 
             egui::ScrollArea::vertical()
                 .max_height(240.0)
@@ -229,6 +283,29 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
                                 action = Some(ModalAction::Notify(
                                     format!("Clipboard unavailable: {e}"),
                                     true,
+                                ));
+                            }
+                        }
+                    }
+                    if state.tab == ShareTab::ConvoyServer
+                        && ui
+                            .add_enabled(
+                                has_export,
+                                secondary_button(ctx, "Save server_packages.sii"),
+                            )
+                            .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name("server_packages.sii")
+                            .add_filter("SCS SII", &["sii"])
+                            .save_file()
+                        {
+                            if let Err(e) = std::fs::write(&path, &display_text) {
+                                action = Some(ModalAction::Notify(e.to_string(), true));
+                            } else {
+                                action = Some(ModalAction::Notify(
+                                    "Saved server_packages.sii".into(),
+                                    false,
                                 ));
                             }
                         }
@@ -294,7 +371,7 @@ pub fn render_paste_modal(
             match engine.parse_share(&state.input) {
                 Ok(prev) => {
                     if let Some(ref pn) = prev.pack_name {
-                        state.new_name = pn.clone();
+                        state.new_name = crate::ets2::share_codec::sanitize_single_line(pn);
                     }
                     state.preview = Some(prev);
                     state.parse_error = None;
@@ -329,8 +406,42 @@ pub fn render_paste_modal(
                             .add_filter("Load Order", &["json", "txt", "sii"])
                             .pick_file()
                         {
-                            if let Ok(txt) = std::fs::read_to_string(path) {
-                                state.input = txt;
+                            match std::fs::read(&path) {
+                                Ok(bytes) => {
+                                    let is_sii = path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("sii"))
+                                        .unwrap_or(false)
+                                        || bytes.starts_with(b"ScsC");
+                                    if is_sii {
+                                        match decrypt_sii_bytes(&bytes) {
+                                            Ok(dec) => {
+                                                state.input = dec.text;
+                                                state.parse_error = None;
+                                            }
+                                            Err(e) => {
+                                                state.parse_error =
+                                                    Some(format!("Failed to read SII file: {e}"));
+                                            }
+                                        }
+                                    } else {
+                                        match String::from_utf8(bytes) {
+                                            Ok(txt) => {
+                                                state.input = txt;
+                                                state.parse_error = None;
+                                            }
+                                            Err(e) => {
+                                                state.parse_error = Some(format!(
+                                                    "File is not valid UTF-8 text: {e}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    state.parse_error = Some(format!("Failed to read file: {e}"));
+                                }
                             }
                         }
                     }
@@ -544,19 +655,43 @@ pub fn render_paste_modal(
                                 .add(emerald_button(ctx, "Open Missing in Workshop"))
                                 .clicked()
                             {
-                                for u in missing_urls.iter().take(10) {
+                                let opened = missing_urls.len().min(10);
+                                for u in missing_urls.iter().take(opened) {
                                     let _ = open_external_url(u);
+                                }
+                                if missing_urls.len() > 10 {
+                                    let rem = missing_urls.len() - opened;
+                                    action = Some(ModalAction::Notify(
+                                        format!(
+                                            "Opened first {opened} Workshop links ({rem} remaining; use Copy Missing Links for all)."
+                                        ),
+                                        false,
+                                    ));
                                 }
                             }
                             if ui.add(secondary_button(ctx, "Copy Missing Links")).clicked() {
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    if cb.set_text(missing_urls.join("\n")).is_ok() {
+                                match arboard::Clipboard::new() {
+                                    Ok(mut cb) => match cb.set_text(missing_urls.join("\n")) {
+                                        Ok(()) => {
+                                            action = Some(ModalAction::Notify(
+                                                format!(
+                                                    "Copied {} Workshop link(s) to clipboard",
+                                                    missing_urls.len()
+                                                ),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            action = Some(ModalAction::Notify(
+                                                format!("Clipboard copy failed: {e}"),
+                                                true,
+                                            ));
+                                        }
+                                    },
+                                    Err(e) => {
                                         action = Some(ModalAction::Notify(
-                                            format!(
-                                                "Copied {} Workshop link(s) to clipboard",
-                                                missing_urls.len()
-                                            ),
-                                            false,
+                                            format!("Clipboard unavailable: {e}"),
+                                            true,
                                         ));
                                     }
                                 }
@@ -599,11 +734,25 @@ pub fn render_paste_modal(
                                     ));
                                 }
                             }
-                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                if cb.set_text(lines.join("\n")).is_ok() {
+                            match arboard::Clipboard::new() {
+                                Ok(mut cb) => match cb.set_text(lines.join("\n")) {
+                                    Ok(()) => {
+                                        action = Some(ModalAction::Notify(
+                                            "Copied Convoy checklist to clipboard".into(),
+                                            false,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        action = Some(ModalAction::Notify(
+                                            format!("Clipboard copy failed: {e}"),
+                                            true,
+                                        ));
+                                    }
+                                },
+                                Err(e) => {
                                     action = Some(ModalAction::Notify(
-                                        "Copied Convoy checklist to clipboard".into(),
-                                        false,
+                                        format!("Clipboard unavailable: {e}"),
+                                        true,
                                     ));
                                 }
                             }
@@ -1045,19 +1194,64 @@ pub fn render_apply_modal(
     action
 }
 
+fn compute_simple_line_diff(winner: &str, overridden: &str) -> Vec<(char, String)> {
+    let a: Vec<&str> = overridden.lines().take(400).collect();
+    let b: Vec<&str> = winner.lines().take(400).collect();
+    let (n, m) = (a.len(), b.len());
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push((' ', a[i].to_string()));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(('-', a[i].to_string()));
+            i += 1;
+        } else {
+            out.push(('+', b[j].to_string()));
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(('-', a[i].to_string()));
+        i += 1;
+    }
+    while j < m {
+        out.push(('+', b[j].to_string()));
+        j += 1;
+    }
+    out
+}
+
 pub fn render_conflict_modal(
     ctx: &egui::Context,
     open: &mut bool,
     report: Option<&ConflictReport>,
     mods_by_id: &HashMap<String, ModInfo>,
+    engine: &Engine,
+    active_pack: Option<&Modpack>,
+    diff_state: &mut Option<ConflictDiffState>,
 ) -> Option<ModalAction> {
     if !*open {
+        *diff_state = None;
         return None;
     }
     let p = palette(ctx);
     modal_backdrop(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         *open = false;
+        *diff_state = None;
         return None;
     }
     let mut action = None;
@@ -1074,7 +1268,7 @@ pub fn render_conflict_modal(
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
-        .default_width(660.0)
+        .default_width(720.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             let Some(rep) = report else {
@@ -1082,9 +1276,102 @@ pub fn render_conflict_modal(
                 return;
             };
 
+            if let Some(ds) = diff_state.clone() {
+                egui::Frame::NONE
+                    .fill(p.surface_alt)
+                    .stroke(Stroke::new(1.0_f32, p.accent_border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(p.semibold(
+                                format!("Diff: {}", ds.file_path),
+                                12.5,
+                                p.accent,
+                            ));
+                            ui.label(
+                                RichText::new(format!(
+                                    "(- {} / + {})",
+                                    ds.overridden_name, ds.winner_name
+                                ))
+                                .size(11.0)
+                                .color(p.text_muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(secondary_button(ctx, "Close Diff")).clicked() {
+                                        *diff_state = None;
+                                    }
+                                },
+                            );
+                        });
+                        if let Some(ref err) = ds.error {
+                            ui.label(RichText::new(err).size(11.5).color(p.crimson));
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("conflict_diff_scroll")
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    for (sign, line) in &ds.lines {
+                                        let col = match sign {
+                                            '+' => p.emerald,
+                                            '-' => p.crimson,
+                                            _ => p.text_secondary,
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("{sign} {line}"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(col),
+                                        );
+                                    }
+                                });
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+
             egui::ScrollArea::vertical()
                 .max_height(420.0)
                 .show(ui, |ui| {
+                    if let Some(pk) = active_pack {
+                        let mut dlc_rows: Vec<(String, Vec<String>)> = Vec::new();
+                        for it in &pk.items {
+                            if !it.enabled {
+                                continue;
+                            }
+                            if let Some(m) = mods_by_id.get(&it.package_id) {
+                                if !m.dlc_dependencies.is_empty() {
+                                    dlc_rows.push((
+                                        m.display_name.clone(),
+                                        m.dlc_dependencies.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                        if !dlc_rows.is_empty() {
+                            ui.label(p.semibold(
+                                format!("Required DLC Dependencies ({})", dlc_rows.len()),
+                                13.0,
+                                p.text_secondary,
+                            ));
+                            for (mod_name, dlcs) in dlc_rows {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("• {mod_name}:"))
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                    );
+                                    for d in dlcs {
+                                        quiet_badge(ui, &d);
+                                    }
+                                });
+                            }
+                            ui.add_space(6.0);
+                        }
+                    }
+
                     if !rep.map_order_warnings.is_empty() {
                         ui.horizontal(|ui| {
                             ui.label(p.semibold(
@@ -1197,12 +1484,67 @@ pub fn render_conflict_modal(
                                 .inner_margin(Margin::same(9))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(&fc.path)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(p.text_primary),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&fc.path)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.text_primary),
+                                        );
+                                        if let Some(ov_id) = fc.overridden_package_ids.first() {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(secondary_button(ctx, "Compare Diff"))
+                                                        .clicked()
+                                                    {
+                                                        let w_res = engine.read_mod_file_text(
+                                                            &fc.winner_package_id,
+                                                            &fc.path,
+                                                        );
+                                                        let o_res = engine.read_mod_file_text(
+                                                            ov_id,
+                                                            &fc.path,
+                                                        );
+                                                        match (w_res, o_res) {
+                                                            (Ok(wt), Ok(ot)) => {
+                                                                *diff_state =
+                                                                    Some(ConflictDiffState {
+                                                                        file_path: fc.path.clone(),
+                                                                        winner_name: name_of(
+                                                                            &fc.winner_package_id,
+                                                                        ),
+                                                                        overridden_name: name_of(
+                                                                            ov_id,
+                                                                        ),
+                                                                        lines:
+                                                                            compute_simple_line_diff(
+                                                                                &wt, &ot,
+                                                                            ),
+                                                                        error: None,
+                                                                    });
+                                                            }
+                                                            (Err(e), _) | (_, Err(e)) => {
+                                                                *diff_state =
+                                                                    Some(ConflictDiffState {
+                                                                        file_path: fc.path.clone(),
+                                                                        winner_name: name_of(
+                                                                            &fc.winner_package_id,
+                                                                        ),
+                                                                        overridden_name: name_of(
+                                                                            ov_id,
+                                                                        ),
+                                                                        lines: Vec::new(),
+                                                                        error: Some(e),
+                                                                    });
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
                                     ui.horizontal_wrapped(|ui| {
                                         pill_badge(
                                             ui,
@@ -1229,6 +1571,9 @@ pub fn render_conflict_modal(
         });
 
     *open = keep_open;
+    if !*open {
+        *diff_state = None;
+    }
     action
 }
 
@@ -1376,17 +1721,26 @@ pub fn render_mod_details_modal(
     engine: &Engine,
     in_active_pack: bool,
     note_draft: &mut String,
+    archive_browser: &mut ArchiveBrowserState,
 ) -> Option<ModalAction> {
     let pkg_id = inspect_mod_id.clone()?;
     let Some(m) = mods_by_id.get(&pkg_id) else {
         *inspect_mod_id = None;
+        *archive_browser = ArchiveBrowserState::default();
         return None;
     };
+    if archive_browser.loaded_for.as_deref() != Some(pkg_id.as_str()) {
+        *archive_browser = ArchiveBrowserState {
+            loaded_for: Some(pkg_id.clone()),
+            ..Default::default()
+        };
+    }
 
     let p = palette(ctx);
     modal_backdrop(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         *inspect_mod_id = None;
+        *archive_browser = ArchiveBrowserState::default();
         return None;
     }
 
@@ -1435,6 +1789,24 @@ pub fn render_mod_details_modal(
             });
 
             ui.add_space(6.0);
+            if !m.dlc_dependencies.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Required DLCs:")
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                    for dlc in &m.dlc_dependencies {
+                        pill_badge(
+                            ui,
+                            dlc,
+                            p.accent,
+                            p.accent_dim,
+                            p.accent_border,
+                        );
+                    }
+                });
+            }
             if !m.compatible_versions.is_empty() {
                 ui.label(
                     RichText::new(format!(
@@ -1545,11 +1917,274 @@ pub fn render_mod_details_modal(
                     );
                 }
             }
+
+            ui.separator();
+            let mod_files = engine.list_mod_files(&m.package_id);
+            egui::CollapsingHeader::new(format!("Browse Archive Files ({})", mod_files.len()))
+                .default_open(archive_browser.open)
+                .show(ui, |ui| {
+                    archive_browser.open = true;
+                    ui.add(
+                        egui::TextEdit::singleline(&mut archive_browser.filter)
+                            .hint_text("Filter archive files...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    let fq = archive_browser.filter.trim().to_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("mod_archive_files_list")
+                        .max_height(130.0)
+                        .show(ui, |ui| {
+                            let mut shown = 0usize;
+                            for fpath in mod_files {
+                                if !fq.is_empty() && !fpath.to_lowercase().contains(&fq) {
+                                    continue;
+                                }
+                                let is_sel =
+                                    archive_browser.selected_path.as_deref() == Some(fpath.as_str());
+                                if ui
+                                    .selectable_label(
+                                        is_sel,
+                                        RichText::new(fpath).monospace().size(11.0),
+                                    )
+                                    .clicked()
+                                {
+                                    archive_browser.selected_path = Some(fpath.clone());
+                                    match engine.read_mod_file_text(&m.package_id, fpath) {
+                                        Ok(txt) => {
+                                            archive_browser.preview_text = Some(txt);
+                                            archive_browser.preview_error = None;
+                                        }
+                                        Err(e) => {
+                                            archive_browser.preview_text = None;
+                                            archive_browser.preview_error = Some(e);
+                                        }
+                                    }
+                                }
+                                shown += 1;
+                                if shown >= 300 {
+                                    ui.label(
+                                        RichText::new("Showing first 300 matching files...")
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    );
+                                    break;
+                                }
+                            }
+                        });
+                    if let Some(ref err) = archive_browser.preview_error {
+                        ui.label(RichText::new(err).size(11.5).color(p.crimson));
+                    } else if let Some(ref txt) = archive_browser.preview_text {
+                        egui::Frame::NONE
+                            .fill(p.inset)
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("mod_archive_file_preview")
+                                    .max_height(150.0)
+                                    .show(ui, |ui| {
+                                        let mut preview = txt.clone();
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut preview)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY)
+                                                .desired_rows(7),
+                                        );
+                                    });
+                            });
+                    }
+                });
         });
 
     if !keep_open {
         *inspect_mod_id = None;
+        *archive_browser = ArchiveBrowserState::default();
     }
+    action
+}
+
+pub fn render_compare_merge_modal(
+    ctx: &egui::Context,
+    state: &mut CompareMergeModalState,
+    active_pack: &Modpack,
+    all_packs: &[Modpack],
+) -> Option<ModalAction> {
+    if !state.open {
+        return None;
+    }
+    let p = palette(ctx);
+    modal_backdrop(ctx);
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.open = false;
+        return None;
+    }
+
+    let others: Vec<&Modpack> = all_packs
+        .iter()
+        .filter(|pk| pk.id != active_pack.id && pk.game == active_pack.game)
+        .collect();
+    if state
+        .other_pack_id
+        .as_deref()
+        .map(|id| !others.iter().any(|o| o.id == id))
+        .unwrap_or(true)
+    {
+        state.other_pack_id = others.first().map(|o| o.id.clone());
+    }
+
+    let mut action = None;
+    let mut keep_open = state.open;
+    let mut close_now = false;
+
+    egui::Window::new(format!("Compare & Merge · {}", active_pack.name))
+        .order(egui::Order::Foreground)
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(640.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            if others.is_empty() {
+                ui.label(
+                    RichText::new("Create another modpack for this game to compare or merge.")
+                        .size(12.5)
+                        .color(p.text_muted),
+                );
+                return;
+            }
+            let selected_label = state
+                .other_pack_id
+                .as_deref()
+                .and_then(|id| others.iter().find(|o| o.id == id))
+                .map(|o| o.name.as_str())
+                .unwrap_or("Select pack");
+            ui.horizontal(|ui| {
+                ui.label(p.semibold("Compare with:", 12.5, p.text_secondary));
+                egui::ComboBox::from_id_salt("compare_pack_combo")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        for o in &others {
+                            ui.selectable_value(
+                                &mut state.other_pack_id,
+                                Some(o.id.clone()),
+                                &o.name,
+                            );
+                        }
+                    });
+            });
+
+            let Some(other) = state
+                .other_pack_id
+                .as_deref()
+                .and_then(|id| others.iter().find(|o| o.id == id))
+                .copied()
+            else {
+                return;
+            };
+
+            let active_set: HashSet<&str> = active_pack
+                .items
+                .iter()
+                .map(|i| i.package_id.as_str())
+                .collect();
+            let other_set: HashSet<&str> =
+                other.items.iter().map(|i| i.package_id.as_str()).collect();
+            let only_in_other: Vec<ModpackItem> = other
+                .items
+                .iter()
+                .filter(|i| !active_set.contains(i.package_id.as_str()))
+                .cloned()
+                .collect();
+            let only_in_active: Vec<&ModpackItem> = active_pack
+                .items
+                .iter()
+                .filter(|i| !other_set.contains(i.package_id.as_str()))
+                .collect();
+
+            let shared_active: Vec<&str> = active_pack
+                .items
+                .iter()
+                .map(|i| i.package_id.as_str())
+                .filter(|id| other_set.contains(id))
+                .collect();
+            let shared_other: Vec<&str> = other
+                .items
+                .iter()
+                .map(|i| i.package_id.as_str())
+                .filter(|id| active_set.contains(id))
+                .collect();
+            let order_diffs =
+                crate::ets2::engine::compute_lis_reordered_count(&shared_active, &shared_other);
+
+            ui.add_space(4.0);
+            ui.columns(3, |cols| {
+                kpi_tile(
+                    &mut cols[0],
+                    &format!("+{}", only_in_other.len()),
+                    "Only in Selected",
+                    p.emerald,
+                );
+                kpi_tile(
+                    &mut cols[1],
+                    &format!("-{}", only_in_active.len()),
+                    "Only in Active",
+                    p.crimson,
+                );
+                kpi_tile(
+                    &mut cols[2],
+                    &format!("~{order_diffs}"),
+                    "Order Diffs",
+                    p.accent,
+                );
+            });
+
+            if !only_in_other.is_empty() || !only_in_active.is_empty() {
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for it in &only_in_other {
+                            ui.label(
+                                RichText::new(format!("+ {}", it.display_name))
+                                    .size(12.0)
+                                    .color(p.emerald),
+                            );
+                        }
+                        for it in &only_in_active {
+                            ui.label(
+                                RichText::new(format!("- {}", it.display_name))
+                                    .size(12.0)
+                                    .color(p.crimson),
+                            );
+                        }
+                    });
+            }
+
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_merge = !only_in_other.is_empty();
+                if ui
+                    .add_enabled(
+                        can_merge,
+                        primary_button(ctx, "Merge Missing Mods (Append to Bottom)"),
+                    )
+                    .clicked()
+                {
+                    action = Some(ModalAction::MergeMissingBottom(only_in_other.clone()));
+                    close_now = true;
+                }
+                if ui
+                    .add_enabled(can_merge, secondary_button(ctx, "Prepend as Top Layer"))
+                    .clicked()
+                {
+                    action = Some(ModalAction::PrependAsTopLayer(only_in_other));
+                    close_now = true;
+                }
+            });
+        });
+
+    state.open = keep_open && !close_now;
     action
 }
 

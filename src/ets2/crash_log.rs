@@ -138,6 +138,14 @@ fn read_tail_utf8_with_offset(path: &Path, max_bytes: u64) -> (usize, String) {
     }
     let mut buf = Vec::new();
     let _ = file.read_to_end(&mut buf);
+    if len > max_bytes {
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            buf.drain(0..=nl_pos);
+            base_line += 1;
+        } else {
+            buf.clear();
+        }
+    }
     (base_line, String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -203,6 +211,20 @@ pub fn parse_crash_file(
         }
         if fault_module.is_none() {
             if let Some(rest) = t
+                .strip_prefix("Fault address:")
+                .or_else(|| t.strip_prefix("Crash address:"))
+                .or_else(|| t.strip_prefix("Exception address:"))
+            {
+                if let Some(tok) = rest.split_whitespace().rev().find(|w| {
+                    let lw = w.to_lowercase();
+                    lw.ends_with(".exe") || lw.ends_with(".dll")
+                }) {
+                    fault_module = Some(tok.to_string());
+                }
+            }
+        }
+        if fault_module.is_none() {
+            if let Some(rest) = t
                 .strip_prefix("Fault module:")
                 .or_else(|| t.strip_prefix("Exception module:"))
             {
@@ -245,35 +267,44 @@ fn is_pkg_boundary_char(c: char) -> bool {
     )
 }
 
+const VANILLA_SEGMENT_BLOCKLIST: &[&str] = &[
+    "truck", "sound", "volvo", "scania", "man", "daf", "iveco", "renault", "mercedes", "interior",
+    "exterior", "lights", "weather", "traffic", "trailer", "cargo", "wheel", "cabin", "chassis",
+    "engine", "paint", "model", "material", "prefab", "vehicle", "def", "unit", "base", "map",
+    "city", "company",
+];
+
 fn has_delimited_pkg_match(lower_line: &str, lower_pkg: &str) -> bool {
     if lower_pkg.is_empty() {
         return false;
     }
-    let is_short = lower_pkg.len() < 4;
+    let is_blocklisted = VANILLA_SEGMENT_BLOCKLIST.contains(&lower_pkg);
     let mut search_from = 0;
 
     while let Some(rel) = lower_line[search_from..].find(lower_pkg) {
         let start = search_from + rel;
         let end = start + lower_pkg.len();
-        let before = lower_line[..start].chars().next_back();
+        let before_slice = &lower_line[..start];
+        let before = before_slice.chars().next_back();
         let after_slice = &lower_line[end..];
         let after = after_slice.chars().next();
 
-        if is_short {
-            let has_ext = after_slice.starts_with(".scs") || after_slice.starts_with(".zip");
-            let has_sep = matches!(before, Some('/' | '\\'))
-                || (has_ext && before.map(is_pkg_boundary_char).unwrap_or(true));
-            if has_sep && (has_ext || after.map(|c| c == '/' || c == '\\').unwrap_or(false)) {
-                return true;
-            }
-        } else {
-            let left_ok = before.map(is_pkg_boundary_char).unwrap_or(true);
-            let right_ok = after.map(is_pkg_boundary_char).unwrap_or(true)
-                || after_slice.starts_with(".scs")
-                || after_slice.starts_with(".zip");
-            if left_ok && right_ok {
-                return true;
-            }
+        // Explicit mount/archive context always matches regardless of length or blocklist
+        let has_archive_ext = after_slice.starts_with(".scs") || after_slice.starts_with(".zip");
+        let left_ok = before.map(is_pkg_boundary_char).unwrap_or(true);
+        let right_ok = after.map(is_pkg_boundary_char).unwrap_or(true) || has_archive_ext;
+        let has_explicit_mount = (left_ok && has_archive_ext)
+            || before_slice.ends_with("[/mod/")
+            || before_slice.ends_with("[zipfs] ")
+            || before_slice.ends_with("[hashfs] ")
+            || before_slice.ends_with("mounted package '")
+            || (before == Some('\'') && after == Some('\''));
+
+        if has_explicit_mount {
+            return true;
+        }
+        if lower_pkg.len() >= 8 && !is_blocklisted && left_ok && right_ok {
+            return true;
         }
         search_from = end;
     }
@@ -371,6 +402,7 @@ mod tests {
                 mp_optional: None,
                 workshop_updated_at: None,
                 content_fingerprint: None,
+                dlc_dependencies: vec![],
             },
         );
         mods.insert(
@@ -395,6 +427,7 @@ mod tests {
                 mp_optional: None,
                 workshop_updated_at: None,
                 content_fingerprint: None,
+                dlc_dependencies: vec![],
             },
         );
 
@@ -446,6 +479,7 @@ Loaded mod_workshop_package.000000003F423FAF\n";
                 mp_optional: None,
                 workshop_updated_at: None,
                 content_fingerprint: None,
+                dlc_dependencies: vec![],
             },
         );
         mods.insert(
@@ -470,6 +504,7 @@ Loaded mod_workshop_package.000000003F423FAF\n";
                 mp_optional: None,
                 workshop_updated_at: None,
                 content_fingerprint: None,
+                dlc_dependencies: vec![],
             },
         );
 
@@ -521,5 +556,60 @@ Loaded mod_workshop_package.000000003F423FAF\n";
         let report = analyze_crash_log(Some(tmp.path()), &HashMap::new());
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].line_number, pad_count + 1);
+    }
+
+    #[test]
+    fn avoids_blaming_vanilla_segment_mods_and_parses_fault_address_module() {
+        let mut mods = HashMap::new();
+        for id in ["volvo", "sound"] {
+            mods.insert(
+                id.into(),
+                ModInfo {
+                    package_id: id.into(),
+                    display_name: id.into(),
+                    author: "A".into(),
+                    version: "1.0".into(),
+                    categories: vec![],
+                    compatible_versions: vec![],
+                    description: String::new(),
+                    source: ModSource::Local,
+                    workshop_id: None,
+                    workshop_url: None,
+                    file_path: format!("/{id}.scs"),
+                    has_icon: false,
+                    archive_type: ArchiveType::Zip,
+                    size_bytes: 1,
+                    modified_at: String::new(),
+                    local_mtime_secs: 0,
+                    mp_optional: None,
+                    workshop_updated_at: None,
+                    content_fingerprint: None,
+                    dlc_dependencies: vec![],
+                },
+            );
+        }
+        assert_eq!(
+            match_line_to_mod(
+                "<ERROR> Failed to open '/def/vehicle/truck/volvo.fh16/sound/interior.sii'",
+                &mods
+            ),
+            None
+        );
+        assert_eq!(
+            match_line_to_mod("<ERROR> Failed in sound.scs", &mods),
+            Some("sound".into())
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("game.crash.txt"),
+            "Crash log created on: Thu Dec 24 14:22:01 2026\nException code: C0000005\nFault address: 00007FF7A1234567 0001:00012345 C:\\Games\\ETS2\\bin\\win_x64\\eurotrucks2.exe\n",
+        )
+        .unwrap();
+        let summary = parse_crash_file(&tmp.path().join("game.crash.txt"), &mods).unwrap();
+        assert_eq!(
+            summary.fault_module.as_deref(),
+            Some("C:\\Games\\ETS2\\bin\\win_x64\\eurotrucks2.exe")
+        );
     }
 }

@@ -8,7 +8,12 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 
 use crate::ets2::downloads::{scan_downloads_dir, DownloadCandidate};
-use crate::ets2::engine::{run_hash_jobs, Engine, HashJobResult};
+use crate::ets2::engine::{
+    check_for_updates, run_hash_jobs, Engine, HashJobResult, UpdateCheckResult,
+};
+use crate::ets2::game_config::{
+    apply_recommended_game_config_for_game, read_game_config, GameConfigValues,
+};
 use crate::ets2::steam_api::{fetch_workshop_collection, fetch_workshop_metadata, WorkshopMeta};
 use crate::types::{
     BackupEntry, ConflictReport, CrashLogReport, GameId, Modpack, ModpackItem, ProfileInfo,
@@ -17,9 +22,10 @@ use crate::types::{
 use crate::ui::icons::{icon_button, paint_icon, Icon};
 use crate::ui::load_order::{render_load_order, LoadOrderAction, LoadOrderState};
 use crate::ui::modals::{
-    render_add_mods_modal, render_apply_modal, render_conflict_modal, render_downloads_modal,
-    render_mod_details_modal, render_paste_modal, render_share_modal, AddModsModalState,
-    ApplyModalState, ModalAction, PasteModalState, ShareModalState,
+    render_add_mods_modal, render_apply_modal, render_compare_merge_modal, render_conflict_modal,
+    render_downloads_modal, render_mod_details_modal, render_paste_modal, render_share_modal,
+    AddModsModalState, ApplyModalState, ArchiveBrowserState, CompareMergeModalState,
+    ConflictDiffState, ModalAction, PasteModalState, ShareModalState,
 };
 use crate::ui::theme::{
     apply_theme, card_frame, clickable_badge, icon_action_button, install_fonts, palette,
@@ -47,6 +53,8 @@ struct BackgroundHashTask {
     total: usize,
     cancel: Arc<AtomicBool>,
     export_pack: Option<Modpack>,
+    game: GameId,
+    gen: u64,
 }
 
 pub struct HaulPackApp {
@@ -70,6 +78,9 @@ pub struct HaulPackApp {
     paste_modal: PasteModalState,
     apply_modal: ApplyModalState,
     add_mods_modal: AddModsModalState,
+    compare_merge_modal: CompareMergeModalState,
+    archive_browser: ArchiveBrowserState,
+    conflict_diff: Option<ConflictDiffState>,
     show_conflicts: bool,
     inspect_mod_id: Option<String>,
     inspect_note_draft: String,
@@ -80,9 +91,13 @@ pub struct HaulPackApp {
     show_downloads: bool,
     workshop_rx: Option<Receiver<HashMap<String, WorkshopMeta>>>,
     collection_rx: Option<Receiver<CollectionResult>>,
+    update_check_rx: Option<Receiver<Result<UpdateCheckResult, String>>>,
     share_hash_task: Option<BackgroundHashTask>,
     paste_hash_task: Option<BackgroundHashTask>,
+    paste_verify_gen: u64,
     paste_verify_dismissed_input: String,
+    paste_verify_checked_input: String,
+    game_config: GameConfigValues,
     crash_log: CrashLogReport,
     incompatible_mod_ids: HashSet<String>,
     confirm_delete_pack_id: Option<String>,
@@ -139,6 +154,7 @@ impl HaulPackApp {
         let draft_name = packs.first().map(|p| p.name.clone()).unwrap_or_default();
         let conflicts = packs.first().map(|p| engine.analyze_conflicts(p));
         let crash_log = engine.analyze_crash_log();
+        let game_config = read_game_config(engine.paths.ets2_docs_dir.as_deref());
         let incompatible_mod_ids = engine.incompatible_mod_ids();
         let downloads_rx = if screenshot_out.is_none() {
             if let Some(dl_dir) = dirs::download_dir() {
@@ -207,6 +223,9 @@ impl HaulPackApp {
             paste_modal: PasteModalState::default(),
             apply_modal: ApplyModalState::default(),
             add_mods_modal: AddModsModalState::default(),
+            compare_merge_modal: CompareMergeModalState::default(),
+            archive_browser: ArchiveBrowserState::default(),
+            conflict_diff: None,
             show_conflicts: false,
             inspect_mod_id: None,
             inspect_note_draft: String::new(),
@@ -217,9 +236,13 @@ impl HaulPackApp {
             show_downloads: false,
             workshop_rx,
             collection_rx: None,
+            update_check_rx: None,
             share_hash_task: None,
             paste_hash_task: None,
+            paste_verify_gen: 0,
             paste_verify_dismissed_input: String::new(),
+            paste_verify_checked_input: String::new(),
+            game_config,
             crash_log,
             incompatible_mod_ids,
             confirm_delete_pack_id: None,
@@ -288,10 +311,36 @@ impl HaulPackApp {
         self.workshop_rx = Some(rx);
     }
 
+    fn cancel_background_tasks_for_switch(&mut self) {
+        if let Some(task) = self.share_hash_task.take() {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(task) = self.paste_hash_task.take() {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
+        self.paste_verify_gen = self.paste_verify_gen.wrapping_add(1);
+        self.downloads_rx = None;
+        self.workshop_rx = None;
+        self.collection_rx = None;
+        self.scanning_downloads = false;
+        self.paste_modal.fetching_collection = false;
+        self.share_modal.hashing_progress = None;
+        self.paste_modal.verifying_progress = None;
+        self.paste_verify_checked_input.clear();
+        self.paste_verify_dismissed_input.clear();
+        self.share_modal.open = false;
+        self.apply_modal.open = false;
+        self.compare_merge_modal.open = false;
+        self.conflict_diff = None;
+        self.archive_browser = ArchiveBrowserState::default();
+    }
+
     fn sync_ui_from_engine(&mut self, ctx: Option<&egui::Context>, refresh_crash_log: bool) {
         let active_game = self.engine.paths.active_game;
         self.status = self.engine.status();
         self.profiles = self.engine.profiles();
+        self.game_config = read_game_config(self.engine.paths.ets2_docs_dir.as_deref());
+        self.paste_verify_checked_input.clear();
         self.backups = self
             .engine
             .list_backups()
@@ -340,6 +389,7 @@ impl HaulPackApp {
             || self.paste_modal.open
             || self.apply_modal.open
             || self.add_mods_modal.open
+            || self.compare_merge_modal.open
             || self.show_conflicts
             || self.inspect_mod_id.is_some()
             || self.show_downloads
@@ -378,15 +428,25 @@ impl HaulPackApp {
         let Some(pack) = self.active_pack().cloned() else {
             return;
         };
-        let prev_items = self.history_by_pack.get_mut(&pack.id).and_then(|h| h.pop());
+        let prev_items = self
+            .history_by_pack
+            .get(&pack.id)
+            .and_then(|h| h.last().cloned());
         if let Some(prev) = prev_items {
-            self.future_by_pack
-                .entry(pack.id.clone())
-                .or_default()
-                .insert(0, pack.items.clone());
+            let cur_items = pack.items.clone();
             let mut updated = pack;
             updated.items = prev;
-            self.save_pack_update(updated, false);
+            if self.save_pack_update(updated, false) {
+                if let Some(sel) = self.active_pack().map(|p| p.id.clone()) {
+                    if let Some(h) = self.history_by_pack.get_mut(&sel) {
+                        h.pop();
+                    }
+                    self.future_by_pack
+                        .entry(sel)
+                        .or_default()
+                        .insert(0, cur_items);
+                }
+            }
         }
     }
 
@@ -394,21 +454,24 @@ impl HaulPackApp {
         let Some(pack) = self.active_pack().cloned() else {
             return;
         };
-        let next_items = self.future_by_pack.get_mut(&pack.id).and_then(|f| {
-            if f.is_empty() {
-                None
-            } else {
-                Some(f.remove(0))
-            }
-        });
+        let next_items = self
+            .future_by_pack
+            .get(&pack.id)
+            .and_then(|f| f.first().cloned());
         if let Some(next) = next_items {
-            self.history_by_pack
-                .entry(pack.id.clone())
-                .or_default()
-                .push(pack.items.clone());
+            let cur_items = pack.items.clone();
             let mut updated = pack;
             updated.items = next;
-            self.save_pack_update(updated, false);
+            if self.save_pack_update(updated, false) {
+                if let Some(sel) = self.active_pack().map(|p| p.id.clone()) {
+                    if let Some(f) = self.future_by_pack.get_mut(&sel) {
+                        if !f.is_empty() {
+                            f.remove(0);
+                        }
+                    }
+                    self.history_by_pack.entry(sel).or_default().push(cur_items);
+                }
+            }
         }
     }
 
@@ -427,21 +490,24 @@ impl HaulPackApp {
         self.packs.iter().find(|p| p.id == sel)
     }
 
-    fn save_pack_update(&mut self, updated: Modpack, push_history: bool) {
-        if push_history {
-            if let Some(cur) = self.active_pack().cloned() {
-                if cur.id == updated.id {
-                    let h = self.history_by_pack.entry(cur.id.clone()).or_default();
-                    h.push(cur.items);
+    fn save_pack_update(&mut self, updated: Modpack, push_history: bool) -> bool {
+        let prev_items = if push_history {
+            self.active_pack()
+                .filter(|cur| cur.id == updated.id)
+                .map(|cur| (cur.id.clone(), cur.items.clone()))
+        } else {
+            None
+        };
+        match self.engine.store.save_pack(updated) {
+            Ok(saved) => {
+                if let Some((cur_id, items)) = prev_items {
+                    let h = self.history_by_pack.entry(cur_id.clone()).or_default();
+                    h.push(items);
                     if h.len() > 20 {
                         h.remove(0);
                     }
-                    self.future_by_pack.entry(cur.id).or_default().clear();
+                    self.future_by_pack.entry(cur_id).or_default().clear();
                 }
-            }
-        }
-        match self.engine.store.save_pack(updated) {
-            Ok(saved) => {
                 if let Some(slot) = self.packs.iter_mut().find(|p| p.id == saved.id) {
                     *slot = saved.clone();
                 } else {
@@ -449,8 +515,12 @@ impl HaulPackApp {
                 }
                 self.conflicts = Some(self.engine.analyze_conflicts(&saved));
                 self.draft_name = saved.name;
+                true
             }
-            Err(e) => self.notify(e, true),
+            Err(e) => {
+                self.notify(e, true);
+                false
+            }
         }
     }
 
@@ -468,7 +538,15 @@ impl HaulPackApp {
                 .engine
                 .get_mod_icon_bytes(&m.package_id)
                 .and_then(|bytes| {
-                    let mut img = image::load_from_memory(&bytes).ok()?;
+                    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                        .with_guessed_format()
+                        .ok()?;
+                    let mut limits = image::Limits::default();
+                    limits.max_image_width = Some(4096);
+                    limits.max_image_height = Some(4096);
+                    limits.max_alloc = Some(64 * 1024 * 1024);
+                    reader.limits(limits);
+                    let mut img = reader.decode().ok()?;
                     if img.width() > 128 || img.height() > 128 {
                         img = img.thumbnail(128, 128);
                     }
@@ -540,91 +618,179 @@ impl eframe::App for HaulPackApp {
         }
 
         if let Some(ref rx) = self.downloads_rx {
-            if let Ok(cands) = rx.try_recv() {
-                self.downloads_rx = None;
-                self.scanning_downloads = false;
-                self.downloads = cands;
-                ctx.request_repaint();
+            match rx.try_recv() {
+                Ok(cands) => {
+                    self.downloads_rx = None;
+                    self.scanning_downloads = false;
+                    self.downloads = cands;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.downloads_rx = None;
+                    self.scanning_downloads = false;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
         if let Some(ref rx) = self.workshop_rx {
-            if let Ok(meta) = rx.try_recv() {
-                self.workshop_rx = None;
-                if !meta.is_empty() {
-                    self.engine.apply_fetched_workshop_meta(meta);
-                    self.crash_log = self.engine.analyze_crash_log();
-                    self.conflicts = self
-                        .active_pack()
-                        .map(|pk| self.engine.analyze_conflicts(pk));
-                    ctx.request_repaint();
+            match rx.try_recv() {
+                Ok(meta) => {
+                    self.workshop_rx = None;
+                    if !meta.is_empty() {
+                        self.engine.apply_fetched_workshop_meta(meta);
+                        self.crash_log = self.engine.analyze_crash_log();
+                        self.conflicts = self
+                            .active_pack()
+                            .map(|pk| self.engine.analyze_conflicts(pk));
+                        ctx.request_repaint();
+                    }
                 }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.workshop_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
         if let Some(ref rx) = self.collection_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.collection_rx = None;
-                self.paste_modal.fetching_collection = false;
-                match res {
-                    Ok((title, items)) => {
-                        let text_lines: Vec<String> = items
-                            .iter()
-                            .enumerate()
-                            .map(|(i, (id, name))| {
-                                format!(
-                                    "#{} {} (https://steamcommunity.com/sharedfiles/filedetails/?id={})",
-                                    i + 1,
-                                    name,
-                                    id
-                                )
-                            })
-                            .collect();
-                        self.paste_modal.input = text_lines.join("\n");
-                        self.paste_modal.last_parsed_input.clear();
-                        self.paste_modal.new_name = title.clone();
-                        self.notify(
-                            format!("Fetched collection \"{title}\" ({} mods)", items.len()),
-                            false,
-                        );
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.collection_rx = None;
+                    self.paste_modal.fetching_collection = false;
+                    match res {
+                        Ok((title, items)) => {
+                            let text_lines: Vec<String> = items
+                                .iter()
+                                .enumerate()
+                                .map(|(i, (id, name))| {
+                                    format!(
+                                        "#{} {} (https://steamcommunity.com/sharedfiles/filedetails/?id={})",
+                                        i + 1,
+                                        name,
+                                        id
+                                    )
+                                })
+                                .collect();
+                            self.paste_modal.input = text_lines.join("\n");
+                            self.paste_modal.last_parsed_input.clear();
+                            self.paste_modal.new_name =
+                                crate::ets2::share_codec::sanitize_single_line(&title);
+                            self.notify(
+                                format!("Fetched collection \"{title}\" ({} mods)", items.len()),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            self.paste_modal.parse_error = Some(e);
+                        }
                     }
-                    Err(e) => {
-                        self.paste_modal.parse_error = Some(e);
-                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.collection_rx = None;
+                    self.paste_modal.fetching_collection = false;
+                    self.paste_modal.parse_error =
+                        Some("Steam Workshop fetch worker exited unexpectedly.".into());
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(ref rx) = self.update_check_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.update_check_rx = None;
+                    self.settings_draft.checking_updates = false;
+                    self.settings_draft.update_result = Some(res);
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_check_rx = None;
+                    self.settings_draft.checking_updates = false;
+                    self.settings_draft.update_result =
+                        Some(Err("Update check worker exited unexpectedly.".into()));
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
         if let Some(ref task) = self.share_hash_task {
             let done = task.progress.load(Ordering::Relaxed);
             self.share_modal.hashing_progress = Some((done, task.total));
-            if let Ok(computed) = task.rx.try_recv() {
-                let pack_opt = self.share_hash_task.take().and_then(|t| t.export_pack);
-                self.share_modal.hashing_progress = None;
-                self.engine.apply_computed_hashes(computed);
-                if let Some(pack) = pack_opt {
-                    match self.engine.export_share(&pack) {
-                        Ok(exp) => {
-                            self.share_modal.export_data = Some(exp);
-                            self.share_modal.pack_name = pack.name;
+            match task.rx.try_recv() {
+                Ok(computed) => {
+                    let finished = self.share_hash_task.take();
+                    self.share_modal.hashing_progress = None;
+                    if let Some(task) = finished {
+                        if task.game == self.engine.paths.active_game {
+                            self.engine.apply_computed_hashes(computed);
+                            if let Some(pack) = task.export_pack {
+                                match self.engine.export_share(&pack) {
+                                    Ok(exp) => {
+                                        self.share_modal.export_data = Some(exp);
+                                        self.share_modal.pack_name = pack.name;
+                                    }
+                                    Err(e) => self.notify(e, true),
+                                }
+                            }
                         }
-                        Err(e) => self.notify(e, true),
                     }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let finished = self.share_hash_task.take();
+                    self.share_modal.hashing_progress = None;
+                    if let Some(task) = finished {
+                        if task.game == self.engine.paths.active_game {
+                            if let Some(pack) = task.export_pack {
+                                if let Ok(exp) = self.engine.export_share(&pack) {
+                                    self.share_modal.export_data = Some(exp);
+                                }
+                            }
+                            self.notify("Hashing worker exited unexpectedly.", true);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
         if let Some(ref task) = self.paste_hash_task {
             let done = task.progress.load(Ordering::Relaxed);
             self.paste_modal.verifying_progress = Some((done, task.total));
-            if let Ok(computed) = task.rx.try_recv() {
-                self.paste_hash_task = None;
-                self.paste_modal.verifying_progress = None;
-                self.engine.apply_computed_hashes(computed);
-                self.paste_modal.last_parsed_input.clear();
-                ctx.request_repaint();
+            match task.rx.try_recv() {
+                Ok(computed) => {
+                    let finished = self.paste_hash_task.take();
+                    self.paste_modal.verifying_progress = None;
+                    if let Some(task) = finished {
+                        if task.gen == self.paste_verify_gen
+                            && task.game == self.engine.paths.active_game
+                        {
+                            self.engine.apply_computed_hashes(computed);
+                            // Do NOT clear paste_verify_checked_input so unreadable/locked files cannot cause an infinite hash loop.
+                            self.paste_modal.last_parsed_input.clear();
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let finished = self.paste_hash_task.take();
+                    self.paste_modal.verifying_progress = None;
+                    if let Some(task) = finished {
+                        if task.gen == self.paste_verify_gen
+                            && task.game == self.engine.paths.active_game
+                        {
+                            self.notify("Verification worker exited unexpectedly.", true);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -745,10 +911,10 @@ impl eframe::App for HaulPackApp {
                     if let Err(e) = self.engine.switch_game(selected_game) {
                         self.notify(e, true);
                     } else {
+                        self.cancel_background_tasks_for_switch();
                         self.textures.clear();
                         self.downloads.clear();
                         self.settings_draft.loaded = false;
-                        self.apply_modal.open = false;
                         self.confirm_delete_pack_id = None;
                         self.select_pack(None, false);
                         self.sync_ui_from_engine(Some(ctx), true);
@@ -1285,8 +1451,12 @@ impl eframe::App for HaulPackApp {
                                                 item.enabled = false;
                                             }
                                         }
-                                        self.save_pack_update(pack, true);
-                                        self.notify("Disabled suspect mod in active pack", false);
+                                        if self.save_pack_update(pack, true) {
+                                            self.notify(
+                                                "Disabled suspect mod in active pack",
+                                                false,
+                                            );
+                                        }
                                     }
                                 }
                                 ViewAction::Notify(m, err) => self.notify(m, err),
@@ -1318,6 +1488,19 @@ impl eframe::App for HaulPackApp {
                                         Err(e) => self.notify(e, true),
                                     }
                                 }
+                                ViewAction::CloneProfile {
+                                    profile_id,
+                                    new_name,
+                                } => match self.engine.clone_profile(&profile_id, &new_name) {
+                                    Ok(cloned) => {
+                                        self.refresh_all();
+                                        self.notify(
+                                            format!("Cloned profile \"{}\"", cloned.profile_name),
+                                            false,
+                                        );
+                                    }
+                                    Err(e) => self.notify(e, true),
+                                },
                                 ViewAction::RestoreBackup(bid) => {
                                     match self.engine.restore_backup(&bid, false) {
                                         Ok(()) => {
@@ -1338,9 +1521,13 @@ impl eframe::App for HaulPackApp {
                     }
                     ActiveTab::Settings => {
                         let cur = self.engine.store.get_settings();
-                        if let Some(act) =
-                            render_settings_view(ui, &mut self.settings_draft, &cur, &self.status)
-                        {
+                        if let Some(act) = render_settings_view(
+                            ui,
+                            &mut self.settings_draft,
+                            &cur,
+                            &self.status,
+                            &self.game_config,
+                        ) {
                             match act {
                                 ViewAction::ToggleTheme(light) => {
                                     self.set_theme(ctx, light);
@@ -1356,6 +1543,36 @@ impl eframe::App for HaulPackApp {
                                         Err(e) => self.notify(e, true),
                                     }
                                 }
+                                ViewAction::ApplyRecommendedConfig => {
+                                    if let Some(ref docs) = self.engine.paths.ets2_docs_dir {
+                                        match apply_recommended_game_config_for_game(
+                                            docs,
+                                            self.engine.paths.active_game,
+                                        ) {
+                                            Ok(updated) => {
+                                                self.game_config = updated;
+                                                self.notify(
+                                                    "Applied recommended config.cfg settings (backup saved)",
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => self.notify(e, true),
+                                        }
+                                    }
+                                }
+                                ViewAction::CheckForUpdates => {
+                                    if !self.settings_draft.checking_updates {
+                                        self.settings_draft.checking_updates = true;
+                                        let (tx, rx) = mpsc::channel();
+                                        let ctx_wake = ctx.clone();
+                                        self.update_check_rx = Some(rx);
+                                        std::thread::spawn(move || {
+                                            let _ = tx.send(check_for_updates());
+                                            ctx_wake.request_repaint();
+                                        });
+                                    }
+                                }
+                                ViewAction::Notify(m, err) => self.notify(m, err),
                                 _ => {}
                             }
                         }
@@ -1736,6 +1953,8 @@ impl eframe::App for HaulPackApp {
                                         total,
                                         cancel,
                                         export_pack: Some(pack.clone()),
+                                        game: self.engine.paths.active_game,
+                                        gen: 0,
                                     });
                                 }
                             }
@@ -1764,11 +1983,24 @@ impl eframe::App for HaulPackApp {
                                 let sorted = self.engine.auto_sort(&pack.items);
                                 let mut updated = pack.clone();
                                 updated.items = sorted;
-                                self.save_pack_update(updated, true);
-                                self.notify(
-                                    "Auto-sorted load order (patches/UI top -> maps bottom)",
-                                    false,
-                                );
+                                if self.save_pack_update(updated, true) {
+                                    self.notify(
+                                        "Auto-sorted load order (patches/UI top -> maps bottom)",
+                                        false,
+                                    );
+                                }
+                            }
+                            if icon_action_button(
+                                ui,
+                                Icon::Layers,
+                                "Compare / Merge",
+                                ActionVariant::Secondary,
+                                self.packs.len() > 1,
+                            )
+                            .on_hover_text("Compare this pack with another and merge missing mods")
+                            .clicked()
+                            {
+                                self.compare_merge_modal.open = true;
                             }
                             if icon_action_button(
                                 ui,
@@ -1910,10 +2142,10 @@ impl eframe::App for HaulPackApp {
                     if let Err(e) = self.engine.switch_game(target_game) {
                         self.notify(e, true);
                     } else {
+                        self.cancel_background_tasks_for_switch();
                         self.textures.clear();
                         self.downloads.clear();
                         self.settings_draft.loaded = false;
-                        self.apply_modal.open = false;
                         self.confirm_delete_pack_id = None;
                         self.select_pack(None, false);
                         self.sync_ui_from_engine(Some(ctx), true);
@@ -1927,6 +2159,7 @@ impl eframe::App for HaulPackApp {
                         task.cancel.store(true, Ordering::Relaxed);
                         self.paste_modal.verifying_progress = None;
                     }
+                    self.paste_verify_gen = self.paste_verify_gen.wrapping_add(1);
                     self.paste_verify_dismissed_input = self.paste_modal.input.clone();
                 }
                 ModalAction::ImportNewPack {
@@ -1957,8 +2190,9 @@ impl eframe::App for HaulPackApp {
                     if let Some(mut pack) = self.active_pack().cloned() {
                         let count = items.len();
                         pack.items = items;
-                        self.save_pack_update(pack, true);
-                        self.notify(format!("Replaced active pack with {count} mods"), false);
+                        if self.save_pack_update(pack, true) {
+                            self.notify(format!("Replaced active pack with {count} mods"), false);
+                        }
                     }
                 }
                 ModalAction::ReorderActivePack(ordered_ids) => {
@@ -1974,8 +2208,9 @@ impl eframe::App for HaulPackApp {
                                 .copied()
                                 .unwrap_or(usize::MAX)
                         });
-                        self.save_pack_update(pack, true);
-                        self.notify("Reordered matching mods", false);
+                        if self.save_pack_update(pack, true) {
+                            self.notify("Reordered matching mods", false);
+                        }
                     }
                 }
                 ModalAction::FetchWorkshopCollection(col_id) => {
@@ -2004,14 +2239,20 @@ impl eframe::App for HaulPackApp {
                 task.cancel.store(true, Ordering::Relaxed);
                 self.paste_modal.verifying_progress = None;
             }
+            self.paste_verify_gen = self.paste_verify_gen.wrapping_add(1);
+            self.paste_verify_dismissed_input.clear();
+            self.paste_verify_checked_input.clear();
         }
 
-        // Automatically trigger background full SHA-256 verification for pasted Convoy share codes
+        // Trigger background full SHA-256 verification ONCE per parsed pasted input (never every frame!)
         if self.paste_modal.open
             && self.paste_hash_task.is_none()
+            && self.paste_modal.last_parsed_input == self.paste_modal.input
             && self.paste_verify_dismissed_input != self.paste_modal.input
+            && self.paste_verify_checked_input != self.paste_modal.input
         {
             if let Some(ref prev) = self.paste_modal.preview {
+                self.paste_verify_checked_input = self.paste_modal.input.clone();
                 if !prev.game_mismatch {
                     let need_ids: Vec<String> = prev
                         .items
@@ -2047,6 +2288,8 @@ impl eframe::App for HaulPackApp {
                             let _ = tx.send(res);
                             ctx_wake.request_repaint();
                         });
+                        self.paste_verify_gen = self.paste_verify_gen.wrapping_add(1);
+                        let gen = self.paste_verify_gen;
                         self.paste_modal.verifying_progress = Some((0, total));
                         self.paste_hash_task = Some(BackgroundHashTask {
                             rx,
@@ -2054,6 +2297,8 @@ impl eframe::App for HaulPackApp {
                             total,
                             cancel,
                             export_pack: None,
+                            game: self.engine.paths.active_game,
+                            gen,
                         });
                     }
                 }
@@ -2103,16 +2348,55 @@ impl eframe::App for HaulPackApp {
             _ => {}
         }
 
+        let active_for_conflict = self.active_pack().cloned();
         if let Some(ModalAction::FixSuggestedOrder) = render_conflict_modal(
             ctx,
             &mut self.show_conflicts,
             self.conflicts.as_ref(),
             &self.engine.mods_by_id,
+            &self.engine,
+            active_for_conflict.as_ref(),
+            &mut self.conflict_diff,
         ) {
             if let Some(mut pack) = self.active_pack().cloned() {
                 pack.items = self.engine.auto_sort(&pack.items);
-                self.save_pack_update(pack, true);
-                self.notify("Applied suggested ProMods / patch order", false);
+                if self.save_pack_update(pack, true) {
+                    self.notify("Applied suggested ProMods / patch order", false);
+                }
+            }
+        }
+
+        if let Some(active_pk) = self.active_pack().cloned() {
+            if let Some(act) = render_compare_merge_modal(
+                ctx,
+                &mut self.compare_merge_modal,
+                &active_pk,
+                &self.packs,
+            ) {
+                match act {
+                    ModalAction::MergeMissingBottom(missing) => {
+                        let count = missing.len();
+                        let mut updated = active_pk;
+                        updated.items.extend(missing);
+                        if self.save_pack_update(updated, true) {
+                            self.notify(format!("Merged {count} missing mod(s) to bottom"), false);
+                        }
+                    }
+                    ModalAction::PrependAsTopLayer(missing) => {
+                        let count = missing.len();
+                        let mut updated = active_pk;
+                        let mut next = missing;
+                        next.extend(updated.items);
+                        updated.items = next;
+                        if self.save_pack_update(updated, true) {
+                            self.notify(
+                                format!("Prepended {count} missing mod(s) as top layer"),
+                                false,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -2147,6 +2431,7 @@ impl eframe::App for HaulPackApp {
             &self.engine,
             in_active_pack,
             &mut self.inspect_note_draft,
+            &mut self.archive_browser,
         ) {
             match act {
                 ModalAction::Notify(m, err) => self.notify(m, err),
@@ -2162,8 +2447,9 @@ impl eframe::App for HaulPackApp {
                                 };
                             }
                         }
-                        self.save_pack_update(pack, false);
-                        self.notify("Saved mod note", false);
+                        if self.save_pack_update(pack, false) {
+                            self.notify("Saved mod note", false);
+                        }
                     }
                 }
                 _ => {}

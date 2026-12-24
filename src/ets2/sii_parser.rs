@@ -19,6 +19,7 @@ pub struct ParsedManifestSii {
     pub description_file: Option<String>,
     pub categories: Vec<String>,
     pub compatible_versions: Vec<String>,
+    pub dlc_dependencies: Vec<String>,
     pub mp_optional: Option<bool>,
 }
 
@@ -56,9 +57,11 @@ fn unquote(val: &str) -> String {
 }
 
 pub fn escape_sii_string(val: &str) -> String {
-    val.replace(['\r', '\n'], " ")
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    let cleaned: String = val
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn strip_line_comment(line: &str) -> &str {
@@ -122,11 +125,25 @@ pub fn parse_profile_sii(text: &str) -> ParsedProfileSii {
     let mut company_name = String::new();
     let mut cached_distance = 0u64;
     let mut indexed_mods: Vec<(usize, ProfileActiveMod)> = Vec::new();
+    let mut in_user_profile = false;
+    let mut user_profile_depth: i32 = 0;
 
     for raw_line in text.lines() {
         let line = strip_line_comment(raw_line).trim();
         if line.is_empty() {
             continue;
+        }
+
+        if !in_user_profile {
+            if line.starts_with("user_profile") && line.contains(':') {
+                let delta = brace_delta_outside_quotes(line);
+                if delta > 0 {
+                    in_user_profile = true;
+                    user_profile_depth = delta;
+                }
+            }
+        } else {
+            user_profile_depth += brace_delta_outside_quotes(line);
         }
 
         if let Some(rest) = line.strip_prefix("active_mods[") {
@@ -149,18 +166,24 @@ pub fn parse_profile_sii(text: &str) -> ParsedProfileSii {
             }
         }
 
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = unquote(v);
-            match key {
-                "profile_name" => profile_name = val,
-                "company_name" => company_name = val,
-                "cached_distance" => {
-                    if let Ok(n) = val.parse::<u64>() {
-                        cached_distance = n;
+        if in_user_profile {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = unquote(v);
+                match key {
+                    "profile_name" => profile_name = val,
+                    "company_name" => company_name = val,
+                    "cached_distance" => {
+                        if let Ok(n) = val.parse::<u64>() {
+                            cached_distance = n;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if user_profile_depth <= 0 {
+                in_user_profile = false;
+                user_profile_depth = 0;
             }
         }
     }
@@ -176,6 +199,52 @@ pub fn parse_profile_sii(text: &str) -> ParsedProfileSii {
     }
 }
 
+pub fn rewrite_profile_name(text: &str, new_name: &str) -> Result<String, String> {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let escaped = escape_sii_string(new_name);
+    let mut in_user_profile = false;
+    let mut depth = 0i32;
+    let mut replaced = false;
+    let mut out = Vec::new();
+    for raw_line in text.split('\n').map(|l| l.trim_end_matches('\r')) {
+        let stripped = strip_line_comment(raw_line).trim();
+        if !in_user_profile {
+            if stripped.starts_with("user_profile") && stripped.contains(':') {
+                let d = brace_delta_outside_quotes(stripped);
+                if d > 0 {
+                    in_user_profile = true;
+                    depth = d;
+                }
+            }
+            out.push(raw_line.to_string());
+            continue;
+        }
+        depth += brace_delta_outside_quotes(stripped);
+        if !replaced {
+            if let Some((k, _)) = stripped.split_once(':') {
+                if k.trim() == "profile_name" {
+                    let indent_bytes = raw_line.len() - raw_line.trim_start().len();
+                    let indent = &raw_line[..indent_bytes];
+                    out.push(format!("{indent}profile_name: \"{escaped}\""));
+                    replaced = true;
+                    if depth <= 0 {
+                        in_user_profile = false;
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(raw_line.to_string());
+        if depth <= 0 {
+            in_user_profile = false;
+        }
+    }
+    if !replaced {
+        return Err("Could not find `profile_name:` inside user_profile block.".into());
+    }
+    Ok(out.join(eol))
+}
+
 pub fn rewrite_profile_active_mods(
     text: &str,
     ui_ordered: &[ProfileActiveMod],
@@ -186,7 +255,7 @@ pub fn rewrite_profile_active_mods(
     let count_idx = lines
         .iter()
         .position(|l| {
-            let t = l.trim();
+            let t = strip_line_comment(l).trim();
             t.starts_with("active_mods:")
                 && t["active_mods:".len()..]
                     .trim()
@@ -196,11 +265,8 @@ pub fn rewrite_profile_active_mods(
         })
         .ok_or_else(|| "Could not find `active_mods: <count>` line in profile.sii".to_string())?;
 
-    let indent_len = lines[count_idx]
-        .chars()
-        .take_while(|c| c.is_whitespace())
-        .count();
-    let indent = &lines[count_idx][..indent_len];
+    let indent_bytes = lines[count_idx].len() - lines[count_idx].trim_start().len();
+    let indent = &lines[count_idx][..indent_bytes];
 
     let mut end_idx = count_idx + 1;
     let mut brace_depth: i32 = 1;
@@ -256,6 +322,7 @@ pub fn parse_manifest_sii(text: &str) -> ParsedManifestSii {
                 match k.trim() {
                     "category" => result.categories.push(val),
                     "compatible_versions" => result.compatible_versions.push(val),
+                    "dlc_dependencies" => result.dlc_dependencies.push(val),
                     _ => {}
                 }
             }
@@ -287,29 +354,33 @@ pub fn parse_versions_sii(text: &str) -> Vec<VersionPackageEntry> {
             continue;
         }
 
-        if line.starts_with("package_version_info") && line.contains(':') {
-            let mut entry = VersionPackageEntry {
-                package_name: String::new(),
-                compatible_versions: Vec::new(),
-            };
-            if let Some((_, after_brace)) = line.split_once('{') {
-                let closed = after_brace.trim_end().ends_with('}');
-                let inner = if closed {
-                    after_brace.trim_end().trim_end_matches('}').trim()
-                } else {
-                    after_brace.trim()
+        if let Some(pvi_pos) = line.find("package_version_info") {
+            let sub = &line[pvi_pos..];
+            if sub.contains(':') {
+                let mut entry = VersionPackageEntry {
+                    package_name: String::new(),
+                    compatible_versions: Vec::new(),
                 };
-                parse_version_inline_tokens(inner, &mut entry);
-                if closed {
-                    if !entry.package_name.is_empty() {
-                        entries.push(entry);
+                if let Some((_, after_brace)) = sub.split_once('{') {
+                    let trimmed_after = after_brace.trim_end();
+                    let closed = trimmed_after.contains('}');
+                    let inner = if let Some((before_close, _)) = trimmed_after.split_once('}') {
+                        before_close.trim()
+                    } else {
+                        trimmed_after.trim()
+                    };
+                    parse_version_inline_tokens(inner, &mut entry);
+                    if closed {
+                        if !entry.package_name.is_empty() {
+                            entries.push(entry);
+                        }
+                        current = None;
+                        continue;
                     }
-                    current = None;
-                    continue;
                 }
+                current = Some(entry);
+                continue;
             }
-            current = Some(entry);
-            continue;
         }
 
         if let Some(ref mut cur) = current {
@@ -552,6 +623,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_inline_comments_scoped_user_profile_single_line_versions_and_dlc_deps() {
+        let profile = "SiiNunit\n{\nother_block : .x {\n profile_name: \"Wrong\"\n company_name: \"WrongCo\"\n}\nuser_profile : _nameless.1 {\n profile_name: \"RealDriver\"\n company_name: \"RealCo\"\n active_mods: 1 // inline comment\n active_mods[0]: \"m1|Mod 1\"\n}\n}\n";
+        let parsed = parse_profile_sii(profile);
+        assert_eq!(parsed.profile_name, "RealDriver");
+        assert_eq!(parsed.company_name, "RealCo");
+        let rewritten = rewrite_profile_active_mods(
+            profile,
+            &[ProfileActiveMod {
+                package_id: "m2".into(),
+                display_name: "Mod 2".into(),
+            }],
+        )
+        .unwrap();
+        assert!(rewritten.contains("active_mods[0]: \"m2|Mod 2\""));
+
+        let renamed = rewrite_profile_name(profile, "Cloned Driver").unwrap();
+        assert!(renamed.contains("profile_name: \"Cloned Driver\""));
+        assert!(renamed.contains("profile_name: \"Wrong\""));
+
+        let one_line = r#"SiiNunit { package_version_info : .v158 { package_name: "p158" compatible_versions[]: "1.58.*" } }"#;
+        let vers = parse_versions_sii(one_line);
+        assert_eq!(vers.len(), 1);
+        assert_eq!(vers[0].package_name, "p158");
+
+        let mf = "SiiNunit {\n mod_package : .p {\n dlc_dependencies[]: \"dlc_east\"\n dlc_dependencies[]: \"dlc_north\"\n }\n}\n";
+        let pm = parse_manifest_sii(mf);
+        assert_eq!(pm.dlc_dependencies, vec!["dlc_east", "dlc_north"]);
+    }
+
+    #[test]
     fn version_pattern_matches_respects_segment_boundaries() {
         assert!(version_pattern_matches("*", "1.58.1.4s"));
         assert!(version_pattern_matches("1.*", "1.58.1.4s"));
@@ -570,5 +671,22 @@ mod tests {
         assert!(!version_pattern_matches("1.58.1", "1.58.2"));
         assert!(!version_pattern_matches("2.*", "1.58"));
         assert!(!version_pattern_matches("2.x", "1.58"));
+    }
+
+    #[test]
+    fn rewrite_profile_name_handles_multibyte_unicode_indentation() {
+        let profile = "SiiNunit\n{\nuser_profile : _nameless.1 {\n\u{3000}profile_name: \"Old\"\n\u{3000}active_mods: 0\n}\n}\n";
+        let renamed = rewrite_profile_name(profile, "New Driver").unwrap();
+        assert!(renamed.contains("\u{3000}profile_name: \"New Driver\""));
+
+        let rewritten = rewrite_profile_active_mods(
+            profile,
+            &[ProfileActiveMod {
+                package_id: "mod_1".into(),
+                display_name: "Mod 1".into(),
+            }],
+        )
+        .unwrap();
+        assert!(rewritten.contains("\u{3000}active_mods: 1"));
     }
 }

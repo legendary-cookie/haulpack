@@ -1,6 +1,14 @@
 # HaulPack — Pure-Native ETS2 & ATS Modpack Manager
 
-**HaulPack** is a fast, standalone Windows desktop app (`HaulPack.exe`, ~6.5 MB, pure-native Rust + `eframe`/`egui` — no Electron, no WebView2, no Node.js) inspired by Modrinth and CurseForge for **Euro Truck Simulator 2 (ETS2)** and **American Truck Simulator (ATS)**.
+**HaulPack `v1.3.0`** is a fast, standalone Windows desktop app (`HaulPack.exe`, ~7.6 MB, pure-native Rust + `eframe`/`egui` — no Electron, no WebView2, no Node.js) inspired by Modrinth and CurseForge for **Euro Truck Simulator 2 (ETS2)** and **American Truck Simulator (ATS)**.
+
+## What's New in v1.3.0
+- **Archive Virtual Filesystem Browser & SII Conflict Diff Viewer**: Browse internal files inside `.zip`, unpacked folder, and HashFS v1/v2 `.scs` mods directly in Mod Details, and click **Compare Diff** on any overlapping file in Conflict Diagnostics for inline winner-vs-overridden diffs.
+- **Convoy Dedicated Server (`server_packages.sii`) Export & Full `.haulpack.json` Fingerprints**: 4th Share tab exporting sanitized `server_packages.sii` with 100-mod Convoy cap validation, plus enriched `.haulpack.json` round-tripping full SHA-256 fingerprints (`Convoy Ready`).
+- **Pack-to-Pack Compare & Merge**: Compare any two modpacks (Added / Removed / Order Diffs) and merge missing mods or prepend reusable sub-packs as a top layer.
+- **`config.cfg` Guard & Custom Launch Profiles**: Inspect and atomically fix `g_save_format`, `r_buffer_page_size`, `g_developer`, and `g_console` (with UUID-stamped backups & running-game guard), plus validated custom Steam launch flags.
+- **Profile Cloner, Portable Mode & Linux/Steam Deck Discovery**: Atomically clone local ETS2/ATS profiles (with hex folder creation & `profile_name` rewrite), run in portable mode (`--portable` or adjacent `portable.txt` -> `./haulpack_data/`), plus XDG/Steam Deck paths and manual GitHub Releases update check.
+- **Hardening & Performance**: Full HashFS v2 multi-metadata chain support (correctly handling `0x01` texture entries + checked arithmetic), single-walk directory scanning, `ScsC` `.sii` decryption in Paste Modal **Load File**, direct Win32 `ShellExecuteW` URL launching, bounded PNG/image bomb decoding limits, LIS-based reorder counts, Shift-click / `Alt+Up/Down` / drag auto-scroll load-order controls, and hardened backup pruning containment.
 
 ## Download
 Download the latest portable `HaulPack.exe` (with `.sha256` checksum) from [GitHub Releases](https://github.com/legendary-cookie/haulpack/releases/latest) — no installation required.

@@ -199,7 +199,7 @@ pub fn palette(ctx: &egui::Context) -> Palette {
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    let mut load_font = |key: &str, candidates: &[&str]| -> bool {
+    let mut load_font = |key: &str, candidates: &[String]| -> bool {
         for p in candidates {
             if let Ok(bytes) = fs::read(p) {
                 fonts
@@ -211,51 +211,70 @@ pub fn install_fonts(ctx: &egui::Context) {
         false
     };
 
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let win_font = |name: &str| format!("{windir}\\Fonts\\{name}");
+
     let has_ui = load_font(
         "win_ui",
         &[
-            "C:\\Windows\\Fonts\\segoeui.ttf",
-            "C:\\Windows\\Fonts\\SegUIVar.ttf",
+            win_font("segoeui.ttf"),
+            win_font("SegUIVar.ttf"),
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".to_string(),
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf".to_string(),
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf".to_string(),
         ],
     );
     let has_sb = load_font(
         "win_sb",
         &[
-            "C:\\Windows\\Fonts\\seguisb.ttf",
-            "C:\\Windows\\Fonts\\segoeuib.ttf",
+            win_font("seguisb.ttf"),
+            win_font("segoeuib.ttf"),
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf".to_string(),
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf".to_string(),
+            "/usr/share/fonts/liberation/LiberationSans-Bold.ttf".to_string(),
         ],
     );
     let has_disp = load_font(
         "win_display",
         &[
-            "C:\\Windows\\Fonts\\bahnschrift.ttf",
-            "C:\\Windows\\Fonts\\segoeuib.ttf",
+            win_font("bahnschrift.ttf"),
+            win_font("segoeuib.ttf"),
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf".to_string(),
+            "/usr/share/fonts/liberation/LiberationSans-Bold.ttf".to_string(),
         ],
     );
     let has_mono = load_font(
         "win_mono",
         &[
-            "C:\\Windows\\Fonts\\CascadiaMono.ttf",
-            "C:\\Windows\\Fonts\\consola.ttf",
+            win_font("CascadiaMono.ttf"),
+            win_font("consola.ttf"),
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf".to_string(),
+            "/usr/share/fonts/liberation/LiberationMono-Regular.ttf".to_string(),
         ],
     );
     let has_mono_b = load_font(
         "win_mono_bold",
         &[
-            "C:\\Windows\\Fonts\\consolab.ttf",
-            "C:\\Windows\\Fonts\\CascadiaMono.ttf",
+            win_font("consolab.ttf"),
+            win_font("CascadiaMono.ttf"),
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf".to_string(),
+            "/usr/share/fonts/liberation/LiberationMono-Bold.ttf".to_string(),
         ],
     );
 
     let mut cjk_names = Vec::new();
     let cjk_candidates = [
-        ("cjk_msyh", "C:\\Windows\\Fonts\\msyh.ttc"),
-        ("cjk_yugoth", "C:\\Windows\\Fonts\\YuGothR.ttc"),
-        ("cjk_malgun", "C:\\Windows\\Fonts\\malgun.ttf"),
-        ("cjk_simsun", "C:\\Windows\\Fonts\\simsun.ttc"),
+        ("cjk_msyh", win_font("msyh.ttc")),
+        ("cjk_yugoth", win_font("YuGothR.ttc")),
+        ("cjk_malgun", win_font("malgun.ttf")),
+        ("cjk_simsun", win_font("simsun.ttc")),
+        (
+            "cjk_noto",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
+        ),
     ];
     for (name, path) in cjk_candidates {
-        if let Ok(bytes) = fs::read(path) {
+        if let Ok(bytes) = fs::read(&path) {
             fonts
                 .font_data
                 .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));

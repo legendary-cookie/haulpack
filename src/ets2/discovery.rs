@@ -31,6 +31,33 @@ pub fn hidden_command(program: &str) -> Command {
     cmd
 }
 
+#[cfg(windows)]
+fn expand_env_vars(input: &str) -> String {
+    let mut out = input.to_string();
+    let mut start = 0;
+    while let Some(open_rel) = out[start..].find('%') {
+        let open = start + open_rel;
+        let Some(close_rel) = out[open + 1..].find('%') else {
+            break;
+        };
+        let close = open + 1 + close_rel;
+        let var_name = &out[open + 1..close];
+        if !var_name.is_empty() {
+            let val = std::env::vars()
+                .find(|(k, _)| k.eq_ignore_ascii_case(var_name))
+                .map(|(_, v)| v);
+            if let Some(v) = val {
+                let v_len = v.len();
+                out.replace_range(open..=close, &v);
+                start = open + v_len;
+                continue;
+            }
+        }
+        start = close + 1;
+    }
+    out
+}
+
 fn query_reg_value(key_path: &str, value_name: &str) -> Option<String> {
     #[cfg(windows)]
     {
@@ -51,14 +78,7 @@ fn query_reg_value(key_path: &str, value_name: &str) -> Option<String> {
                 if let Some(pos) = trimmed.find("REG_") {
                     let after_reg = &trimmed[pos..];
                     if let Some((_, val)) = after_reg.split_once(char::is_whitespace) {
-                        let home = dirs::home_dir()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let expanded = val
-                            .trim()
-                            .replace("%USERPROFILE%", &home)
-                            .replace("%userprofile%", &home);
-                        return Some(expanded);
+                        return Some(expand_env_vars(val.trim()));
                     }
                 }
             }
@@ -103,6 +123,15 @@ fn find_steam_install_dirs() -> Vec<PathBuf> {
     if let Some(reg_steam) = query_reg_value("HKCU\\Software\\Valve\\Steam", "SteamPath") {
         candidates.push(PathBuf::from(reg_steam.replace('/', "\\")));
     }
+    if let Some(reg_hklm) =
+        query_reg_value("HKLM\\SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath")
+    {
+        let pb = PathBuf::from(reg_hklm.replace('/', "\\"));
+        if !candidates.contains(&pb) {
+            candidates.push(pb);
+        }
+    }
+    #[cfg(windows)]
     for p in [
         "C:\\Program Files (x86)\\Steam",
         "C:\\Program Files\\Steam",
@@ -112,6 +141,15 @@ fn find_steam_install_dirs() -> Vec<PathBuf> {
         let pb = PathBuf::from(p);
         if !candidates.contains(&pb) {
             candidates.push(pb);
+        }
+    }
+    #[cfg(not(windows))]
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".local/share/Steam", ".steam/steam", ".steam/root"] {
+            let pb = home.join(rel);
+            if !candidates.contains(&pb) {
+                candidates.push(pb);
+            }
         }
     }
     candidates.into_iter().filter(|p| p.exists()).collect()
@@ -124,7 +162,9 @@ fn parse_library_folders_vdf(vdf_path: &Path) -> Vec<PathBuf> {
     let mut libs = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("\"path\"") {
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("\"path\"") {
+            let rest = &trimmed["\"path\"".len()..];
             let val = rest.trim().trim_matches('"').replace("\\\\", "\\");
             let pb = PathBuf::from(val);
             if pb.exists() {
@@ -229,6 +269,7 @@ pub fn discover_ets2_paths(settings: &AppSettings) -> DiscoveredPaths {
     if let Some(home) = dirs::home_dir() {
         docs_candidates.push(home.join("Documents").join(folder_name));
         docs_candidates.push(home.join("OneDrive").join("Documents").join(folder_name));
+        docs_candidates.push(home.join(".local").join("share").join(folder_name));
     }
 
     let legacy_docs = if game == GameId::Ets2 {

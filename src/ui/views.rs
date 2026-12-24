@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 
-use crate::ets2::engine::open_external_url;
+use crate::ets2::engine::{open_external_url, UpdateCheckResult};
+use crate::ets2::game_config::GameConfigValues;
 use crate::types::{
     AppSettings, BackupEntry, CrashLogReport, ModInfo, ModSource, ProfileInfo, SystemStatus,
 };
@@ -30,6 +31,8 @@ pub struct LibraryState {
 #[derive(Default)]
 pub struct ProfilesState {
     pub confirm_restore_id: Option<String>,
+    pub clone_target_id: Option<String>,
+    pub clone_name_draft: String,
 }
 
 #[derive(Default)]
@@ -40,6 +43,9 @@ pub struct SettingsDraft {
     pub local_mod_dir: String,
     pub steam_workshop_dir: String,
     pub steam_userdata_dir: String,
+    pub launch_args: String,
+    pub checking_updates: bool,
+    pub update_result: Option<Result<UpdateCheckResult, String>>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +72,14 @@ pub enum ViewAction {
     RemoveModFromActivePack(String),
     InspectMod(String),
     ImportProfile(String),
+    CloneProfile {
+        profile_id: String,
+        new_name: String,
+    },
     RestoreBackup(String),
     SaveSettings(AppSettings),
+    ApplyRecommendedConfig,
+    CheckForUpdates,
     ToggleTheme(bool),
     RefreshCrashLog,
     DisableSuspectMod(String),
@@ -475,16 +487,47 @@ pub fn render_profiles_view(
                                 .as_deref()
                                 .unwrap_or("Restore a backup below to recover this profile.");
                             ui.label(RichText::new(hint).size(11.5).color(p.text_muted));
-                        } else if icon_action_button(
-                            ui,
-                            Icon::Download,
-                            "Import Load Order as Modpack",
-                            ActionVariant::Primary,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            action = Some(ViewAction::ImportProfile(prof.id.clone()));
+                        } else if state.clone_target_id.as_deref() == Some(prof.id.as_str()) {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.clone_name_draft)
+                                        .hint_text("New profile name")
+                                        .desired_width(180.0),
+                                );
+                                if ui.add(primary_button(ui.ctx(), "Confirm")).clicked() {
+                                    let new_name = state.clone_name_draft.trim().to_string();
+                                    if !new_name.is_empty() {
+                                        action = Some(ViewAction::CloneProfile {
+                                            profile_id: prof.id.clone(),
+                                            new_name,
+                                        });
+                                        state.clone_target_id = None;
+                                    }
+                                }
+                                if ui.add(secondary_button(ui.ctx(), "Cancel")).clicked() {
+                                    state.clone_target_id = None;
+                                }
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                if icon_action_button(
+                                    ui,
+                                    Icon::Download,
+                                    "Import Load Order as Modpack",
+                                    ActionVariant::Primary,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    action = Some(ViewAction::ImportProfile(prof.id.clone()));
+                                }
+                                if prof.storage_type == "local"
+                                    && ui.add(secondary_button(ui.ctx(), "Clone")).clicked()
+                                {
+                                    state.clone_target_id = Some(prof.id.clone());
+                                    state.clone_name_draft = format!("{} Copy", prof.profile_name);
+                                }
+                            });
                         }
                     });
                 }
@@ -592,6 +635,7 @@ pub fn render_settings_view(
     draft: &mut SettingsDraft,
     current_settings: &AppSettings,
     status: &SystemStatus,
+    game_cfg: &GameConfigValues,
 ) -> Option<ViewAction> {
     let p = palette(ui.ctx());
     if !draft.loaded {
@@ -637,6 +681,10 @@ pub fn render_settings_view(
             .steam_userdata_dir
             .clone()
             .unwrap_or_default();
+        draft.launch_args = match current_settings.active_game {
+            crate::types::GameId::Ets2 => current_settings.ets2_launch_args.clone(),
+            crate::types::GameId::Ats => current_settings.ats_launch_args.clone(),
+        };
         draft.loaded = true;
     }
 
@@ -778,7 +826,196 @@ pub fn render_settings_view(
                         crate::types::GameId::Ats => next_settings.ats_paths = ov,
                     }
                     next_settings.steam_userdata_dir = opt(&draft.steam_userdata_dir);
+                    match current_settings.active_game {
+                        crate::types::GameId::Ets2 => {
+                            next_settings.ets2_launch_args = draft.launch_args.trim().to_string();
+                        }
+                        crate::types::GameId::Ats => {
+                            next_settings.ats_launch_args = draft.launch_args.trim().to_string();
+                        }
+                    }
                     action = Some(ViewAction::SaveSettings(next_settings));
+                }
+            });
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // Game Config & Launch Card
+    card_frame(ui.ctx()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(p.semibold("Game Config & Launch", 14.0, p.text_primary));
+            if game_cfg.exists && !game_cfg.needs_recommended() {
+                pill_badge(
+                    ui,
+                    "Recommended",
+                    p.emerald,
+                    p.emerald_dim,
+                    p.emerald_border,
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if game_cfg.exists
+                    && game_cfg.needs_recommended()
+                    && ui
+                        .add(primary_button(ui.ctx(), "Apply Recommended Settings"))
+                        .clicked()
+                {
+                    action = Some(ViewAction::ApplyRecommendedConfig);
+                }
+            });
+        });
+        if game_cfg.exists {
+            ui.horizontal_wrapped(|ui| {
+                let sf = game_cfg.g_save_format.as_deref().unwrap_or("unset");
+                if game_cfg.has_save_format_warning() {
+                    pill_badge(
+                        ui,
+                        &format!("g_save_format={sf} (binary BSII!)"),
+                        p.crimson,
+                        p.crimson_dim,
+                        p.crimson_border,
+                    );
+                } else {
+                    quiet_badge(ui, &format!("g_save_format={sf}"));
+                }
+                let buf = game_cfg
+                    .r_buffer_page_size
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unset".into());
+                if game_cfg.has_buffer_warning() {
+                    pill_badge(
+                        ui,
+                        &format!("r_buffer_page_size={buf} (<30, ProMods risk)"),
+                        p.accent,
+                        p.accent_dim,
+                        p.accent_border,
+                    );
+                } else {
+                    quiet_badge(ui, &format!("r_buffer_page_size={buf}"));
+                }
+                quiet_badge(
+                    ui,
+                    &format!(
+                        "g_developer={}",
+                        game_cfg.g_developer.as_deref().unwrap_or("unset")
+                    ),
+                );
+                quiet_badge(
+                    ui,
+                    &format!(
+                        "g_console={}",
+                        game_cfg.g_console.as_deref().unwrap_or("unset")
+                    ),
+                );
+            });
+        } else {
+            ui.label(
+                RichText::new("config.cfg not found in the detected documents folder.")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+        }
+        ui.add_space(6.0);
+        ui.label(p.semibold(
+            format!("{game_short} Custom Launch Arguments"),
+            12.0,
+            p.text_secondary,
+        ));
+        ui.horizontal(|ui| {
+            let avail = (ui.available_width() - 120.0).max(240.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.launch_args)
+                    .hint_text("-nointro -mm_pool_size 8192")
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(avail),
+            );
+            if ui.add(secondary_button(ui.ctx(), "Save Args")).clicked() {
+                match crate::ets2::game_config::validate_launch_args(&draft.launch_args) {
+                    Ok(_) => {
+                        let mut next_settings = current_settings.clone();
+                        match current_settings.active_game {
+                            crate::types::GameId::Ets2 => {
+                                next_settings.ets2_launch_args =
+                                    draft.launch_args.trim().to_string();
+                            }
+                            crate::types::GameId::Ats => {
+                                next_settings.ats_launch_args =
+                                    draft.launch_args.trim().to_string();
+                            }
+                        }
+                        action = Some(ViewAction::SaveSettings(next_settings));
+                    }
+                    Err(e) => action = Some(ViewAction::Notify(e, true)),
+                }
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // Updates Card
+    card_frame(ui.ctx()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(p.semibold(
+                    format!("HaulPack v{}", env!("CARGO_PKG_VERSION")),
+                    14.0,
+                    p.text_primary,
+                ));
+                match &draft.update_result {
+                    None => {
+                        ui.label(
+                            RichText::new("Check GitHub Releases for newer versions.")
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    }
+                    Some(Ok(res)) if res.update_available => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Update available: v{} (current v{})",
+                                res.latest_version, res.current_version
+                            ))
+                            .size(11.5)
+                            .color(p.emerald),
+                        );
+                    }
+                    Some(Ok(res)) => {
+                        ui.label(
+                            RichText::new(format!("Up to date (latest v{})", res.latest_version))
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e).size(11.5).color(p.crimson));
+                    }
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lbl = if draft.checking_updates {
+                    "Checking..."
+                } else {
+                    "Check for Updates"
+                };
+                if ui
+                    .add_enabled(!draft.checking_updates, secondary_button(ui.ctx(), lbl))
+                    .clicked()
+                {
+                    action = Some(ViewAction::CheckForUpdates);
+                }
+                if let Some(Ok(res)) = &draft.update_result {
+                    if res.update_available
+                        && ui.add(emerald_button(ui.ctx(), "Open Release")).clicked()
+                    {
+                        if let Err(e) = open_external_url(&res.release_url) {
+                            action = Some(ViewAction::Notify(e, true));
+                        }
+                    }
                 }
             });
         });
@@ -848,11 +1085,25 @@ pub fn render_crash_log_view(
                         s.display_name, s.error_count, s.warning_count
                     ));
                 }
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if cb.set_text(lines.join("\n")).is_ok() {
+                match arboard::Clipboard::new() {
+                    Ok(mut cb) => match cb.set_text(lines.join("\n")) {
+                        Ok(()) => {
+                            action = Some(ViewAction::Notify(
+                                "Copied crash summary to clipboard".into(),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            action = Some(ViewAction::Notify(
+                                format!("Clipboard copy failed: {e}"),
+                                true,
+                            ));
+                        }
+                    },
+                    Err(e) => {
                         action = Some(ViewAction::Notify(
-                            "Copied crash summary to clipboard".into(),
-                            false,
+                            format!("Clipboard unavailable: {e}"),
+                            true,
                         ));
                     }
                 }

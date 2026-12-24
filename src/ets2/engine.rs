@@ -20,14 +20,22 @@ use crate::ets2::downloads::{
     check_duplicate_destinations, commit_staged_files, install_download_candidate,
     DownloadCandidate,
 };
+use crate::ets2::game_config::validate_launch_args;
 use crate::ets2::hashfs::{
     compute_full_dir_fingerprint, compute_full_file_fingerprint, load_sha256_cache,
-    save_sha256_cache, CachedSha256,
+    save_sha256_cache, CachedSha256, HashFsArchive,
 };
-use crate::ets2::mod_scanner::{dir_stats, get_mod_icon_bytes, scan_all_mods, CachedMod};
-use crate::ets2::share_codec::{export_readable_text, export_share_code, parse_shared_load_order};
+use crate::ets2::mod_scanner::{
+    dir_stats, get_mod_icon_bytes, safe_resolve_under, scan_all_mods, CachedMod,
+};
+use crate::ets2::share_codec::{
+    export_convoy_server_packages, export_readable_text, export_share_code, export_share_json,
+    parse_shared_load_order,
+};
 use crate::ets2::sii_crypto::decrypt_sii_bytes;
-use crate::ets2::sii_parser::{rewrite_profile_active_mods, version_pattern_matches};
+use crate::ets2::sii_parser::{
+    rewrite_profile_active_mods, rewrite_profile_name, version_pattern_matches,
+};
 use crate::ets2::steam_api::{load_cache, now_unix_secs, save_cache, WorkshopMeta};
 use crate::store::PackStore;
 use crate::types::{
@@ -554,15 +562,8 @@ impl Engine {
             .filter(|id| current_set.contains(id))
             .collect();
 
-        let mut reordered_count = 0usize;
-        let mut unchanged_count = 0usize;
-        for (a, b) in shared_before.iter().zip(shared_after.iter()) {
-            if a != b {
-                reordered_count += 1;
-            } else {
-                unchanged_count += 1;
-            }
-        }
+        let reordered_count = compute_lis_reordered_count(&shared_before, &shared_after);
+        let unchanged_count = shared_before.len().saturating_sub(reordered_count);
 
         Ok(ApplyDiffResult {
             profile_id: profile.id,
@@ -741,12 +742,136 @@ impl Engine {
         if effective_pack.game_version.is_none() {
             effective_pack.game_version = self.paths.ets2_version.clone();
         }
+        let (server_packages_sii, server_packages_summary) =
+            export_convoy_server_packages(&effective_pack, &self.mods_by_id);
         Ok(ShareExportResult {
             share_code: export_share_code(&effective_pack, &self.mods_by_id)?,
             text_list: export_readable_text(&effective_pack, &self.mods_by_id, false),
             text_list_with_links: export_readable_text(&effective_pack, &self.mods_by_id, true),
-            json: serde_json::to_string_pretty(&effective_pack).map_err(|e| e.to_string())?,
+            json: export_share_json(&effective_pack, &self.mods_by_id)?,
+            server_packages_sii,
+            server_packages_summary,
         })
+    }
+
+    pub fn list_mod_files(&self, package_id: &str) -> &[String] {
+        self.internal_paths_by_pkg
+            .get(package_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn read_mod_file_text(
+        &self,
+        package_id: &str,
+        internal_path: &str,
+    ) -> Result<String, String> {
+        use std::io::Read as _;
+        const MAX_BYTES: usize = 512 * 1024;
+        let mod_info = self
+            .mods_by_id
+            .get(package_id)
+            .ok_or_else(|| "Mod not found in scanned library.".to_string())?;
+        let cleaned = internal_path.replace('\\', "/");
+        let cleaned = cleaned.trim_start_matches('/');
+        if cleaned.is_empty() || cleaned.contains("..") {
+            return Err("Invalid internal file path.".into());
+        }
+        let bytes = match mod_info.archive_type {
+            crate::types::ArchiveType::Directory => {
+                let abs = safe_resolve_under(Path::new(&mod_info.file_path), cleaned)
+                    .ok_or_else(|| "Path escapes mod directory.".to_string())?;
+                let f = File::open(&abs).map_err(|e| e.to_string())?;
+                let mut buf = Vec::new();
+                f.take(MAX_BYTES as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| e.to_string())?;
+                buf
+            }
+            crate::types::ArchiveType::Zip => {
+                let file = File::open(&mod_info.file_path).map_err(|e| e.to_string())?;
+                let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+                let mut found_idx = None;
+                for i in 0..archive.len() {
+                    if let Ok(entry) = archive.by_index_raw(i) {
+                        if let Ok(n) = entry.name() {
+                            if n.replace('\\', "/").eq_ignore_ascii_case(cleaned) {
+                                found_idx = Some(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let idx = found_idx.ok_or_else(|| format!("File not found in ZIP: {cleaned}"))?;
+                let entry = archive.by_index(idx).map_err(|e| e.to_string())?;
+                let mut buf = Vec::new();
+                entry
+                    .take(MAX_BYTES as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| e.to_string())?;
+                buf
+            }
+            crate::types::ArchiveType::Hashfs => {
+                let mut arc = HashFsArchive::open(Path::new(&mod_info.file_path))?;
+                arc.read_file_bytes(cleaned, MAX_BYTES)
+                    .ok_or_else(|| format!("File not found or unreadable in HashFS: {cleaned}"))?
+            }
+        };
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub fn clone_profile(&self, profile_id: &str, new_name: &str) -> Result<ProfileInfo, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("New profile name cannot be empty.".into());
+        }
+        let source = self
+            .profiles()
+            .into_iter()
+            .find(|p| profile_id_matches(&p.id, profile_id, self.paths.active_game))
+            .ok_or_else(|| "Profile not found.".to_string())?;
+        if source.storage_type != "local" {
+            return Err("Only local profiles can be cloned safely.".into());
+        }
+        let src_sii = Path::new(&source.profile_sii_path);
+        let src_dir = src_sii
+            .parent()
+            .ok_or_else(|| "Invalid source profile path.".to_string())?;
+        let profiles_root = src_dir
+            .parent()
+            .ok_or_else(|| "Invalid profiles directory.".to_string())?;
+        let new_hex = hex_encode_lower(trimmed.as_bytes());
+        let dest_dir = profiles_root.join(&new_hex);
+        let raw_sii = fs::read(src_sii).map_err(|e| e.to_string())?;
+        let dec = decrypt_sii_bytes(&raw_sii)?;
+        let renamed_sii = rewrite_profile_name(&dec.text, trimmed)?;
+
+        fs::create_dir_all(profiles_root).map_err(|e| e.to_string())?;
+        match fs::create_dir(&dest_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!(
+                    "A profile folder for \"{trimmed}\" already exists."
+                ));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+        let created_dst = true;
+
+        let copy_res = copy_dir_contents(src_dir, &dest_dir).and_then(|()| {
+            write_bytes_atomic(&dest_dir.join("profile.sii"), renamed_sii.as_bytes())
+        });
+        if let Err(err) = copy_res {
+            if created_dst {
+                let _ = fs::remove_dir_all(&dest_dir);
+            }
+            return Err(err);
+        }
+
+        self.profiles()
+            .into_iter()
+            .find(|p| p.hex_name.eq_ignore_ascii_case(&new_hex))
+            .ok_or_else(|| "Cloned profile created, but could not reload it.".into())
     }
 
     pub fn parse_share(&self, input: &str) -> Result<ShareImportPreview, String> {
@@ -952,30 +1077,273 @@ impl Engine {
     }
 
     pub fn launch_ets2(&self) -> Result<(), String> {
-        let url = format!(
-            "steam://rungameid/{}",
-            self.paths.active_game.steam_app_id()
-        );
+        let settings = self.store.get_settings();
+        let raw_args = match self.paths.active_game {
+            GameId::Ets2 => &settings.ets2_launch_args,
+            GameId::Ats => &settings.ats_launch_args,
+        };
+        let args = validate_launch_args(raw_args)?;
+        let app_id = self.paths.active_game.steam_app_id();
+        let url = if args.is_empty() {
+            format!("steam://rungameid/{app_id}")
+        } else {
+            let joined = args.join("%20");
+            format!("steam://rungameid/{app_id}//{joined}")
+        };
         open_external_url(&url)
     }
 }
 
-pub fn open_external_url(url: &str) -> Result<(), String> {
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let src_path = entry.path();
+        let meta = match fs::symlink_metadata(&src_path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if meta.file_type().is_dir() {
+            fs::create_dir(&target).map_err(|e| e.to_string())?;
+            copy_dir_contents(&src_path, &target)?;
+        } else if meta.file_type().is_file() {
+            fs::copy(&src_path, target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Computes how many items must move to transform `before` order into `after` order
+/// using Longest Increasing Subsequence (LIS).
+pub fn compute_lis_reordered_count(before: &[&str], after: &[&str]) -> usize {
+    if before.len() <= 1 || before.len() != after.len() {
+        return 0;
+    }
+    let pos_after: HashMap<&str, usize> =
+        after.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let seq: Vec<usize> = before
+        .iter()
+        .filter_map(|id| pos_after.get(id).copied())
+        .collect();
+    if seq.is_empty() {
+        return 0;
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    for x in seq {
+        match tails.binary_search(&x) {
+            Ok(_) => {}
+            Err(idx) => {
+                if idx == tails.len() {
+                    tails.push(x);
+                } else {
+                    tails[idx] = x;
+                }
+            }
+        }
+    }
+    before.len().saturating_sub(tails.len())
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+}
+
+fn parse_semver(v: &str) -> (u64, u64, u64) {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.').map(|s| {
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().unwrap_or(0)
+    });
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout_read(std::time::Duration::from_secs(5))
+        .build();
+    let resp = agent
+        .get("https://api.github.com/repos/legendary-cookie/haulpack/releases/latest")
+        .set(
+            "User-Agent",
+            concat!("HaulPack/", env!("CARGO_PKG_VERSION")),
+        )
+        .call()
+        .map_err(|e| format!("Update check failed: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("Failed to read update response: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid update response JSON: {e}"))?;
+    let latest_version = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let release_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/legendary-cookie/haulpack/releases")
+        .to_string();
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let update_available = parse_semver(&latest_version) > parse_semver(&current_version);
+    Ok(UpdateCheckResult {
+        current_version,
+        latest_version,
+        update_available,
+        release_url,
+    })
+}
+
+fn validate_external_url(url: &str) -> Result<(), String> {
+    if url.is_empty()
+        || url.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '\\' | '&' | '|' | '^' | '<' | '>' | ';' | '`' | '$'
+                )
+        })
+    {
+        return Err("Blocked external URL: contains disallowed characters.".into());
+    }
+
     let is_valid_workshop = url
         .strip_prefix("https://steamcommunity.com/sharedfiles/filedetails/?id=")
         .map(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
         .unwrap_or(false);
-    if !is_valid_workshop && url != "steam://rungameid/227300" && url != "steam://rungameid/270880"
+
+    let is_valid_launch = if url == "steam://rungameid/227300" || url == "steam://rungameid/270880"
     {
+        true
+    } else if let Some(rest) = url
+        .strip_prefix("steam://rungameid/227300//")
+        .or_else(|| url.strip_prefix("steam://rungameid/270880//"))
+    {
+        !rest.is_empty()
+            && rest.split("%20").all(|tok| {
+                !tok.is_empty() && !tok.contains('%') && validate_launch_args(tok).is_ok()
+            })
+    } else {
+        false
+    };
+
+    let is_valid_release = if url == "https://github.com/legendary-cookie/haulpack/releases" {
+        true
+    } else if let Some(rest) =
+        url.strip_prefix("https://github.com/legendary-cookie/haulpack/releases/")
+    {
+        !rest.is_empty()
+            && !rest.contains("..")
+            && !rest.contains('%')
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    } else {
+        false
+    };
+
+    if !is_valid_workshop && !is_valid_launch && !is_valid_release {
         return Err(
-            "Blocked external URL: only Steam Workshop item IDs or ETS2/ATS launch URLs are allowed."
+            "Blocked external URL: only Steam Workshop item IDs, HaulPack releases, or ETS2/ATS launch URLs are allowed."
                 .into(),
         );
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn shell_execute_open(url: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let op_wide: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let url_wide: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op_wide.as_ptr(),
+            url_wide.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc <= 32 {
+        Err(format!("Failed to open URL (ShellExecuteW code {rc})."))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    validate_external_url(url)?;
     #[cfg(windows)]
     {
-        hidden_command("cmd")
-            .args(["/c", "start", "", url])
+        shell_execute_open(url)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -1330,5 +1698,160 @@ mod tests {
             .content_fingerprint
             .clone();
         assert_ne!(fp_before, fp_after);
+    }
+
+    #[test]
+    fn lis_reordered_count_reports_single_move_not_entire_list() {
+        let before: Vec<&str> = vec!["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        let mut after = before.clone();
+        let moved = after.remove(9);
+        after.insert(0, moved);
+        assert_eq!(compute_lis_reordered_count(&before, &after), 1);
+    }
+
+    #[test]
+    fn clones_local_profile_and_reads_mod_files_across_dir_and_zip() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let prof_dir = docs.join("profiles").join("4d61696e"); // "Main"
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&prof_dir).unwrap();
+        fs::write(
+            prof_dir.join("profile.sii"),
+            "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Main\"\n active_mods: 0\n}\n}\n",
+        )
+        .unwrap();
+
+        let dir_mod = mod_dir.join("dir_mod");
+        fs::create_dir_all(dir_mod.join("def")).unwrap();
+        fs::write(dir_mod.join("def").join("hello.sii"), "dir_content").unwrap();
+
+        {
+            let f = fs::File::create(mod_dir.join("zip_mod.zip")).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("def/hello.sii", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"zip_content").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: None,
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            scan_warnings,
+        };
+
+        assert_eq!(
+            engine
+                .read_mod_file_text("dir_mod", "def/hello.sii")
+                .unwrap(),
+            "dir_content"
+        );
+        assert_eq!(
+            engine
+                .read_mod_file_text("zip_mod", "def/hello.sii")
+                .unwrap(),
+            "zip_content"
+        );
+        assert!(engine
+            .list_mod_files("dir_mod")
+            .contains(&"def/hello.sii".to_string()));
+        assert!(engine
+            .read_mod_file_text("dir_mod", "../escape.txt")
+            .is_err());
+
+        let cloned = engine
+            .clone_profile("ets2:local:4d61696e", "Convoy Copy")
+            .unwrap();
+        assert_eq!(cloned.profile_name, "Convoy Copy");
+        let local_profiles: Vec<_> = engine
+            .profiles()
+            .into_iter()
+            .filter(|p| p.storage_type == "local")
+            .collect();
+        assert_eq!(local_profiles.len(), 2);
+        assert!(local_profiles.iter().any(|p| p.profile_name == "Main"));
+        assert!(local_profiles
+            .iter()
+            .any(|p| p.profile_name == "Convoy Copy"));
+
+        // Attempting to clone over an existing destination must fail WITHOUT deleting or modifying it
+        let sentinel_dir = docs
+            .join("profiles")
+            .join(hex_encode_lower(b"Existing Profile"));
+        fs::create_dir_all(&sentinel_dir).unwrap();
+        let sentinel_sii = sentinel_dir.join("profile.sii");
+        let sentinel_content = "SiiNunit\n{\nuser_profile : _nameless.9 {\n profile_name: \"Existing Profile\"\n active_mods: 0\n}\n}\n";
+        fs::write(&sentinel_sii, sentinel_content).unwrap();
+
+        let err = engine
+            .clone_profile("ets2:local:4d61696e", "Existing Profile")
+            .unwrap_err();
+        assert!(err.contains("already exists"));
+        assert!(sentinel_dir.is_dir());
+        assert_eq!(fs::read_to_string(&sentinel_sii).unwrap(), sentinel_content);
+    }
+
+    #[test]
+    fn validate_external_url_rejects_shell_metacharacters() {
+        assert!(
+            validate_external_url("https://github.com/legendary-cookie/haulpack/releases").is_ok()
+        );
+        assert!(validate_external_url(
+            "https://github.com/legendary-cookie/haulpack/releases/tag/v1.3.0"
+        )
+        .is_ok());
+        assert!(validate_external_url(
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=123456"
+        )
+        .is_ok());
+        assert!(validate_external_url("steam://rungameid/227300").is_ok());
+        assert!(validate_external_url("steam://rungameid/227300//-nointro%20-homedir").is_ok());
+
+        for bad in [
+            "https://github.com/legendary-cookie/haulpack/releases/tag/v1.0&calc.exe",
+            "https://github.com/legendary-cookie/haulpack/releases/tag/v1.0|whoami",
+            "https://github.com/legendary-cookie/haulpack/releases/tag/v1.0;id",
+            "https://github.com/legendary-cookie/haulpack/releases/tag/v1.0^x",
+            "https://github.com/legendary-cookie/haulpack/releases/tag/v1.0%0d%0a",
+            "https://github.com/legendary-cookie/haulpack/releases/tag/v1.0$(evil)",
+            "https://github.com/legendary-cookie/haulpack/releases/tag/v1.0`id`",
+            "https://github.com/legendary-cookie/haulpack/releases/tag/v1.0?a=b",
+            "https://github.com/legendary-cookie/haulpack/releases/../secret",
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=123&x=1",
+            "steam://rungameid/227300//-nointro%20$(calc)",
+        ] {
+            assert!(
+                validate_external_url(bad).is_err(),
+                "Expected URL to be rejected: {bad}"
+            );
+        }
     }
 }

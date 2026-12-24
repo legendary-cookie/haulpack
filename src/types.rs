@@ -88,6 +88,8 @@ pub struct ModInfo {
     pub workshop_updated_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dlc_dependencies: Vec<String>,
 }
 
 impl ModInfo {
@@ -313,6 +315,10 @@ pub struct AppSettings {
     pub steam_workshop_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steam_userdata_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ets2_launch_args: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ats_launch_args: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +358,10 @@ pub struct ShareExportResult {
     pub text_list: String,
     pub text_list_with_links: String,
     pub json: String,
+    #[serde(default)]
+    pub server_packages_sii: String,
+    #[serde(default)]
+    pub server_packages_summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

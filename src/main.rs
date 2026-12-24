@@ -23,6 +23,8 @@ fn focus_existing_instance() {
         fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
         fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd_show: i32) -> i32;
         fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+        fn GetCurrentProcessId() -> u32;
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
         fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, lpdw_process_id: *mut u32) -> u32;
         fn OpenProcess(
             desired_access: u32,
@@ -41,26 +43,30 @@ fn focus_existing_instance() {
     const SW_RESTORE: i32 = 9;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
-    unsafe fn is_haulpack_process(hwnd: *mut std::ffi::c_void) -> bool {
+    unsafe fn is_haulpack_process(hwnd: *mut std::ffi::c_void) -> Option<u32> {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
-            return false;
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return None;
         }
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return false;
+            return None;
         }
         let mut path_buf = [0u16; 1024];
         let mut size = path_buf.len() as u32;
         let ok = QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut size);
         CloseHandle(handle);
         if ok == 0 || size == 0 {
-            return false;
+            return None;
         }
         let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
         let file_name = full_path.rsplit(['\\', '/']).next().unwrap_or(&full_path);
-        file_name.eq_ignore_ascii_case("haulpack.exe")
+        if file_name.eq_ignore_ascii_case("haulpack.exe") {
+            Some(pid)
+        } else {
+            None
+        }
     }
 
     unsafe extern "system" fn enum_proc(hwnd: *mut std::ffi::c_void, _lparam: isize) -> i32 {
@@ -71,10 +77,13 @@ fn focus_existing_instance() {
         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title.starts_with("HaulPack") && is_haulpack_process(hwnd) {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
-                return 0;
+            if title.starts_with("HaulPack") {
+                if let Some(pid) = is_haulpack_process(hwnd) {
+                    AllowSetForegroundWindow(pid);
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                    return 0;
+                }
             }
         }
         1

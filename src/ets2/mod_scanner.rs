@@ -53,52 +53,24 @@ pub fn safe_resolve_under(root_dir: &Path, rel_path: &str) -> Option<PathBuf> {
     Some(resolved)
 }
 
-fn walk_dir_relative(root_dir: &Path, max_files: usize) -> (Vec<String>, bool) {
-    let mut results = Vec::new();
-    let mut truncated = false;
-    let mut stack = vec![String::new()];
-    while let Some(rel) = stack.pop() {
-        if results.len() >= max_files {
-            truncated = true;
-            break;
-        }
-        let abs = if rel.is_empty() {
-            root_dir.to_path_buf()
-        } else {
-            root_dir.join(&rel)
-        };
-        let Ok(entries) = fs::read_dir(&abs) else {
-            continue;
-        };
-        for ent in entries.flatten() {
-            let name = ent.file_name().to_string_lossy().into_owned();
-            let child_rel = if rel.is_empty() {
-                name
-            } else {
-                format!("{rel}/{name}")
-            };
-            if let Ok(ft) = ent.file_type() {
-                if ft.is_dir() {
-                    stack.push(child_rel);
-                } else if ft.is_file() {
-                    results.push(child_rel);
-                    if results.len() >= max_files {
-                        truncated = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    (results, truncated)
+pub struct DirScanResult {
+    pub mtime_secs: u64,
+    pub total_bytes: u64,
+    pub file_count: u64,
+    pub paths_hash: u64,
+    pub modified_at: String,
+    pub internal_paths: Vec<String>,
+    pub paths_truncated: bool,
 }
 
-pub fn dir_stats(dir_path: &Path) -> (u64, u64, u64, u64, String) {
+pub fn scan_dir_once(dir_path: &Path, max_files: usize) -> DirScanResult {
     let mut max_mtime = 0u64;
     let mut total_bytes = 0u64;
     let mut file_count = 0u64;
     let mut latest_time = None;
     let mut rel_paths: Vec<String> = Vec::new();
+    let mut internal_paths: Vec<String> = Vec::new();
+    let mut paths_truncated = false;
     let mut stack = vec![String::new()];
 
     while let Some(rel) = stack.pop() {
@@ -125,6 +97,11 @@ pub fn dir_stats(dir_path: &Path) -> (u64, u64, u64, u64, String) {
                 stack.push(child_rel);
             } else if ft.is_file() {
                 file_count += 1;
+                if internal_paths.len() < max_files {
+                    internal_paths.push(child_rel.clone());
+                } else {
+                    paths_truncated = true;
+                }
                 rel_paths.push(child_rel);
                 if let Ok(meta) = fs::metadata(&path) {
                     total_bytes = total_bytes.saturating_add(meta.len());
@@ -151,15 +128,40 @@ pub fn dir_stats(dir_path: &Path) -> (u64, u64, u64, u64, String) {
     }
     let paths_hash = cityhash64(&buf);
 
-    if max_mtime == 0 {
+    let (mtime_secs, fallback_bytes, modified_at) = if max_mtime == 0 {
         let (m, s, fmt) = file_mtime_and_size(dir_path);
-        return (m, s, file_count, paths_hash, fmt);
-    }
+        (m, s, fmt)
+    } else {
+        let modified_at = latest_time
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+            .unwrap_or_default();
+        (max_mtime, total_bytes, modified_at)
+    };
 
-    let modified_at = latest_time
-        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
-        .unwrap_or_default();
-    (max_mtime, total_bytes, file_count, paths_hash, modified_at)
+    DirScanResult {
+        mtime_secs,
+        total_bytes: if max_mtime == 0 {
+            fallback_bytes
+        } else {
+            total_bytes
+        },
+        file_count,
+        paths_hash,
+        modified_at,
+        internal_paths,
+        paths_truncated,
+    }
+}
+
+pub fn dir_stats(dir_path: &Path) -> (u64, u64, u64, u64, String) {
+    let r = scan_dir_once(dir_path, 0);
+    (
+        r.mtime_secs,
+        r.total_bytes,
+        r.file_count,
+        r.paths_hash,
+        r.modified_at,
+    )
 }
 
 fn read_file_lossy_capped(path: &Path, max_bytes: u64) -> Option<String> {
@@ -332,11 +334,8 @@ fn read_zip_mod(
                 if let Some(ref icon_file) = parsed.icon {
                     let clean = icon_file.replace('\\', "/");
                     let clean = clean.trim_start_matches('/');
-                    if !clean.contains("..") {
-                        icon_rel_path = internal_paths
-                            .iter()
-                            .find(|p| p.eq_ignore_ascii_case(clean))
-                            .cloned();
+                    if !clean.contains("..") && path_to_idx.contains_key(&clean.to_lowercase()) {
+                        icon_rel_path = Some(clean.to_string());
                     }
                 }
             }
@@ -378,6 +377,7 @@ fn read_zip_mod(
         mp_optional: parsed.mp_optional,
         workshop_updated_at: None,
         content_fingerprint: compute_file_fingerprint(file_path),
+        dlc_dependencies: parsed.dlc_dependencies,
     };
 
     CachedMod {
@@ -398,8 +398,17 @@ fn read_directory_mod(
     source: ModSource,
     workshop_id: Option<String>,
     known_titles: &HashMap<String, String>,
+    precomputed: DirScanResult,
 ) -> CachedMod {
-    let (mtime_secs, size_bytes, file_count, paths_hash, modified_at) = dir_stats(dir_path);
+    let DirScanResult {
+        mtime_secs,
+        total_bytes: size_bytes,
+        file_count,
+        paths_hash,
+        modified_at,
+        internal_paths,
+        paths_truncated,
+    } = precomputed;
     let manifest_path = dir_path.join("manifest.sii");
     let manifest_text = read_file_lossy_capped(&manifest_path, 512 * 1024).unwrap_or_default();
     let parsed = if manifest_text.is_empty() {
@@ -426,7 +435,6 @@ fn read_directory_mod(
         }
     }
 
-    let (internal_paths, paths_truncated) = walk_dir_relative(dir_path, MAX_INTERNAL_PATHS);
     let fallback_name = dir_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -463,6 +471,7 @@ fn read_directory_mod(
         mp_optional: parsed.mp_optional,
         workshop_updated_at: None,
         content_fingerprint,
+        dlc_dependencies: parsed.dlc_dependencies,
     };
 
     CachedMod {
@@ -534,13 +543,13 @@ pub fn scan_all_mods(
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let (mtime_secs, size_bytes, file_count, paths_hash, _) = dir_stats(&full_path);
+                    let scan = scan_dir_once(&full_path, MAX_INTERNAL_PATHS);
                     let cached = match cache.get(&key) {
                         Some(c)
-                            if c.mtime_secs == mtime_secs
-                                && c.size_bytes == size_bytes
-                                && c.file_count == file_count
-                                && c.paths_hash == paths_hash =>
+                            if c.mtime_secs == scan.mtime_secs
+                                && c.size_bytes == scan.total_bytes
+                                && c.file_count == scan.file_count
+                                && c.paths_hash == scan.paths_hash =>
                         {
                             c.clone()
                         }
@@ -551,6 +560,7 @@ pub fn scan_all_mods(
                                 ModSource::Local,
                                 None,
                                 known_titles,
+                                scan,
                             );
                             cache.insert(key, c.clone());
                             c
@@ -646,13 +656,29 @@ pub fn scan_all_mods(
                 }
 
                 if target_path.is_none() {
-                    if let Ok(children) = fs::read_dir(&ws_dir) {
+                    if ws_dir.join("manifest.sii").is_file() {
+                        target_path = Some(ws_dir.clone());
+                    } else if let Ok(children) = fs::read_dir(&ws_dir) {
+                        let mut archive_cand: Option<PathBuf> = None;
+                        let mut dir_manifest_cand: Option<PathBuf> = None;
                         for child in children.flatten() {
-                            if child.file_name().to_string_lossy() != "versions.sii" {
-                                target_path = Some(child.path());
-                                break;
+                            let name = child.file_name().to_string_lossy().to_lowercase();
+                            if name == "versions.sii" {
+                                continue;
+                            }
+                            let cp = child.path();
+                            if cp.is_file() && (name.ends_with(".scs") || name.ends_with(".zip")) {
+                                if archive_cand.is_none() {
+                                    archive_cand = Some(cp);
+                                }
+                            } else if cp.is_dir()
+                                && cp.join("manifest.sii").is_file()
+                                && dir_manifest_cand.is_none()
+                            {
+                                dir_manifest_cand = Some(cp);
                             }
                         }
+                        target_path = archive_cand.or(dir_manifest_cand);
                     }
                 }
 
@@ -665,13 +691,13 @@ pub fn scan_all_mods(
 
                 let key = target.to_string_lossy().into_owned();
                 let cached = if target.is_dir() {
-                    let (mtime_secs, size_bytes, file_count, paths_hash, _) = dir_stats(&target);
+                    let scan = scan_dir_once(&target, MAX_INTERNAL_PATHS);
                     match cache.get(&key) {
                         Some(c)
-                            if c.mtime_secs == mtime_secs
-                                && c.size_bytes == size_bytes
-                                && c.file_count == file_count
-                                && c.paths_hash == paths_hash =>
+                            if c.mtime_secs == scan.mtime_secs
+                                && c.size_bytes == scan.total_bytes
+                                && c.file_count == scan.file_count
+                                && c.paths_hash == scan.paths_hash =>
                         {
                             c.clone()
                         }
@@ -682,6 +708,7 @@ pub fn scan_all_mods(
                                 ModSource::Workshop,
                                 Some(workshop_id.clone()),
                                 known_titles,
+                                scan,
                             );
                             cache.insert(key, c.clone());
                             c
@@ -768,4 +795,41 @@ pub fn get_mod_icon_bytes(mod_info: &ModInfo, icon_rel_path: &str) -> Option<Vec
     };
 
     Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workshop_root_manifest_fallback_and_ignores_readme_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let item_dir = ws_root.join("1234567890");
+        fs::create_dir_all(&item_dir).unwrap();
+        fs::write(item_dir.join("preview.jpg"), b"fakejpg").unwrap();
+        fs::write(item_dir.join("readme.txt"), b"hello").unwrap();
+        fs::write(
+            item_dir.join("manifest.sii"),
+            "SiiNunit {\n mod_package : .p {\n display_name: \"Unpacked Root Mod\"\n dlc_dependencies[]: \"dlc_east\"\n }\n}\n",
+        )
+        .unwrap();
+
+        let paths = DiscoveredPaths {
+            active_game: crate::types::GameId::Ets2,
+            ets2_docs_dir: None,
+            local_mod_dir: None,
+            steam_workshop_dir: Some(ws_root),
+            steam_userdata_dir: None,
+            ets2_version: Some("1.58".into()),
+        };
+        let mut cache = HashMap::new();
+        let (mods, internal_paths, _) = scan_all_mods(&paths, &HashMap::new(), &mut cache);
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].display_name, "Unpacked Root Mod");
+        assert_eq!(mods[0].dlc_dependencies, vec!["dlc_east".to_string()]);
+        assert_eq!(mods[0].archive_type, ArchiveType::Directory);
+        let ip = internal_paths.get(&mods[0].package_id).unwrap();
+        assert!(ip.iter().any(|p| p == "manifest.sii"));
+    }
 }

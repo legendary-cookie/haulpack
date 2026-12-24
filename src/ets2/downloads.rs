@@ -13,9 +13,13 @@ use crate::types::ModInfo;
 const MAX_EXTRACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_TOTAL_EXTRACT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+fn strip_date_punct(tok: &str) -> &str {
+    tok.trim_end_matches(['.', ','])
+}
+
 fn is_month_name(tok: &str) -> bool {
     matches!(
-        tok,
+        strip_date_punct(tok),
         "Jan"
             | "Feb"
             | "Mar"
@@ -32,7 +36,7 @@ fn is_month_name(tok: &str) -> bool {
 }
 
 fn is_iso_date(tok: &str) -> bool {
-    let b = tok.as_bytes();
+    let b = strip_date_punct(tok).as_bytes();
     b.len() == 10
         && (b[4] == b'-' || b[4] == b'.' || b[4] == b'/')
         && b[7] == b[4]
@@ -42,7 +46,7 @@ fn is_iso_date(tok: &str) -> bool {
 }
 
 fn is_dmy_date(tok: &str) -> bool {
-    let b = tok.as_bytes();
+    let b = strip_date_punct(tok).as_bytes();
     b.len() == 10
         && (b[2] == b'.' || b[2] == b'/' || b[2] == b'-')
         && b[5] == b[2]
@@ -52,12 +56,49 @@ fn is_dmy_date(tok: &str) -> bool {
 }
 
 fn is_time_or_year(tok: &str) -> bool {
-    let b = tok.as_bytes();
+    let b = strip_date_punct(tok).as_bytes();
     (b.len() == 5
         && b[2] == b':'
         && b[0..2].iter().all(|c| c.is_ascii_digit())
         && b[3..5].iter().all(|c| c.is_ascii_digit()))
         || (b.len() == 4 && b.iter().all(|c| c.is_ascii_digit()))
+}
+
+fn normalize_tar_entry(path: &str) -> String {
+    let s = path.trim().replace('\\', "/");
+    let s = s.strip_prefix("./").unwrap_or(&s);
+    s.to_string()
+}
+
+fn is_mod_zip_file(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return false;
+    };
+    let mut has_manifest = false;
+    let mut has_scs_folder = false;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index_raw(i) {
+            let Ok(raw_name) = entry.name() else {
+                continue;
+            };
+            let ename = raw_name.replace('\\', "/");
+            if ename.contains("..") {
+                continue;
+            }
+            let lower_e = ename.to_lowercase();
+            if SCS_TOP_LEVEL_DIRS.iter().any(|p| lower_e.starts_with(p)) {
+                has_scs_folder = true;
+            }
+            if !ename.ends_with('/') && ename.eq_ignore_ascii_case("manifest.sii") {
+                has_manifest = true;
+                break;
+            }
+        }
+    }
+    has_manifest || has_scs_folder
 }
 
 fn has_glob_meta(path: &str) -> bool {
@@ -173,16 +214,26 @@ pub fn parse_tar_verbose_listing(
             } else if let Some(pos) = (3..tok_spans.len().saturating_sub(2)).find(|&i| {
                 // Locale-independent fallback: <numeric_size> <localized_month> <day> <HH:MM|YYYY> <name>
                 tok_spans[i - 1].2.bytes().all(|b| b.is_ascii_digit())
-                    && !tok_spans[i].2.bytes().all(|b| b.is_ascii_digit())
-                    && tok_spans[i + 1].2.bytes().all(|b| b.is_ascii_digit())
+                    && !strip_date_punct(tok_spans[i].2)
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                    && strip_date_punct(tok_spans[i + 1].2)
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                    && !strip_date_punct(tok_spans[i + 1].2).is_empty()
                     && is_time_or_year(tok_spans[i + 2].2)
             }) {
                 (pos - 1, pos + 3)
             } else if let Some(pos) = (2..tok_spans.len().saturating_sub(2)).find(|&i| {
                 // Locale-independent fallback: <numeric_size> <day> <localized_month> <HH:MM|YYYY> <name>
                 tok_spans[i - 1].2.bytes().all(|b| b.is_ascii_digit())
-                    && tok_spans[i].2.bytes().all(|b| b.is_ascii_digit())
-                    && !tok_spans[i + 1].2.bytes().all(|b| b.is_ascii_digit())
+                    && strip_date_punct(tok_spans[i].2)
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                    && !strip_date_punct(tok_spans[i].2).is_empty()
+                    && !strip_date_punct(tok_spans[i + 1].2)
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
                     && is_time_or_year(tok_spans[i + 2].2)
             }) {
                 (pos - 1, pos + 3)
@@ -190,7 +241,7 @@ pub fn parse_tar_verbose_listing(
                 continue;
             };
 
-        let name = line[tok_spans[name_tok_idx].0..].trim().replace('\\', "/");
+        let name = normalize_tar_entry(&line[tok_spans[name_tok_idx].0..]);
         if name.is_empty()
             || name.contains("..")
             || name.contains(':')
@@ -199,7 +250,8 @@ pub fn parse_tar_verbose_listing(
         {
             continue;
         }
-        if !name.to_lowercase().ends_with(".scs") {
+        let lower_name = name.to_lowercase();
+        if !lower_name.ends_with(".scs") && !lower_name.ends_with(".zip") {
             continue;
         }
         let size = tok_spans[size_tok_idx]
@@ -232,7 +284,7 @@ pub fn validate_tar_entries(
     let validated = parse_tar_verbose_listing(stdout, max_file_bytes, max_total_bytes)?;
     let valid_set: HashMap<String, u64> = validated.into_iter().collect();
     for req in requested_entries {
-        let norm = req.replace('\\', "/");
+        let norm = normalize_tar_entry(req);
         if has_glob_meta(&norm) {
             return Err(format!(
                 "Blocked archive entry containing glob metacharacters: {norm}"
@@ -480,7 +532,7 @@ pub fn scan_downloads_dir(
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let mut inner_scs = Vec::new();
                     for line in stdout.lines() {
-                        let ename = line.trim().replace('\\', "/");
+                        let ename = normalize_tar_entry(line);
                         if ename.is_empty()
                             || ename.contains("..")
                             || ename.contains(':')
@@ -490,7 +542,8 @@ pub fn scan_downloads_dir(
                         {
                             continue;
                         }
-                        if ename.to_lowercase().ends_with(".scs") {
+                        let lower_e = ename.to_lowercase();
+                        if lower_e.ends_with(".scs") || lower_e.ends_with(".zip") {
                             inner_scs.push(ename);
                         }
                     }
@@ -661,14 +714,15 @@ pub fn install_download_candidate(
                     return Err(format!("Failed to extract archive: {}", err.trim()));
                 }
                 let expected_set: std::collections::HashSet<String> =
-                    entries.iter().map(|e| e.replace('\\', "/")).collect();
+                    entries.iter().map(|e| normalize_tar_entry(e)).collect();
                 for (found_rel, is_regular) in collect_extracted_paths(&extract_dir)? {
                     if !is_regular {
                         return Err(format!(
                             "Blocked non-regular file extracted from archive: {found_rel}"
                         ));
                     }
-                    if !expected_set.contains(&found_rel) {
+                    let norm_found = normalize_tar_entry(&found_rel);
+                    if !expected_set.contains(&norm_found) {
                         return Err(format!(
                             "Blocked unexpected extra file extracted from archive: {found_rel}"
                         ));
@@ -677,8 +731,9 @@ pub fn install_download_candidate(
                 let mut total_written: u64 = 0;
                 let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
                 for entry_path in entries {
+                    let norm_entry = normalize_tar_entry(entry_path);
                     let Some(base_name) =
-                        Path::new(entry_path).file_name().and_then(|s| s.to_str())
+                        Path::new(&norm_entry).file_name().and_then(|s| s.to_str())
                     else {
                         continue;
                     };
@@ -690,7 +745,7 @@ pub fn install_download_candidate(
                     {
                         continue;
                     }
-                    let extracted = extract_dir.join(entry_path.replace('/', "\\"));
+                    let extracted = extract_dir.join(norm_entry.replace('/', "\\"));
                     let meta = fs::symlink_metadata(&extracted).map_err(|_| {
                         rollback_staged(&staged, &[], &[]);
                         format!("Expected archive entry was not extracted: {entry_path}")
@@ -698,6 +753,10 @@ pub fn install_download_candidate(
                     if meta.file_type().is_symlink() || !meta.is_file() {
                         rollback_staged(&staged, &[], &[]);
                         return Err(format!("Blocked non-regular/symlink file: {base_name}"));
+                    }
+                    if base_name.to_lowercase().ends_with(".zip") && !is_mod_zip_file(&extracted) {
+                        // Skip non-mod helper .zip files bundled inside .7z/.rar archives
+                        continue;
                     }
                     let size = meta.len();
                     total_written = total_written.saturating_add(size);
@@ -910,6 +969,17 @@ mod tests {
         let german = "-rw-r--r--  0 0      0        12345 23 Dez 12:00 nested/de_mod.scs\n";
         let parsed = parse_tar_verbose_listing(german, 100_000, 100_000).unwrap();
         assert_eq!(parsed, vec![("nested/de_mod.scs".to_string(), 12345)]);
+
+        let german_dot = "-rw-r--r--  0 0      0        12345 24. Dez 12:00 ./nested/de_dot.zip\n";
+        let parsed_dot = parse_tar_verbose_listing(german_dot, 100_000, 100_000).unwrap();
+        assert_eq!(parsed_dot, vec![("nested/de_dot.zip".to_string(), 12345)]);
+        assert!(validate_tar_entries(
+            german_dot,
+            &["./nested/de_dot.zip".into()],
+            100_000,
+            100_000
+        )
+        .is_ok());
 
         let localized_mdy = "-rw-r--r--  0 0      0        54321 Dez 23 2026 nested/de2_mod.scs\n";
         let parsed2 = parse_tar_verbose_listing(localized_mdy, 100_000, 100_000).unwrap();

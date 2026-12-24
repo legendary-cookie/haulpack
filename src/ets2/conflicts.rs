@@ -39,13 +39,13 @@ pub fn analyze_modpack(
     let mut path_owners: HashMap<String, Vec<String>> = HashMap::new();
 
     for item in &pack.items {
-        if !item.enabled {
-            continue;
-        }
         let Some(mod_info) = mods_by_id.get(&item.package_id) else {
             missing_package_ids.push(item.package_id.clone());
             continue;
         };
+        if !item.enabled {
+            continue;
+        }
 
         let norm_name = mod_info.display_name.trim().to_lowercase();
         name_to_ids
@@ -309,7 +309,7 @@ fn detect_file_dependencies(
     hints
 }
 
-const PATCH_KEYWORDS: &[&str] = &["fix", "patch", "overwrite", "addon", "compat", "connector"];
+const PATCH_KEYWORDS: &[&str] = &["fix", "patch", "overwrite", "addon", "compat"];
 
 fn promods_tier(name_lower: &str, pkg_lower: &str) -> Option<u8> {
     if !name_lower.contains("promods") && !pkg_lower.contains("promods") {
@@ -491,8 +491,11 @@ fn get_priority_bucket(item: &ModpackItem, mod_info: Option<&ModInfo>) -> u8 {
     if contains_word(&name, &["fix", "patch", "overwrite", "addon", "compat"]) {
         return 0;
     }
-    if contains_word(&name, &["connector"]) {
+    if name.contains("background") && name.contains("map") {
         return 8;
+    }
+    if contains_word(&name, &["connector"]) {
+        return 9;
     }
     if cats.iter().any(|c| c == "ui")
         || contains_word(&name, &["ui", "hud", "waze", "navigation", "mirror"])
@@ -597,7 +600,7 @@ pub fn auto_sort_mods(
                 .unwrap_or_else(|| item.display_name.to_lowercase());
             let bucket = get_priority_bucket(item, info);
             let sub = if bucket == 9 {
-                if name_lower.contains("background") && name_lower.contains("map") {
+                if contains_word(&name_lower, &["connector"]) {
                     0
                 } else if let Some(tier) =
                     promods_tier(&name_lower, &item.package_id.to_lowercase())
@@ -708,6 +711,7 @@ mod tests {
                 mp_optional: None,
                 workshop_updated_at: None,
                 content_fingerprint: None,
+                dlc_dependencies: vec![],
             },
         );
         mods.insert(
@@ -732,6 +736,7 @@ mod tests {
                 mp_optional: None,
                 workshop_updated_at: None,
                 content_fingerprint: None,
+                dlc_dependencies: vec![],
             },
         );
 
@@ -918,6 +923,7 @@ mod tests {
                     mp_optional: None,
                     workshop_updated_at: None,
                     content_fingerprint: None,
+                    dlc_dependencies: vec![],
                 },
             );
         }
@@ -938,8 +944,11 @@ mod tests {
             items: vec![mk_item("a", "A"), mk_item("b", "B"), disabled_missing],
         };
         let rep = analyze_modpack(&pack, &mods, &paths, None);
-        assert_eq!(rep.total_file_conflicts, 1);
-        assert!(rep.missing_package_ids.is_empty());
+        assert_eq!(report_conflicts_count(&rep), 1);
+        assert_eq!(
+            rep.missing_package_ids,
+            vec!["missing_disabled".to_string()]
+        );
 
         // 2. ProMods model1/model2 recognition + connector placed right above maps (not above UI)
         assert_eq!(
@@ -1005,5 +1014,44 @@ mod tests {
             .position(|i| i.package_id == "good_base")
             .unwrap();
         assert!(pos_addon < pos_base);
+    }
+
+    fn report_conflicts_count(rep: &ConflictReport) -> usize {
+        rep.total_file_conflicts
+    }
+
+    #[test]
+    fn background_map_sorts_above_connector_above_map_base_without_bogus_patch_warning() {
+        let items = vec![
+            mk_item("map_base", "RusMap Base Map"),
+            mk_item("conn", "RusMap ProMods Road Connector"),
+            mk_item("bg", "ProMods Background Map"),
+        ];
+        let sorted = auto_sort_mods(&items, &HashMap::new(), &HashMap::new());
+        let ids: Vec<&str> = sorted.iter().map(|i| i.package_id.as_str()).collect();
+        assert_eq!(ids, vec!["bg", "conn", "map_base"]);
+
+        let pack = Modpack {
+            id: "1".into(),
+            game: crate::types::GameId::Ets2,
+            name: "Map Combo".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![
+                mk_item("rusmap_base", "RusMap Base"),
+                mk_item("rusmap_conn", "RusMap Base - Road Connector"),
+            ],
+        };
+        let rep = analyze_modpack(&pack, &HashMap::new(), &HashMap::new(), None);
+        assert!(
+            !rep.map_order_warnings
+                .iter()
+                .any(|w| w.message.contains("Patch order")),
+            "Connector must not trigger bogus Patch order warning: {:?}",
+            rep.map_order_warnings
+        );
     }
 }

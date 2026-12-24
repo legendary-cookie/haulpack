@@ -455,8 +455,12 @@ impl HashFsArchive {
 
                 if entry_table_size > MAX_TABLE_BYTES
                     || meta_table_size > MAX_TABLE_BYTES
-                    || entry_table_start.saturating_add(entry_table_size) > file_len
-                    || meta_table_start.saturating_add(meta_table_size) > file_len
+                    || entry_table_start
+                        .checked_add(entry_table_size)
+                        .is_none_or(|end| end > file_len)
+                    || meta_table_start
+                        .checked_add(meta_table_size)
+                        .is_none_or(|end| end > file_len)
                 {
                     return Err("HashFS v2 tables out of bounds".into());
                 }
@@ -470,7 +474,13 @@ impl HashFsArchive {
                     .take(MAX_TABLE_BYTES + 1)
                     .read_to_end(&mut et_raw)
                     .map_err(|e| format!("HashFS v2 entry table zlib error: {e}"))?;
-                if et_raw.len() as u64 > MAX_TABLE_BYTES || et_raw.len() < entry_count * 16 {
+                let expected_et_len = entry_count
+                    .checked_mul(16)
+                    .ok_or_else(|| "HashFS v2 entry count overflow".to_string())?;
+                if et_raw.len() as u64 > MAX_TABLE_BYTES
+                    || et_raw.len() < expected_et_len
+                    || entry_count > et_raw.len() / 16
+                {
                     return Err("HashFS v2 entry table invalid size".into());
                 }
 
@@ -494,35 +504,84 @@ impl HashFsArchive {
                     .map(|c| u32::from_le_bytes(*c))
                     .collect();
 
-                entries.reserve(entry_count);
+                entries
+                    .try_reserve(entry_count)
+                    .map_err(|e| format!("HashFS v2 entry allocation failed: {e}"))?;
                 for i in 0..entry_count {
-                    let b = &et_raw[i * 16..(i + 1) * 16];
+                    let start = i
+                        .checked_mul(16)
+                        .ok_or_else(|| "HashFS v2 entry offset overflow".to_string())?;
+                    let end = start
+                        .checked_add(16)
+                        .ok_or_else(|| "HashFS v2 entry offset overflow".to_string())?;
+                    let b = &et_raw[start..end];
                     let hash = u64::from_le_bytes(b[0..8].try_into().unwrap());
                     let meta_idx = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+                    let meta_count = b[12] as usize;
                     let flags = b[14];
-                    if meta_idx + 5 > meta_words.len() {
+                    if meta_count == 0 {
                         continue;
                     }
-                    let w0 = meta_words[meta_idx];
-                    let meta_type = (w0 >> 24) & 0x7F;
-                    // 0 = Plain file, 1 = Directory (5 u32 words)
-                    if meta_type != 0 && meta_type != 1 {
-                        continue;
+
+                    // Walk the metadata chain for this entry.
+                    // Raw top byte (w0 >> 24):
+                    //   0x80 = plain file payload (5 words)
+                    //   0x81 = directory payload (5 words)
+                    //   0x01 = image/texture metadata (4 words, NOT a directory!)
+                    let mut cursor = meta_idx;
+                    let mut chosen: Option<(u8, u32, u32, u32)> = None;
+                    for _ in 0..meta_count {
+                        if cursor >= meta_words.len() {
+                            break;
+                        }
+                        let w0 = meta_words[cursor];
+                        let raw_type = (w0 >> 24) as u8;
+                        match raw_type {
+                            0x01 => {
+                                // Image/texture metadata block (4 u32 words) - skip to payload block
+                                cursor = match cursor.checked_add(4) {
+                                    Some(next) => next,
+                                    None => break,
+                                };
+                            }
+                            0x80 | 0x81 => {
+                                let Some(payload_end) = cursor.checked_add(5) else {
+                                    break;
+                                };
+                                if payload_end > meta_words.len() {
+                                    break;
+                                }
+                                let w1 = meta_words[cursor + 1];
+                                let w2 = meta_words[cursor + 2];
+                                let w4 = meta_words[cursor + 4];
+                                chosen = Some((raw_type, w1, w2, w4));
+                                // Prefer directory/plain payload block once found
+                                break;
+                            }
+                            _ => break,
+                        }
                     }
-                    let w1 = meta_words[meta_idx + 1];
-                    let w2 = meta_words[meta_idx + 2];
-                    let w4 = meta_words[meta_idx + 4];
+
+                    let Some((raw_type, w1, w2, w4)) = chosen else {
+                        continue;
+                    };
                     let comp_flags = w1 >> 28;
+                    if comp_flags != 0 && comp_flags != 1 {
+                        // Reject unknown compression flags instead of returning garbage bytes
+                        continue;
+                    }
                     let csize = (w1 & 0x0FFF_FFFF) as u64;
                     let usize_bytes = (w2 & 0x0FFF_FFFF) as u64;
                     let offset = (w4 as u64).saturating_mul(16);
+                    let is_dir = raw_type == 0x81
+                        || ((flags & 1) != 0 && raw_type != 0x80 && raw_type != 0x01);
                     entries.insert(
                         hash,
                         HashFsEntry {
                             offset,
                             csize,
                             usize_bytes,
-                            is_dir: (flags & 1) != 0 || meta_type == 1,
+                            is_dir,
                             compressed: comp_flags == 1,
                         },
                     );
@@ -580,6 +639,16 @@ impl HashFsArchive {
         self.read_entry_by_hash(h, max_bytes)
     }
 
+    pub fn read_file_bytes(&mut self, path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let cleaned = path.replace('\\', "/");
+        let cleaned = cleaned.trim_start_matches('/');
+        let h = hash_path_with_salt(cleaned, self.salt);
+        if self.entries.get(&h)?.is_dir {
+            return None;
+        }
+        self.read_entry_by_hash(h, max_bytes)
+    }
+
     fn parse_dir_payload(&self, raw: &[u8]) -> Vec<(bool, String)> {
         let mut items = Vec::new();
         if self.version == 1 {
@@ -597,18 +666,24 @@ impl HashFsArchive {
             }
         } else if self.version == 2 && raw.len() >= 4 {
             let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-            if 4 + count > raw.len() {
+            let Some(lengths_end) = 4usize.checked_add(count) else {
+                return items;
+            };
+            if lengths_end > raw.len() {
                 return items;
             }
-            let lengths = &raw[4..4 + count];
-            let mut pos = 4 + count;
+            let lengths = &raw[4..lengths_end];
+            let mut pos = lengths_end;
             for &l in lengths {
                 let len = l as usize;
-                if pos + len > raw.len() {
+                let Some(next_pos) = pos.checked_add(len) else {
+                    break;
+                };
+                if next_pos > raw.len() {
                     break;
                 }
-                let name = String::from_utf8_lossy(&raw[pos..pos + len]).into_owned();
-                pos += len;
+                let name = String::from_utf8_lossy(&raw[pos..next_pos]).into_owned();
+                pos = next_pos;
                 if let Some(sub) = name.strip_prefix('/') {
                     items.push((true, sub.to_string()));
                 } else {
@@ -649,7 +724,7 @@ impl HashFsArchive {
                     format!("{dir_path}/{name}")
                 };
                 if child_is_dir {
-                    if visited_dirs.len() < 4000 && visited_dirs.insert(full.clone()) {
+                    if visited_dirs.len() < 16000 && visited_dirs.insert(full.clone()) {
                         queue.push_back(full);
                     }
                 } else {
@@ -939,6 +1014,126 @@ mod tests {
         std::fs::write(tmp.path().join("f_049.txt"), "data_49_changed").unwrap();
         let fp2 = compute_full_dir_fingerprint(tmp.path()).unwrap();
         assert_ne!(fp1, fp2);
+    }
+
+    #[test]
+    fn reads_synthetic_hashfs_v2_multi_meta_image_and_plain_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scs_path = tmp.path().join("test_v2_img.scs");
+
+        let mut root_raw = Vec::new();
+        root_raw.extend_from_slice(&2u32.to_le_bytes());
+        root_raw.push(8u8);
+        root_raw.push(8u8);
+        root_raw.extend_from_slice(b"icon.dds");
+        root_raw.extend_from_slice(b"badc.bin");
+        let root_comp = zlib_compress(&root_raw);
+
+        let dds_raw = b"DDS_FAKE_TEXTURE_DATA";
+        let dds_comp = zlib_compress(dds_raw);
+        let bad_raw = b"SHOULD_BE_SKIPPED";
+
+        let mut buf = vec![0u8; 64];
+        let root_block = (buf.len() / 16) as u32;
+        buf.extend_from_slice(&root_comp);
+        while !buf.len().is_multiple_of(16) {
+            buf.push(0);
+        }
+        let dds_block = (buf.len() / 16) as u32;
+        buf.extend_from_slice(&dds_comp);
+        while !buf.len().is_multiple_of(16) {
+            buf.push(0);
+        }
+        let bad_block = (buf.len() / 16) as u32;
+        buf.extend_from_slice(bad_raw);
+        while !buf.len().is_multiple_of(16) {
+            buf.push(0);
+        }
+
+        let mut meta_words: Vec<u32> = Vec::new();
+        // Entry 0 (root dir) at meta_idx = 0 (5 words)
+        meta_words.extend_from_slice(&[
+            0x8100_0001,
+            (1u32 << 28) | (root_comp.len() as u32),
+            root_raw.len() as u32,
+            0,
+            root_block,
+        ]);
+        // Entry 1 (icon.dds) at meta_idx = 5: 4-word 0x01 image meta + 5-word 0x80 plain payload
+        meta_words.extend_from_slice(&[0x0100_0002, 0x0100_0100, 0x0000_0000, 0x0000_0000]);
+        meta_words.extend_from_slice(&[
+            0x8000_0002,
+            (1u32 << 28) | (dds_comp.len() as u32),
+            dds_raw.len() as u32,
+            0,
+            dds_block,
+        ]);
+        // Entry 2 (badc.bin) at meta_idx = 14: unknown compression flag 2
+        meta_words.extend_from_slice(&[
+            0x8000_0003,
+            (2u32 << 28) | (bad_raw.len() as u32),
+            bad_raw.len() as u32,
+            0,
+            bad_block,
+        ]);
+
+        let mt_bytes: Vec<u8> = meta_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mt_comp = zlib_compress(&mt_bytes);
+
+        let mut et_bytes = Vec::new();
+        // entry 0: root (meta_idx=0, meta_count=1, flags=1)
+        et_bytes.extend_from_slice(&cityhash64(b"").to_le_bytes());
+        et_bytes.extend_from_slice(&0u32.to_le_bytes());
+        et_bytes.extend_from_slice(&1u16.to_le_bytes());
+        et_bytes.push(1u8);
+        et_bytes.push(0u8);
+        // entry 1: icon.dds (meta_idx=5, meta_count=2, flags=1 to confirm 0x80 overrides bogus dir flag)
+        et_bytes.extend_from_slice(&cityhash64(b"icon.dds").to_le_bytes());
+        et_bytes.extend_from_slice(&5u32.to_le_bytes());
+        et_bytes.extend_from_slice(&2u16.to_le_bytes());
+        et_bytes.push(1u8);
+        et_bytes.push(0u8);
+        // entry 2: badc.bin (meta_idx=14, meta_count=1, flags=0)
+        et_bytes.extend_from_slice(&cityhash64(b"badc.bin").to_le_bytes());
+        et_bytes.extend_from_slice(&14u32.to_le_bytes());
+        et_bytes.extend_from_slice(&1u16.to_le_bytes());
+        et_bytes.push(0u8);
+        et_bytes.push(0u8);
+        let et_comp = zlib_compress(&et_bytes);
+
+        let et_start = buf.len() as u64;
+        buf.extend_from_slice(&et_comp);
+        let mt_start = buf.len() as u64;
+        buf.extend_from_slice(&mt_comp);
+
+        buf[0..4].copy_from_slice(b"SCS#");
+        buf[4..6].copy_from_slice(&2u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+        buf[8..12].copy_from_slice(b"CITY");
+        buf[12..16].copy_from_slice(&3u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&(et_comp.len() as u32).to_le_bytes());
+        buf[20..24].copy_from_slice(&(meta_words.len() as u32).to_le_bytes());
+        buf[24..28].copy_from_slice(&(mt_comp.len() as u32).to_le_bytes());
+        buf[28..36].copy_from_slice(&et_start.to_le_bytes());
+        buf[36..44].copy_from_slice(&mt_start.to_le_bytes());
+
+        std::fs::write(&scs_path, &buf).unwrap();
+
+        let mut arc = HashFsArchive::open(&scs_path).unwrap();
+        let icon_entry = arc.entries.get(&cityhash64(b"icon.dds")).unwrap();
+        assert!(
+            !icon_entry.is_dir,
+            "0x01 + 0x80 must NOT be classified as a directory"
+        );
+        assert_eq!(
+            arc.read_file_bytes("icon.dds", 1024),
+            Some(dds_raw.to_vec())
+        );
+        assert_eq!(
+            arc.read_file_bytes("badc.bin", 1024),
+            None,
+            "Unknown comp_flags must be rejected"
+        );
     }
 
     #[test]

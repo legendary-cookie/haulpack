@@ -89,6 +89,152 @@ pub fn export_share_code(
     Ok(format!("HAULPACK1:{}", URL_SAFE_NO_PAD.encode(compressed)))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareJsonItem<'a> {
+    package_id: &'a str,
+    display_name: &'a str,
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: &'a Option<crate::types::ModSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workshop_id: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mp_optional: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareJsonExport<'a> {
+    id: &'a str,
+    game: GameId,
+    name: &'a str,
+    description: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game_version: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_profile_id: &'a Option<String>,
+    created_at: &'a str,
+    updated_at: &'a str,
+    items: Vec<ShareJsonItem<'a>>,
+}
+
+pub fn export_share_json(
+    pack: &Modpack,
+    mods_by_id: &HashMap<String, ModInfo>,
+) -> Result<String, String> {
+    let items: Vec<ShareJsonItem<'_>> = pack
+        .items
+        .iter()
+        .map(|item| {
+            let info = mods_by_id.get(&item.package_id);
+            let version = info
+                .map(|m| m.version.clone())
+                .or_else(|| item.version.clone())
+                .filter(|s| !s.trim().is_empty());
+            ShareJsonItem {
+                package_id: &item.package_id,
+                display_name: &item.display_name,
+                enabled: item.enabled,
+                source: &item.source,
+                workshop_id: &item.workshop_id,
+                version,
+                note: &item.note,
+                content_fingerprint: info.and_then(|m| m.content_fingerprint.clone()),
+                mp_optional: info.and_then(|m| m.mp_optional),
+            }
+        })
+        .collect();
+    let payload = ShareJsonExport {
+        id: &pack.id,
+        game: pack.game,
+        name: &pack.name,
+        description: &pack.description,
+        game_version: &pack.game_version,
+        target_profile_id: &pack.target_profile_id,
+        created_at: &pack.created_at,
+        updated_at: &pack.updated_at,
+        items,
+    };
+    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+}
+
+pub fn sanitize_single_line(val: &str) -> String {
+    val.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn export_convoy_server_packages(
+    pack: &Modpack,
+    mods_by_id: &HashMap<String, ModInfo>,
+) -> (String, String) {
+    let enabled: Vec<_> = pack.items.iter().filter(|i| i.enabled).collect();
+    let mut optional_count = 0usize;
+    let mut missing_sha_count = 0usize;
+    let safe_pack_name = sanitize_single_line(&pack.name);
+    let mut lines = vec![
+        "SiiNunit".to_string(),
+        "{".to_string(),
+        format!(
+            "// HaulPack Convoy export for {} ({}) — {} active mod(s)",
+            safe_pack_name,
+            pack.game.short_name(),
+            enabled.len()
+        ),
+        "server_packages_info : _nameless.haulpack {".to_string(),
+        format!(" time_stamp: {}", chrono::Utc::now().timestamp()),
+        format!(" mod_list: {}", enabled.len()),
+    ];
+    for (idx, item) in enabled.iter().rev().enumerate() {
+        let info = mods_by_id.get(&item.package_id);
+        let is_opt = info.and_then(|m| m.mp_optional) == Some(true);
+        if is_opt {
+            optional_count += 1;
+        }
+        let has_sha = info
+            .and_then(|m| m.content_fingerprint.as_deref())
+            .map(|f| f.starts_with("sha256:"))
+            .unwrap_or(false);
+        if !has_sha && !is_opt {
+            missing_sha_count += 1;
+        }
+        let esc_pkg =
+            crate::ets2::sii_parser::escape_sii_string(&sanitize_single_line(&item.package_id));
+        let esc_name =
+            crate::ets2::sii_parser::escape_sii_string(&sanitize_single_line(&item.display_name));
+        lines.push(format!(" mod_list[{idx}]: \"{esc_pkg}|{esc_name}\""));
+    }
+    lines.push("}".to_string());
+    lines.push("}".to_string());
+
+    let mut summary_parts = vec![format!("{} active mod(s)", enabled.len())];
+    if enabled.len() > 100 {
+        summary_parts.push(format!(
+            "WARNING: exceeds 100-mod Convoy limit ({}/100)",
+            enabled.len()
+        ));
+    } else {
+        summary_parts.push(format!("{}/100 Convoy limit", enabled.len()));
+    }
+    if optional_count > 0 {
+        summary_parts.push(format!("{optional_count} optional"));
+    }
+    if missing_sha_count > 0 {
+        summary_parts.push(format!("{missing_sha_count} missing SHA-256"));
+    }
+    (lines.join("\n"), summary_parts.join(" · "))
+}
+
 pub fn export_readable_text(
     pack: &Modpack,
     mods_by_id: &HashMap<String, ModInfo>,
@@ -454,7 +600,7 @@ pub fn parse_shared_load_order(
         return Ok(finalize_preview(
             "haulpack1".into(),
             payload.gid,
-            Some(payload.n),
+            Some(sanitize_single_line(&payload.n)),
             payload.g,
             items,
             current_game,
@@ -556,7 +702,9 @@ pub fn parse_shared_load_order(
                 return Ok(finalize_preview(
                     "json".into(),
                     json_game,
-                    val.get("name").and_then(|v| v.as_str()).map(str::to_string),
+                    val.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(sanitize_single_line),
                     val.get("gameVersion")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
@@ -621,7 +769,7 @@ pub fn parse_shared_load_order(
             if parsed.profile_name.is_empty() {
                 Some("Imported Profile".into())
             } else {
-                Some(parsed.profile_name)
+                Some(sanitize_single_line(&parsed.profile_name))
             },
             None,
             items,
@@ -755,6 +903,7 @@ mod tests {
             mp_optional: None,
             workshop_updated_at: None,
             content_fingerprint: fp.map(str::to_string),
+            dlc_dependencies: vec![],
         }
     }
 
@@ -977,5 +1126,94 @@ mod tests {
             parse_shared_load_order(&code, &[local_mod], GameId::Ets2, Some("1.58")).unwrap();
         assert_eq!(prev.items[0].mp_optional, Some(false));
         assert_eq!(prev.convoy_readiness, ConvoyReadiness::NotReady);
+    }
+
+    #[test]
+    fn haulpack_json_roundtrip_reaches_convoy_ready_and_exports_server_packages() {
+        let fp = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let m1 = sample_mod(
+            "mod_workshop_package.00000000267A5DC4",
+            "SiSL Mega Pack",
+            "3.3",
+            Some(fp),
+        );
+        let mut map = HashMap::new();
+        map.insert(m1.package_id.clone(), m1.clone());
+        let pack = Modpack {
+            id: "p1".into(),
+            game: GameId::Ets2,
+            name: "Convoy JSON".into(),
+            description: String::new(),
+            game_version: Some("1.58.1.4s".into()),
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: m1.package_id.clone(),
+                display_name: m1.display_name.clone(),
+                enabled: true,
+                source: Some(ModSource::Workshop),
+                workshop_id: m1.workshop_id.clone(),
+                version: Some("3.3".into()),
+                note: None,
+            }],
+        };
+        let json = export_share_json(&pack, &map).unwrap();
+        assert!(json.contains("contentFingerprint"));
+        let prev = parse_shared_load_order(&json, &[m1], GameId::Ets2, Some("1.58.2.0")).unwrap();
+        assert_eq!(prev.convoy_readiness, ConvoyReadiness::Ready);
+        assert_eq!(prev.unverified_count, 0);
+
+        let (sii, summary) = export_convoy_server_packages(&pack, &map);
+        assert!(sii.contains("SiiNunit"));
+        assert!(sii.contains("mod_list: 1"));
+        assert!(
+            sii.contains("mod_list[0]: \"mod_workshop_package.00000000267A5DC4|SiSL Mega Pack\"")
+        );
+        assert!(summary.contains("1/100 Convoy limit"));
+    }
+
+    #[test]
+    fn convoy_server_packages_sanitizes_comment_and_control_injection() {
+        let mut pack = Modpack {
+            id: "evil".into(),
+            game: GameId::Ets2,
+            name: "Evil\npackage_name[]: \"injected\"\r\n\t#bad".into(),
+            description: String::new(),
+            game_version: Some("1.58".into()),
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "pkg\nInjected".into(),
+                display_name: "Name\r\nactive_mods[]: \"boom\"".into(),
+                enabled: true,
+                source: Some(ModSource::Local),
+                workshop_id: None,
+                version: None,
+                note: None,
+            }],
+        };
+        let (sii, _) = export_convoy_server_packages(&pack, &HashMap::new());
+        for line in sii.lines() {
+            assert!(
+                !line.trim_start().starts_with("package_name"),
+                "Injected SII directive leaked: {line}"
+            );
+            assert!(
+                !line.trim_start().starts_with("active_mods"),
+                "Injected SII directive leaked: {line}"
+            );
+        }
+        assert!(sii
+            .lines()
+            .any(|l| l.starts_with("// HaulPack Convoy export for Evil package_name[]:")));
+        assert!(sii.contains("mod_list[0]: \"pkg Injected|Name active_mods[]: \\\"boom\\\"\""));
+
+        // Also ensure imported JSON pack names collapse newlines and control chars
+        pack.name = "Imported\r\nEvil\x07Name".into();
+        let json = export_share_json(&pack, &HashMap::new()).unwrap();
+        let prev = parse_shared_load_order(&json, &[], GameId::Ets2, None).unwrap();
+        assert_eq!(prev.pack_name.as_deref(), Some("Imported Evil Name"));
     }
 }

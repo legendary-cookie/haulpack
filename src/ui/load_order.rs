@@ -13,6 +13,7 @@ use crate::ui::theme::{
 pub struct LoadOrderState {
     pub selected_ids: HashSet<String>,
     pub dragging_idx: Option<usize>,
+    pub last_selected_idx: Option<usize>,
 }
 
 pub enum LoadOrderAction {
@@ -262,10 +263,62 @@ pub fn render_load_order(
     let mut drop_target: Option<(usize, bool)> = None;
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let pointer_released = ui.input(|i| i.pointer.any_released());
+    let shift_held = ui.input(|i| i.modifiers.shift);
+
+    // Alt+Up / Alt+Down keyboard reordering for selected item(s)
+    if !is_filtered && !state.selected_ids.is_empty() && !ui.ctx().wants_keyboard_input() {
+        if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp)) {
+            let mut next = items.to_vec();
+            let mut moved = false;
+            for i in 1..next.len() {
+                if state.selected_ids.contains(&next[i].package_id)
+                    && !state.selected_ids.contains(&next[i - 1].package_id)
+                {
+                    next.swap(i - 1, i);
+                    moved = true;
+                }
+            }
+            if moved {
+                action = Some(LoadOrderAction::UpdateItems(next));
+            }
+        } else if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown)) {
+            let mut next = items.to_vec();
+            let mut moved = false;
+            for i in (0..next.len().saturating_sub(1)).rev() {
+                if state.selected_ids.contains(&next[i].package_id)
+                    && !state.selected_ids.contains(&next[i + 1].package_id)
+                {
+                    next.swap(i, i + 1);
+                    moved = true;
+                }
+            }
+            if moved {
+                action = Some(LoadOrderAction::UpdateItems(next));
+            }
+        }
+    }
+
+    let scroll_rect = ui.available_rect_before_wrap();
+    let mut scroll_delta_y = 0.0_f32;
+    if state.dragging_idx.is_some() {
+        if let Some(pos) = pointer_pos {
+            let edge = 44.0_f32;
+            if pos.y < scroll_rect.top() + edge && pos.y >= scroll_rect.top() - 20.0 {
+                scroll_delta_y = 14.0;
+                ui.ctx().request_repaint();
+            } else if pos.y > scroll_rect.bottom() - edge && pos.y <= scroll_rect.bottom() + 20.0 {
+                scroll_delta_y = -14.0;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if scroll_delta_y != 0.0 {
+                ui.scroll_with_delta(Vec2::new(0.0, scroll_delta_y));
+            }
             ui.spacing_mut().item_spacing.y = 6.0;
             let total = items.len();
             let top_zone = (total.div_ceil(4)).max(1);
@@ -325,14 +378,38 @@ pub fn render_load_order(
                             })
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    // Selection checkbox
+                                    // Selection checkbox (supports Shift-click range select)
                                     let mut checked = is_selected;
                                     if ui.checkbox(&mut checked, "").changed() {
-                                        if checked {
+                                        if shift_held {
+                                            if let Some(anchor) = state.last_selected_idx {
+                                                let (lo, hi) = if anchor <= idx {
+                                                    (anchor, idx)
+                                                } else {
+                                                    (idx, anchor)
+                                                };
+                                                for it in &items[lo..=hi.min(items.len() - 1)] {
+                                                    if checked {
+                                                        state
+                                                            .selected_ids
+                                                            .insert(it.package_id.clone());
+                                                    } else {
+                                                        state
+                                                            .selected_ids
+                                                            .remove(&it.package_id);
+                                                    }
+                                                }
+                                            } else if checked {
+                                                state.selected_ids.insert(item.package_id.clone());
+                                            } else {
+                                                state.selected_ids.remove(&item.package_id);
+                                            }
+                                        } else if checked {
                                             state.selected_ids.insert(item.package_id.clone());
                                         } else {
                                             state.selected_ids.remove(&item.package_id);
                                         }
+                                        state.last_selected_idx = Some(idx);
                                     }
 
                                     // Vector Grip Drag Handle
