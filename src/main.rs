@@ -172,7 +172,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([960.0, 620.0])
-        .with_title("HaulPack — ETS2 & ATS Modpack Manager");
+        .with_title("HaulPack | ETS2 & ATS Modpack Manager");
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));

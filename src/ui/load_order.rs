@@ -1,14 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{self, Color32, CornerRadius, Margin, Sense, Stroke, Vec2};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 
 use crate::ets2::engine::open_external_url;
 use crate::types::{ConflictReport, ModInfo, ModSource, ModpackItem};
 use crate::ui::icons::{icon_button, paint_icon, Icon};
 use crate::ui::theme::{
-    danger_button, pill_badge, quiet_badge, secondary_button, toggle_switch, AMBER, AMBER_DIM,
-    BG_CAB, BG_CARD, BG_INPUT, BG_SELECTED, BORDER, CRIMSON, CRIMSON_DIM, EMERALD, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    clickable_badge, danger_button, palette, pill_badge, secondary_button, toggle_switch,
 };
 
 #[derive(Default)]
@@ -35,6 +33,7 @@ pub fn render_load_order(
     filter_query: &str,
     game_short_name: &str,
 ) -> Option<LoadOrderAction> {
+    let p = palette(ui.ctx());
     let mut action: Option<LoadOrderAction> = None;
     let normalized_filter = filter_query.trim().to_lowercase();
     let is_filtered = !normalized_filter.is_empty();
@@ -60,21 +59,27 @@ pub fn render_load_order(
         }
     }
 
-    // Priority Banner
+    // Compact Priority Strip
     egui::Frame::NONE
-        .fill(BG_CAB)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 8))
+        .fill(p.surface_alt)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 7))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                pill_badge(ui, "TOP = Highest Priority", AMBER, AMBER_DIM, AMBER);
+                pill_badge(
+                    ui,
+                    "TOP #01 = HIGHEST PRIORITY",
+                    p.accent,
+                    p.accent_dim,
+                    p.accent_border,
+                );
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Loads last in {game_short_name} & wins file conflicts (matches in-game Mod Manager)"
+                    RichText::new(format!(
+                        "Loads last in {game_short_name} and wins file conflicts (matches in-game Mod Manager)"
                     ))
-                    .size(12.0)
-                    .color(TEXT_MUTED),
+                    .size(11.5)
+                    .color(p.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !items.is_empty() {
@@ -84,7 +89,7 @@ pub fn render_load_order(
                         } else {
                             "Select all"
                         };
-                        if ui.add(secondary_button(label)).clicked() {
+                        if ui.add(secondary_button(ui.ctx(), label)).clicked() {
                             if all_selected {
                                 state.selected_ids.clear();
                             } else {
@@ -100,18 +105,20 @@ pub fn render_load_order(
     // Batch Action Bar
     if !state.selected_ids.is_empty() {
         egui::Frame::NONE
-            .fill(BG_SELECTED)
-            .stroke(Stroke::new(1.0_f32, AMBER))
+            .fill(p.selected)
+            .stroke(Stroke::new(1.0_f32, p.accent_border))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{} selected", state.selected_ids.len()))
-                            .color(AMBER)
-                            .strong(),
+                    pill_badge(
+                        ui,
+                        &format!("{} selected", state.selected_ids.len()),
+                        p.accent,
+                        p.accent_dim,
+                        p.accent_border,
                     );
-                    if ui.add(secondary_button("Top")).clicked() {
+                    if ui.add(secondary_button(ui.ctx(), "Top")).clicked() {
                         let mut sel: Vec<_> = items
                             .iter()
                             .filter(|i| state.selected_ids.contains(&i.package_id))
@@ -125,7 +132,7 @@ pub fn render_load_order(
                         sel.extend(rest);
                         action = Some(LoadOrderAction::UpdateItems(sel));
                     }
-                    if ui.add(secondary_button("Up")).clicked() {
+                    if ui.add(secondary_button(ui.ctx(), "Up")).clicked() {
                         let mut next = items.to_vec();
                         for i in 1..next.len() {
                             if state.selected_ids.contains(&next[i].package_id)
@@ -136,7 +143,7 @@ pub fn render_load_order(
                         }
                         action = Some(LoadOrderAction::UpdateItems(next));
                     }
-                    if ui.add(secondary_button("Down")).clicked() {
+                    if ui.add(secondary_button(ui.ctx(), "Down")).clicked() {
                         let mut next = items.to_vec();
                         for i in (0..next.len().saturating_sub(1)).rev() {
                             if state.selected_ids.contains(&next[i].package_id)
@@ -147,7 +154,7 @@ pub fn render_load_order(
                         }
                         action = Some(LoadOrderAction::UpdateItems(next));
                     }
-                    if ui.add(secondary_button("Bottom")).clicked() {
+                    if ui.add(secondary_button(ui.ctx(), "Bottom")).clicked() {
                         let sel: Vec<_> = items
                             .iter()
                             .filter(|i| state.selected_ids.contains(&i.package_id))
@@ -162,7 +169,7 @@ pub fn render_load_order(
                         action = Some(LoadOrderAction::UpdateItems(rest));
                     }
                     ui.separator();
-                    if ui.add(secondary_button("Enable")).clicked() {
+                    if ui.add(secondary_button(ui.ctx(), "Enable")).clicked() {
                         let next = items
                             .iter()
                             .map(|i| {
@@ -175,7 +182,7 @@ pub fn render_load_order(
                             .collect();
                         action = Some(LoadOrderAction::UpdateItems(next));
                     }
-                    if ui.add(secondary_button("Disable")).clicked() {
+                    if ui.add(secondary_button(ui.ctx(), "Disable")).clicked() {
                         let next = items
                             .iter()
                             .map(|i| {
@@ -188,7 +195,7 @@ pub fn render_load_order(
                             .collect();
                         action = Some(LoadOrderAction::UpdateItems(next));
                     }
-                    if ui.add(danger_button("Remove")).clicked() {
+                    if ui.add(danger_button(ui.ctx(), "Remove")).clicked() {
                         let next = items
                             .iter()
                             .filter(|i| !state.selected_ids.contains(&i.package_id))
@@ -197,7 +204,7 @@ pub fn render_load_order(
                         state.selected_ids.clear();
                         action = Some(LoadOrderAction::UpdateItems(next));
                     }
-                    if ui.add(secondary_button("Clear")).clicked() {
+                    if ui.add(secondary_button(ui.ctx(), "Clear")).clicked() {
                         state.selected_ids.clear();
                     }
                 });
@@ -206,41 +213,46 @@ pub fn render_load_order(
 
     if is_filtered {
         egui::Frame::NONE
-            .fill(AMBER_DIM)
-            .stroke(Stroke::new(1.0_f32, AMBER))
+            .fill(p.accent_dim)
+            .stroke(Stroke::new(1.0_f32, p.accent_border))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(10, 6))
+            .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
-                    egui::RichText::new(
+                    RichText::new(
                         "Showing filtered mods with their true priority ranks. Clear search to drag-reorder.",
                     )
-                    .size(12.0)
-                    .color(AMBER),
+                    .size(11.5)
+                    .color(p.accent),
                 );
             });
     }
 
     if items.is_empty() {
         egui::Frame::NONE
-            .fill(BG_CAB)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(32))
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(36))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.vertical_centered(|ui| {
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                    paint_icon(ui.painter(), icon_rect, Icon::Layers, p.text_muted);
+                    ui.add_space(6.0);
+                    ui.label(p.semibold(
+                        "This modpack has no mods yet",
+                        15.0,
+                        p.text_primary,
+                    ));
+                    ui.add_space(3.0);
                     ui.label(
-                        egui::RichText::new("This modpack has no mods yet.")
-                            .size(15.0)
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new(
-                            "Click + Add Mods or Paste / Import to build your load order.",
+                        RichText::new(
+                            "Click Add Mods or Import Load Order above to start building your priority list.",
                         )
                         .size(12.5)
-                        .color(TEXT_MUTED),
+                        .color(p.text_muted),
                     );
                 });
             });
@@ -254,6 +266,7 @@ pub fn render_load_order(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             let total = items.len();
             let top_zone = (total.div_ceil(4)).max(1);
 
@@ -281,18 +294,20 @@ pub fn render_load_order(
                 let is_dragging_this = state.dragging_idx == Some(idx);
 
                 let row_bg = if is_dragging_this {
-                    BG_SELECTED
+                    p.selected
                 } else if is_selected {
-                    BG_CARD
+                    p.elevated
                 } else if item.enabled {
-                    BG_CAB
+                    p.surface
                 } else {
-                    Color32::from_rgb(16, 20, 28)
+                    p.surface_alt
                 };
                 let row_border = if is_dragging_this || is_selected {
-                    AMBER
+                    p.accent_border
+                } else if is_missing {
+                    p.crimson_border
                 } else {
-                    BORDER
+                    p.border_subtle
                 };
 
                 let mut title_ctx_resp: Option<egui::Response> = None;
@@ -302,293 +317,361 @@ pub fn render_load_order(
                             .fill(row_bg)
                             .stroke(Stroke::new(1.0_f32, row_border))
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(10, 8))
+                            .inner_margin(Margin {
+                                left: 12,
+                                right: 10,
+                                top: 8,
+                                bottom: 8,
+                            })
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                            // Checkbox
-                            let mut checked = is_selected;
-                            if ui.checkbox(&mut checked, "").changed() {
-                                if checked {
-                                    state.selected_ids.insert(item.package_id.clone());
-                                } else {
-                                    state.selected_ids.remove(&item.package_id);
-                                }
-                            }
-
-                            // Vector Grip Drag Handle
-                            let (grip_rect, grip_resp) = ui.allocate_exact_size(
-                                Vec2::new(18.0, 26.0),
-                                if is_filtered {
-                                    Sense::hover()
-                                } else {
-                                    Sense::drag()
-                                },
-                            );
-                            paint_icon(
-                                ui.painter(),
-                                grip_rect,
-                                Icon::Grip,
-                                if is_filtered {
-                                    Color32::from_rgb(45, 55, 72)
-                                } else if grip_resp.hovered() {
-                                    TEXT_PRIMARY
-                                } else {
-                                    TEXT_MUTED
-                                },
-                            );
-                            if !is_filtered && grip_resp.drag_started() {
-                                state.dragging_idx = Some(idx);
-                            }
-
-                            // Priority Rank Badge
-                            let rank_str = format!("{:02}", idx + 1);
-                            if idx < top_zone {
-                                pill_badge(ui, &rank_str, AMBER, AMBER_DIM, AMBER);
-                            } else {
-                                quiet_badge(ui, &rank_str);
-                            }
-
-                            // Mod Icon
-                            render_mod_thumb(ui, textures.get(&item.package_id), 42.0);
-
-                            // Title + quiet metadata
-                            ui.vertical(|ui| {
-                                ui.set_max_width((ui.available_width() - 230.0).max(160.0));
-                                ui.horizontal_wrapped(|ui| {
-                                    let title = mod_info
-                                        .map(|m| m.display_name.as_str())
-                                        .unwrap_or(&item.display_name);
-                                    let title_color = if item.enabled {
-                                        TEXT_PRIMARY
-                                    } else {
-                                        TEXT_MUTED
-                                    };
-                                    let title_resp = ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(title)
-                                                .size(14.0)
-                                                .color(title_color)
-                                                .strong(),
-                                        )
-                                        .sense(Sense::click()),
-                                    );
-                                    if title_resp.clicked() && mod_info.is_some() {
-                                        action = Some(LoadOrderAction::InspectMod(
-                                            item.package_id.clone(),
-                                        ));
-                                    }
-                                    title_ctx_resp = Some(title_resp);
-
-                                    if is_missing {
-                                        pill_badge(ui, "Missing", CRIMSON, CRIMSON_DIM, CRIMSON);
-                                    }
-                                    if is_incompatible {
-                                        pill_badge(ui, "Outdated", AMBER, AMBER_DIM, AMBER);
-                                    }
-                                    if mod_info
-                                        .map(|m| m.has_pending_workshop_update())
-                                        .unwrap_or(false)
-                                    {
-                                        pill_badge(ui, "Update", AMBER, AMBER_DIM, AMBER);
-                                    }
-                                    if has_conflict
-                                        && ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("Conflict")
-                                                        .size(11.0)
-                                                        .color(AMBER),
-                                                )
-                                                .fill(AMBER_DIM)
-                                                .stroke(Stroke::new(1.0_f32, AMBER))
-                                                .corner_radius(CornerRadius::same(6)),
-                                            )
-                                            .clicked()
-                                    {
-                                        action = Some(LoadOrderAction::OpenConflicts);
-                                    }
-                                });
-
-                                let is_ws = mod_info
-                                    .map(|m| m.source == ModSource::Workshop)
-                                    .or_else(|| {
-                                        item.source.as_ref().map(|s| *s == ModSource::Workshop)
-                                    })
-                                    .unwrap_or_else(|| {
-                                        item.package_id.starts_with("mod_workshop_package.")
-                                    });
-                                let src_lbl = if is_ws { "Workshop" } else { "Local" };
-                                let sub = if let Some(m) = mod_info {
-                                    let ver_trimmed = m.version.trim().trim_start_matches(['v', 'V']);
-                                    let ver = if ver_trimmed.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" · v{ver_trimmed}")
-                                    };
-                                    let cats = if m.categories.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" · {}", m.categories.join(", "))
-                                    };
-                                    format!("by {} · {}{}{}", m.author, src_lbl, ver, cats)
-                                } else {
-                                    format!("{} · {}", src_lbl, item.package_id)
-                                };
-                                ui.label(egui::RichText::new(sub).size(11.5).color(TEXT_MUTED));
-                                if let Some(ref note) = item.note {
-                                    let trimmed = note.trim();
-                                    if !trimmed.is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(format!("Note: {trimmed}"))
-                                                    .size(11.0)
-                                                    .color(AMBER),
-                                            )
-                                            .truncate(),
-                                        );
-                                    }
-                                }
-                            });
-
-                            // Right-aligned controls
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    // Tactile pill toggle switch
-                                    if toggle_switch(
-                                        ui,
-                                        egui::Id::new(("mod_toggle", &item.package_id)),
-                                        item.enabled,
-                                    )
-                                    .on_hover_text(if item.enabled {
-                                        "Disable mod (keeps slot)"
-                                    } else {
-                                        "Enable mod"
-                                    })
-                                    .clicked()
-                                    {
-                                        let next = items
-                                            .iter()
-                                            .map(|i| {
-                                                let mut c = i.clone();
-                                                if c.package_id == item.package_id {
-                                                    c.enabled = !c.enabled;
-                                                }
-                                                c
-                                            })
-                                            .collect();
-                                        action = Some(LoadOrderAction::UpdateItems(next));
-                                    }
-
-                                    if icon_button(
-                                        ui,
-                                        Icon::Trash,
-                                        "Remove from modpack",
-                                        TEXT_MUTED,
-                                        CRIMSON,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        let next = items
-                                            .iter()
-                                            .filter(|i| i.package_id != item.package_id)
-                                            .cloned()
-                                            .collect();
-                                        state.selected_ids.remove(&item.package_id);
-                                        action = Some(LoadOrderAction::UpdateItems(next));
-                                    }
-
-                                    let ws_url = mod_info
-                                        .and_then(|m| m.workshop_url.clone())
-                                        .or_else(|| {
-                                            item.workshop_id
-                                                .as_deref()
-                                                .and_then(|id| id.parse::<u64>().ok())
-                                                .or_else(|| {
-                                                    item.package_id
-                                                        .strip_prefix("mod_workshop_package.")
-                                                        .and_then(|hex| {
-                                                            u64::from_str_radix(hex, 16).ok()
-                                                        })
-                                                })
-                                                .map(|id| {
-                                                    format!(
-                                                        "https://steamcommunity.com/sharedfiles/filedetails/?id={id}"
-                                                    )
-                                                })
-                                        });
-                                    if let Some(ref url) = ws_url {
-                                        if icon_button(
-                                            ui,
-                                            Icon::ExternalLink,
-                                            "Open on Steam Workshop",
-                                            TEXT_MUTED,
-                                            TEXT_PRIMARY,
-                                            true,
-                                        )
-                                        .clicked()
-                                        {
-                                            if let Err(e) = open_external_url(url) {
-                                                action = Some(LoadOrderAction::Notify(e, true));
-                                            }
+                                    // Selection checkbox
+                                    let mut checked = is_selected;
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        if checked {
+                                            state.selected_ids.insert(item.package_id.clone());
+                                        } else {
+                                            state.selected_ids.remove(&item.package_id);
                                         }
                                     }
 
-                                    if icon_button(
-                                        ui,
-                                        Icon::ChevronDown,
-                                        "Move Down",
-                                        TEXT_SECONDARY,
-                                        TEXT_PRIMARY,
-                                        !is_filtered && idx + 1 < total,
-                                    )
-                                    .clicked()
-                                    {
-                                        let mut next = items.to_vec();
-                                        next.swap(idx, idx + 1);
-                                        action = Some(LoadOrderAction::UpdateItems(next));
+                                    // Vector Grip Drag Handle
+                                    let (grip_rect, grip_resp) = ui.allocate_exact_size(
+                                        Vec2::new(16.0, 26.0),
+                                        if is_filtered {
+                                            Sense::hover()
+                                        } else {
+                                            Sense::drag()
+                                        },
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        grip_rect,
+                                        Icon::Grip,
+                                        if is_filtered {
+                                            p.text_disabled
+                                        } else if grip_resp.hovered() {
+                                            p.text_primary
+                                        } else {
+                                            p.text_muted
+                                        },
+                                    );
+                                    if !is_filtered && grip_resp.drag_started() {
+                                        state.dragging_idx = Some(idx);
                                     }
 
-                                    if icon_button(
-                                        ui,
-                                        Icon::ChevronUp,
-                                        "Move Up",
-                                        TEXT_SECONDARY,
-                                        TEXT_PRIMARY,
-                                        !is_filtered && idx > 0,
-                                    )
-                                    .clicked()
-                                    {
-                                        let mut next = items.to_vec();
-                                        next.swap(idx, idx - 1);
-                                        action = Some(LoadOrderAction::UpdateItems(next));
-                                    }
-                                },
-                            );
-                        });
+                                    // Fixed-width Monospace Priority Rank Badge
+                                    let rank_str = format!("{:02}", idx + 1);
+                                    let (rank_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(30.0, 24.0),
+                                        Sense::hover(),
+                                    );
+                                    let in_top = idx < top_zone && item.enabled;
+                                    let (r_fg, r_bg, r_bd) = if is_missing {
+                                        (p.crimson, p.crimson_dim, p.crimson_border)
+                                    } else if in_top {
+                                        (p.accent, p.accent_dim, p.accent_border)
+                                    } else {
+                                        (p.text_muted, p.inset, p.border_subtle)
+                                    };
+                                    ui.painter().rect_filled(rank_rect, 6.0, r_bg);
+                                    ui.painter().rect_stroke(
+                                        rank_rect,
+                                        6.0,
+                                        Stroke::new(1.0_f32, r_bd),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let galley = ui.painter().layout_no_wrap(
+                                        rank_str,
+                                        egui::FontId::new(11.5, p.mono_bold_family()),
+                                        r_fg,
+                                    );
+                                    ui.painter().galley(
+                                        rank_rect.center() - galley.size() * 0.5,
+                                        galley,
+                                        r_fg,
+                                    );
+
+                                    // Framed Mod Thumbnail
+                                    render_mod_thumb(ui, textures.get(&item.package_id), 42.0);
+                                    ui.add_space(2.0);
+
+                                    // Title + Quiet Metadata
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(
+                                            (ui.available_width() - 220.0).max(160.0),
+                                        );
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        ui.horizontal_wrapped(|ui| {
+                                            let title = mod_info
+                                                .map(|m| m.display_name.as_str())
+                                                .unwrap_or(&item.display_name);
+                                            let title_color = if item.enabled {
+                                                p.text_primary
+                                            } else {
+                                                p.text_muted
+                                            };
+                                            let title_resp = ui.add(
+                                                egui::Label::new(p.semibold(
+                                                    title,
+                                                    13.5,
+                                                    title_color,
+                                                ))
+                                                .sense(Sense::click()),
+                                            );
+                                            if title_resp.clicked() && mod_info.is_some() {
+                                                action = Some(LoadOrderAction::InspectMod(
+                                                    item.package_id.clone(),
+                                                ));
+                                            }
+                                            title_ctx_resp = Some(title_resp);
+
+                                            if is_missing {
+                                                pill_badge(
+                                                    ui,
+                                                    "Missing",
+                                                    p.crimson,
+                                                    p.crimson_dim,
+                                                    p.crimson_border,
+                                                );
+                                            }
+                                            if is_incompatible {
+                                                pill_badge(
+                                                    ui,
+                                                    "Outdated",
+                                                    p.accent,
+                                                    p.accent_dim,
+                                                    p.accent_border,
+                                                );
+                                            }
+                                            if mod_info
+                                                .map(|m| m.has_pending_workshop_update())
+                                                .unwrap_or(false)
+                                            {
+                                                pill_badge(
+                                                    ui,
+                                                    "Update",
+                                                    p.accent,
+                                                    p.accent_dim,
+                                                    p.accent_border,
+                                                );
+                                            }
+                                            if has_conflict
+                                                && clickable_badge(
+                                                    ui,
+                                                    "Conflict",
+                                                    p.accent,
+                                                    p.accent_dim,
+                                                    p.accent_border,
+                                                )
+                                                .on_hover_text("Inspect overlapping game files")
+                                                .clicked()
+                                            {
+                                                action = Some(LoadOrderAction::OpenConflicts);
+                                            }
+                                        });
+
+                                        let is_ws = mod_info
+                                            .map(|m| m.source == ModSource::Workshop)
+                                            .or_else(|| {
+                                                item.source
+                                                    .as_ref()
+                                                    .map(|s| *s == ModSource::Workshop)
+                                            })
+                                            .unwrap_or_else(|| {
+                                                item.package_id.starts_with("mod_workshop_package.")
+                                            });
+                                        let src_lbl = if is_ws { "Workshop" } else { "Local" };
+                                        let sub = if let Some(m) = mod_info {
+                                            let ver_trimmed =
+                                                m.version.trim().trim_start_matches(['v', 'V']);
+                                            let ver = if ver_trimmed.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" · v{ver_trimmed}")
+                                            };
+                                            let cats = if m.categories.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" · {}", m.categories.join(", "))
+                                            };
+                                            format!("by {} · {}{}{}", m.author, src_lbl, ver, cats)
+                                        } else {
+                                            format!("{} · {}", src_lbl, item.package_id)
+                                        };
+                                        ui.label(
+                                            RichText::new(sub).size(11.5).color(p.text_muted),
+                                        );
+                                        if let Some(ref note) = item.note {
+                                            let trimmed = note.trim();
+                                            if !trimmed.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("Note: {trimmed}"))
+                                                            .size(11.0)
+                                                            .color(p.accent),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                        }
+                                    });
+
+                                    // Right-aligned controls
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if toggle_switch(
+                                                ui,
+                                                egui::Id::new(("mod_toggle", &item.package_id)),
+                                                item.enabled,
+                                            )
+                                            .on_hover_text(if item.enabled {
+                                                "Disable mod (keeps slot)"
+                                            } else {
+                                                "Enable mod"
+                                            })
+                                            .clicked()
+                                            {
+                                                let next = items
+                                                    .iter()
+                                                    .map(|i| {
+                                                        let mut c = i.clone();
+                                                        if c.package_id == item.package_id {
+                                                            c.enabled = !c.enabled;
+                                                        }
+                                                        c
+                                                    })
+                                                    .collect();
+                                                action = Some(LoadOrderAction::UpdateItems(next));
+                                            }
+
+                                            if icon_button(
+                                                ui,
+                                                Icon::Trash,
+                                                "Remove from modpack",
+                                                p.text_muted,
+                                                p.crimson,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                let next = items
+                                                    .iter()
+                                                    .filter(|i| i.package_id != item.package_id)
+                                                    .cloned()
+                                                    .collect();
+                                                state.selected_ids.remove(&item.package_id);
+                                                action = Some(LoadOrderAction::UpdateItems(next));
+                                            }
+
+                                            let ws_url = mod_info
+                                                .and_then(|m| m.workshop_url.clone())
+                                                .or_else(|| {
+                                                    item.workshop_id
+                                                        .as_deref()
+                                                        .and_then(|id| id.parse::<u64>().ok())
+                                                        .or_else(|| {
+                                                            item.package_id
+                                                                .strip_prefix(
+                                                                    "mod_workshop_package.",
+                                                                )
+                                                                .and_then(|hex| {
+                                                                    u64::from_str_radix(hex, 16)
+                                                                        .ok()
+                                                                })
+                                                        })
+                                                        .map(|id| {
+                                                            format!(
+                                                                "https://steamcommunity.com/sharedfiles/filedetails/?id={id}"
+                                                            )
+                                                        })
+                                                });
+                                            if let Some(ref url) = ws_url {
+                                                if icon_button(
+                                                    ui,
+                                                    Icon::ExternalLink,
+                                                    "Open on Steam Workshop",
+                                                    p.text_muted,
+                                                    p.text_primary,
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    if let Err(e) = open_external_url(url) {
+                                                        action =
+                                                            Some(LoadOrderAction::Notify(e, true));
+                                                    }
+                                                }
+                                            }
+
+                                            if icon_button(
+                                                ui,
+                                                Icon::ChevronDown,
+                                                "Move Down",
+                                                p.text_secondary,
+                                                p.text_primary,
+                                                !is_filtered && idx + 1 < total,
+                                            )
+                                            .clicked()
+                                            {
+                                                let mut next = items.to_vec();
+                                                next.swap(idx, idx + 1);
+                                                action = Some(LoadOrderAction::UpdateItems(next));
+                                            }
+
+                                            if icon_button(
+                                                ui,
+                                                Icon::ChevronUp,
+                                                "Move Up",
+                                                p.text_secondary,
+                                                p.text_primary,
+                                                !is_filtered && idx > 0,
+                                            )
+                                            .clicked()
+                                            {
+                                                let mut next = items.to_vec();
+                                                next.swap(idx, idx - 1);
+                                                action = Some(LoadOrderAction::UpdateItems(next));
+                                            }
+                                        },
+                                    );
+                                });
                             })
                     })
                     .inner;
 
-                // Left 3px vertical priority spine
-                let spine_color = if idx < top_zone {
-                    AMBER
-                } else {
-                    Color32::from_rgb(52, 67, 94)
-                };
+                // Subtle hover border lift + left priority rail
                 let r = frame_resp.response.rect;
+                if let Some(pos) = pointer_pos {
+                    if r.contains(pos) && !is_selected && !is_dragging_this {
+                        ui.painter().rect_stroke(
+                            r,
+                            10.0,
+                            Stroke::new(1.0_f32, p.border_strong),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+                let spine_color = if is_missing {
+                    p.crimson
+                } else if !item.enabled {
+                    p.border_subtle
+                } else if idx < top_zone {
+                    p.accent
+                } else {
+                    p.border_strong
+                };
                 ui.painter().rect_filled(
                     egui::Rect::from_min_size(
-                        egui::pos2(r.left() + 1.0, r.top() + 6.0),
-                        Vec2::new(3.0, (r.height() - 12.0).max(4.0)),
+                        egui::pos2(r.left() + 1.5, r.top() + 8.0),
+                        Vec2::new(3.0, (r.height() - 16.0).max(4.0)),
                     ),
                     1.5,
                     spine_color,
                 );
 
-                // Attach right-click context menu ONLY to the title response (not the whole row rect!)
-                // so it never steals left-clicks from the toggle switch or Move Up/Down buttons.
+                // Context menu attached only to the title label so clicks never steal toggle/move events
                 if let Some(ctx_resp) = title_ctx_resp {
                     ctx_resp.context_menu(|ui| {
                         if !is_filtered && ui.button("Move to Top").clicked() {
@@ -635,26 +718,23 @@ pub fn render_load_order(
 
                 if state.dragging_idx.is_some() && !is_filtered {
                     if let Some(pos) = pointer_pos {
-                        if frame_resp.response.rect.contains(pos) {
-                            let insert_after = pos.y >= frame_resp.response.rect.center().y;
+                        if r.contains(pos) {
+                            let insert_after = pos.y >= r.center().y;
                             drop_target = Some((idx, insert_after));
                             let y = if insert_after {
-                                frame_resp.response.rect.bottom()
+                                r.bottom() + 2.0
                             } else {
-                                frame_resp.response.rect.top()
+                                r.top() - 2.0
                             };
                             ui.painter().line_segment(
                                 [
-                                    egui::pos2(frame_resp.response.rect.left() + 8.0, y),
-                                    egui::pos2(frame_resp.response.rect.right() - 8.0, y),
+                                    egui::pos2(r.left() + 8.0, y),
+                                    egui::pos2(r.right() - 8.0, y),
                                 ],
-                                Stroke::new(2.5_f32, AMBER),
+                                Stroke::new(2.5_f32, p.accent),
                             );
-                            ui.painter().circle_filled(
-                                egui::pos2(frame_resp.response.rect.left() + 8.0, y),
-                                3.5,
-                                AMBER,
-                            );
+                            ui.painter()
+                                .circle_filled(egui::pos2(r.left() + 8.0, y), 3.5, p.accent);
                         }
                     }
                 }
@@ -672,17 +752,19 @@ pub fn render_load_order(
                 .fixed_pos(pos + Vec2::new(14.0, 14.0))
                 .show(ui.ctx(), |ui| {
                     egui::Frame::NONE
-                        .fill(BG_SELECTED)
-                        .stroke(Stroke::new(1.0_f32, AMBER))
+                        .fill(p.selected)
+                        .stroke(Stroke::new(1.0_f32, p.accent))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(format!("#{:02}  {}", drag_idx + 1, name))
-                                    .size(12.0)
-                                    .color(TEXT_PRIMARY)
-                                    .strong(),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(p.mono_bold(
+                                    format!("#{:02}", drag_idx + 1),
+                                    11.5,
+                                    p.accent,
+                                ));
+                                ui.label(p.semibold(name, 12.0, p.text_primary));
+                            });
                         });
                 });
         }
@@ -711,7 +793,6 @@ pub fn render_load_order(
         state.dragging_idx = None;
     }
 
-    let _ = EMERALD;
     action
 }
 
@@ -720,28 +801,34 @@ pub fn render_mod_thumb(
     tex_opt: Option<&Option<egui::TextureHandle>>,
     size: f32,
 ) {
+    let p = palette(ui.ctx());
     if let Some(Some(tex)) = tex_opt {
-        ui.add(
-            egui::Image::new((tex.id(), egui::vec2(size, size)))
-                .corner_radius(CornerRadius::same(7)),
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        ui.painter().rect_filled(rect, 7.0, p.inset);
+        egui::Image::new((tex.id(), Vec2::splat(size)))
+            .corner_radius(CornerRadius::same(7))
+            .paint_at(ui, rect);
+        ui.painter().rect_stroke(
+            rect,
+            7.0,
+            Stroke::new(1.0_f32, p.border_subtle),
+            egui::StrokeKind::Inside,
         );
     } else {
-        egui::Frame::NONE
-            .fill(BG_INPUT)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(CornerRadius::same(7))
-            .show(ui, |ui| {
-                ui.allocate_ui(egui::vec2(size, size), |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            egui::RichText::new("MOD")
-                                .size(9.5)
-                                .color(TEXT_MUTED)
-                                .strong(),
-                        );
-                    });
-                });
-            });
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        ui.painter().rect_filled(rect, 7.0, p.inset);
+        ui.painter().rect_stroke(
+            rect,
+            7.0,
+            Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+        paint_icon(
+            ui.painter(),
+            rect.shrink(size * 0.2),
+            Icon::BoxCube,
+            p.text_muted,
+        );
     }
 }
 

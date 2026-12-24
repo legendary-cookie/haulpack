@@ -1,23 +1,30 @@
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui;
+use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 
 use crate::ets2::engine::open_external_url;
 use crate::types::{
     AppSettings, BackupEntry, CrashLogReport, ModInfo, ModSource, ProfileInfo, SystemStatus,
 };
+use crate::ui::icons::{icon_button, Icon};
 use crate::ui::load_order::render_mod_thumb;
 use crate::ui::theme::{
-    card_frame, pill_badge, primary_button as amber_button, quiet_badge,
-    secondary_button as subtle_button, secondary_button as teal_button, AMBER, AMBER_DIM,
-    BG_CARD as TEAL_DIM, BG_INPUT, BORDER, CRIMSON, CRIMSON_DIM, EMERALD as TEAL, TEXT_MUTED,
-    TEXT_PRIMARY,
+    card_frame, emerald_button, icon_action_button, kpi_tile, palette, pill_badge, primary_button,
+    quiet_badge, secondary_button, segmented_control, ActionVariant,
 };
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum SourceFilterTab {
+    #[default]
+    All,
+    Workshop,
+    Local,
+}
 
 #[derive(Default)]
 pub struct LibraryState {
     pub query: String,
-    pub source_filter: Option<ModSource>,
+    pub source_filter: SourceFilterTab,
 }
 
 #[derive(Default)]
@@ -28,16 +35,25 @@ pub struct ProfilesState {
 #[derive(Default)]
 pub struct SettingsDraft {
     pub loaded: bool,
+    pub light_theme: bool,
     pub ets2_docs_dir: String,
     pub local_mod_dir: String,
     pub steam_workshop_dir: String,
     pub steam_userdata_dir: String,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum CrashLevelTab {
+    #[default]
+    All,
+    Errors,
+    Warnings,
+}
+
 #[derive(Default)]
 pub struct CrashLogState {
     pub query: String,
-    pub level_filter: Option<String>,
+    pub level_filter: CrashLevelTab,
 }
 
 pub enum ViewAction {
@@ -52,6 +68,7 @@ pub enum ViewAction {
     ImportProfile(String),
     RestoreBackup(String),
     SaveSettings(AppSettings),
+    ToggleTheme(bool),
     RefreshCrashLog,
     DisableSuspectMod(String),
     Notify(String, bool),
@@ -69,63 +86,82 @@ pub fn render_library_view(
     downloads_count: usize,
     game_short_name: &str,
 ) -> Option<ViewAction> {
+    let p = palette(ui.ctx());
     let mut action = None;
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.heading("Mod Library");
+            ui.label(p.display("Mod Library", 24.0, p.text_primary));
             ui.label(
-                egui::RichText::new(format!(
+                RichText::new(format!(
                     "{} installed mods across Steam Workshop and local {} mod folder",
                     mods.len(),
                     game_short_name
                 ))
                 .size(12.0)
-                .color(TEXT_MUTED),
+                .color(p.text_muted),
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(amber_button("Rescan")).clicked() {
+            if icon_action_button(ui, Icon::Refresh, "Rescan", ActionVariant::Primary, true)
+                .clicked()
+            {
                 action = Some(ViewAction::RescanMods);
             }
             if downloads_count > 0
-                && ui
-                    .add(teal_button(&format!("Downloads ({downloads_count})")))
-                    .clicked()
+                && icon_action_button(
+                    ui,
+                    Icon::Download,
+                    &format!("Downloads ({downloads_count})"),
+                    ActionVariant::Emerald,
+                    true,
+                )
+                .clicked()
             {
                 action = Some(ViewAction::OpenDownloads);
             }
-            if ui.add(subtle_button("Mod Folder")).clicked() {
+            if icon_action_button(
+                ui,
+                Icon::Folder,
+                "Mod Folder",
+                ActionVariant::Secondary,
+                true,
+            )
+            .clicked()
+            {
                 action = Some(ViewAction::OpenModsFolder);
             }
-            if ui.add(subtle_button("Install .scs / .zip")).clicked() {
+            if icon_action_button(
+                ui,
+                Icon::Plus,
+                "Install .scs / .zip",
+                ActionVariant::Secondary,
+                true,
+            )
+            .clicked()
+            {
                 action = Some(ViewAction::InstallLocalMods);
             }
         });
     });
 
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut state.query)
-                .hint_text("Search by mod name, author, or category...")
-                .desired_width(340.0),
-        );
-        ui.selectable_value(&mut state.source_filter, None, "All");
-        ui.selectable_value(
-            &mut state.source_filter,
-            Some(ModSource::Workshop),
-            "Workshop",
-        );
-        ui.selectable_value(&mut state.source_filter, Some(ModSource::Local), "Local");
-    });
+    ui.add_space(4.0);
 
     let q = state.query.trim().to_lowercase();
     let filtered: Vec<&ModInfo> = mods
         .iter()
         .filter(|m| {
-            if let Some(ref sf) = state.source_filter {
-                if &m.source != sf {
-                    return false;
+            match state.source_filter {
+                SourceFilterTab::All => {}
+                SourceFilterTab::Workshop => {
+                    if m.source != ModSource::Workshop {
+                        return false;
+                    }
+                }
+                SourceFilterTab::Local => {
+                    if m.source != ModSource::Local {
+                        return false;
+                    }
                 }
             }
             if q.is_empty() {
@@ -137,36 +173,92 @@ pub fn render_library_view(
         })
         .collect();
 
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.query)
+                .hint_text("Search by mod name, author, or category...")
+                .desired_width(340.0),
+        );
+        if !state.query.is_empty()
+            && icon_button(
+                ui,
+                Icon::Close,
+                "Clear search",
+                p.text_muted,
+                p.text_primary,
+                true,
+            )
+            .clicked()
+        {
+            state.query.clear();
+        }
+        segmented_control(
+            ui,
+            &mut state.source_filter,
+            &[
+                (SourceFilterTab::All, "All"),
+                (SourceFilterTab::Workshop, "Workshop"),
+                (SourceFilterTab::Local, "Local"),
+            ],
+            false,
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            quiet_badge(ui, &format!("{} of {}", filtered.len(), mods.len()));
+        });
+    });
+
+    ui.add_space(4.0);
+
     let col_count = if ui.available_width() >= 960.0 { 3 } else { 2 };
-    let _ = quiet_badge;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if filtered.is_empty() {
+                card_frame(ui.ctx()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(p.semibold("No mods match this filter", 14.0, p.text_primary));
+                        ui.label(
+                            RichText::new("Clear the search box or switch source filter.")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(12.0);
+                    });
+                });
+                return;
+            }
+
             for chunk in filtered.chunks(col_count) {
                 ui.columns(col_count, |cols| {
                     for (col_idx, m) in chunk.iter().enumerate() {
                         cols[col_idx].add_space(2.0);
-                        card_frame().show(&mut cols[col_idx], |ui| {
-                            ui.horizontal(|ui| {
-                                render_mod_thumb(ui, textures.get(&m.package_id), 44.0);
+                        card_frame(cols[col_idx].ctx()).show(&mut cols[col_idx], |ui| {
+                            ui.set_min_height(114.0);
+                            ui.horizontal_top(|ui| {
+                                render_mod_thumb(ui, textures.get(&m.package_id), 46.0);
                                 ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
                                     let title_resp = ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&m.display_name)
-                                                .size(13.5)
-                                                .color(TEXT_PRIMARY)
-                                                .strong(),
-                                        )
+                                        egui::Label::new(p.semibold(
+                                            &m.display_name,
+                                            13.5,
+                                            p.text_primary,
+                                        ))
                                         .truncate()
-                                        .sense(egui::Sense::click()),
+                                        .sense(Sense::click()),
                                     );
                                     if title_resp.clicked() {
                                         action = Some(ViewAction::InspectMod(m.package_id.clone()));
                                     }
-                                    ui.label(
-                                        egui::RichText::new(format!("by {}", m.author))
-                                            .size(11.5)
-                                            .color(TEXT_MUTED),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("by {}", m.author))
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                        )
+                                        .truncate(),
                                     );
                                     ui.horizontal_wrapped(|ui| {
                                         if m.source == ModSource::Workshop {
@@ -180,30 +272,53 @@ pub fn render_library_view(
                                             quiet_badge(ui, &format!("v{ver_trimmed}"));
                                         }
                                         if incompatible_ids.contains(&m.package_id) {
-                                            pill_badge(ui, "Outdated", AMBER, AMBER_DIM, AMBER);
+                                            pill_badge(
+                                                ui,
+                                                "Outdated",
+                                                p.accent,
+                                                p.accent_dim,
+                                                p.accent_border,
+                                            );
                                         }
                                         if m.has_pending_workshop_update() {
-                                            pill_badge(ui, "Update", AMBER, AMBER_DIM, AMBER);
+                                            pill_badge(
+                                                ui,
+                                                "Update",
+                                                p.accent,
+                                                p.accent_dim,
+                                                p.accent_border,
+                                            );
                                         }
-                                        for c in m.categories.iter().take(2) {
-                                            quiet_badge(ui, c);
+                                        if let Some(cat) = m.categories.first() {
+                                            quiet_badge(ui, cat);
                                         }
                                     });
                                 });
                             });
-                            ui.add_space(4.0);
+
+                            ui.add_space(6.0);
+                            let sep_rect = ui.available_rect_before_wrap();
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(sep_rect.left(), sep_rect.top()),
+                                    egui::pos2(sep_rect.right(), sep_rect.top()),
+                                ],
+                                Stroke::new(1.0_f32, p.border_subtle),
+                            );
+                            ui.add_space(6.0);
+
                             ui.horizontal(|ui| {
                                 let short_id = m
                                     .workshop_id
                                     .as_deref()
-                                    .map(|id| format!("Workshop #{id}"))
+                                    .map(|id| format!("#{id}"))
                                     .unwrap_or_else(|| m.package_id.clone());
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(short_id)
+                                        RichText::new(short_id)
                                             .monospace()
                                             .size(10.5)
-                                            .color(TEXT_MUTED),
+                                            .color(p.text_muted),
                                     )
                                     .truncate(),
                                 );
@@ -213,20 +328,38 @@ pub fn render_library_view(
                                         if has_active_pack {
                                             let in_pack = active_pack_ids.contains(&m.package_id);
                                             if in_pack {
-                                                if ui.add(teal_button("In Pack")).clicked() {
+                                                if ui
+                                                    .add(emerald_button(ui.ctx(), "In Pack"))
+                                                    .on_hover_text(
+                                                        "Click to remove from active pack",
+                                                    )
+                                                    .clicked()
+                                                {
                                                     action =
                                                         Some(ViewAction::RemoveModFromActivePack(
                                                             m.package_id.clone(),
                                                         ));
                                                 }
-                                            } else if ui.add(amber_button("+ Add")).clicked() {
+                                            } else if ui
+                                                .add(primary_button(ui.ctx(), "+ Add"))
+                                                .clicked()
+                                            {
                                                 action = Some(ViewAction::AddModToActivePack(
                                                     (*m).clone(),
                                                 ));
                                             }
                                         }
                                         if let Some(ref url) = m.workshop_url {
-                                            if ui.add(subtle_button("Workshop")).clicked() {
+                                            if icon_button(
+                                                ui,
+                                                Icon::ExternalLink,
+                                                "Open on Steam Workshop",
+                                                p.text_muted,
+                                                p.text_primary,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
                                                 if let Err(e) = open_external_url(url) {
                                                     action = Some(ViewAction::Notify(e, true));
                                                 }
@@ -238,6 +371,7 @@ pub fn render_library_view(
                         });
                     }
                 });
+                ui.add_space(4.0);
             }
         });
 
@@ -251,73 +385,78 @@ pub fn render_profiles_view(
     backups: &[BackupEntry],
     game_short_name: &str,
 ) -> Option<ViewAction> {
+    let p = palette(ui.ctx());
     let mut action = None;
 
-    ui.heading(format!("{game_short_name} Profiles & Backups"));
+    ui.label(p.display(
+        format!("{game_short_name} Profiles & Backups"),
+        24.0,
+        p.text_primary,
+    ));
     ui.label(
-        egui::RichText::new(
+        RichText::new(
             "Import your current in-game load order as a HaulPack, or restore a previous profile.sii backup.",
         )
         .size(12.0)
-        .color(TEXT_MUTED),
+        .color(p.text_muted),
     );
 
-    ui.add_space(6.0);
-    ui.label(egui::RichText::new(format!("Detected {game_short_name} Profiles")).strong());
+    ui.add_space(10.0);
+    ui.label(p.semibold(
+        format!("Detected {game_short_name} Profiles"),
+        13.5,
+        p.text_secondary,
+    ));
 
     if profiles.is_empty() {
-        card_frame().show(ui, |ui| {
+        card_frame(ui.ctx()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(
-                egui::RichText::new(format!(
-                    "No {game_short_name} profiles detected. Check your paths in Settings."
+                RichText::new(format!(
+                    "No {game_short_name} profiles detected. Verify your game paths in Settings."
                 ))
-                .color(TEXT_MUTED),
+                .color(p.text_muted),
             );
         });
     } else {
         for chunk in profiles.chunks(2) {
             ui.columns(2, |cols| {
-                for (i, p) in chunk.iter().enumerate() {
-                    card_frame().show(&mut cols[i], |ui| {
+                for (i, prof) in chunk.iter().enumerate() {
+                    card_frame(cols[i].ctx()).show(&mut cols[i], |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&p.profile_name)
-                                    .size(15.0)
-                                    .color(TEXT_PRIMARY)
-                                    .strong(),
-                            );
+                            ui.label(p.semibold(&prof.profile_name, 15.5, p.text_primary));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let lbl = if p.storage_type == "steam_cloud" {
+                                    let lbl = if prof.storage_type == "steam_cloud" {
                                         "Steam Cloud"
                                     } else {
                                         "Local"
                                     };
-                                    pill_badge(ui, lbl, TEAL, TEAL_DIM, TEAL);
+                                    pill_badge(ui, lbl, p.emerald, p.emerald_dim, p.emerald_border);
                                 },
                             );
                         });
-                        let comp = if p.company_name.is_empty() {
+                        let comp = if prof.company_name.is_empty() {
                             String::new()
                         } else {
-                            format!("Company: {} · ", p.company_name)
+                            format!("Company: {} · ", prof.company_name)
                         };
                         ui.label(
-                            egui::RichText::new(format!("{comp}{} active mods", p.mod_count))
+                            RichText::new(format!("{comp}{} active mods", prof.mod_count))
                                 .size(12.0)
-                                .color(AMBER),
+                                .color(p.accent),
                         );
-                        ui.add_space(6.0);
-                        if p.is_corrupted {
-                            let badge_text = if p
+                        ui.add_space(8.0);
+                        if prof.is_corrupted {
+                            let badge_text = if prof
                                 .unreadable_reason
                                 .as_deref()
                                 .map(|r| r.contains("BSII"))
                                 .unwrap_or(false)
                             {
                                 "Binary BSII profile.sii"
-                            } else if p
+                            } else if prof
                                 .unreadable_reason
                                 .as_deref()
                                 .map(|r| {
@@ -330,54 +469,71 @@ pub fn render_profiles_view(
                             } else {
                                 "Corrupted profile.sii"
                             };
-                            pill_badge(ui, badge_text, CRIMSON, CRIMSON_DIM, CRIMSON);
-                            let hint = p
+                            pill_badge(ui, badge_text, p.crimson, p.crimson_dim, p.crimson_border);
+                            let hint = prof
                                 .unreadable_reason
                                 .as_deref()
                                 .unwrap_or("Restore a backup below to recover this profile.");
-                            ui.label(egui::RichText::new(hint).size(11.5).color(TEXT_MUTED));
-                        } else if ui
-                            .add(amber_button("Import Load Order as Modpack"))
-                            .clicked()
+                            ui.label(RichText::new(hint).size(11.5).color(p.text_muted));
+                        } else if icon_action_button(
+                            ui,
+                            Icon::Download,
+                            "Import Load Order as Modpack",
+                            ActionVariant::Primary,
+                            true,
+                        )
+                        .clicked()
                         {
-                            action = Some(ViewAction::ImportProfile(p.id.clone()));
+                            action = Some(ViewAction::ImportProfile(prof.id.clone()));
                         }
                     });
                 }
             });
+            ui.add_space(4.0);
         }
     }
 
-    ui.add_space(10.0);
+    ui.add_space(12.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Automatic Profile Backups").strong());
+        ui.label(p.semibold("Automatic Profile Backups", 13.5, p.text_secondary));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(subtle_button("Open Backups Folder")).clicked() {
+            if icon_action_button(
+                ui,
+                Icon::Folder,
+                "Open Backups Folder",
+                ActionVariant::Secondary,
+                true,
+            )
+            .clicked()
+            {
                 action = Some(ViewAction::OpenBackupsFolder);
             }
         });
     });
 
     if backups.is_empty() {
-        card_frame().show(ui, |ui| {
+        card_frame(ui.ctx()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(
-                egui::RichText::new(
-                    "No backups yet for this game. HaulPack automatically creates a backup every time you apply a modpack.",
+                RichText::new(
+                    "No backups yet for this game. HaulPack creates a verified backup every time you apply a modpack.",
                 )
                 .size(12.0)
-                .color(TEXT_MUTED),
+                .color(p.text_muted),
             );
         });
     } else {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
                 for b in backups {
-                    card_frame().show(ui, |ui| {
+                    card_frame(ui.ctx()).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(&b.profile_name).strong());
+                                    ui.label(p.semibold(&b.profile_name, 13.5, p.text_primary));
                                     let g_lbl =
                                         b.game.unwrap_or(crate::types::GameId::Ets2).short_name();
                                     quiet_badge(ui, g_lbl);
@@ -390,28 +546,34 @@ pub fn render_profiles_view(
                                     })
                                     .unwrap_or_else(|_| b.created_at.clone());
                                 ui.label(
-                                    egui::RichText::new(format!(
+                                    RichText::new(format!(
                                         "{} · {:.1} KB",
                                         nice_time,
                                         b.size_bytes as f64 / 1024.0
                                     ))
                                     .monospace()
                                     .size(11.5)
-                                    .color(TEXT_MUTED),
+                                    .color(p.text_muted),
                                 );
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if state.confirm_restore_id.as_deref() == Some(&b.id) {
-                                        if ui.add(subtle_button("Cancel")).clicked() {
+                                        if ui.add(secondary_button(ui.ctx(), "Cancel")).clicked() {
                                             state.confirm_restore_id = None;
                                         }
-                                        if ui.add(amber_button("Confirm Restore?")).clicked() {
+                                        if ui
+                                            .add(primary_button(ui.ctx(), "Confirm Restore"))
+                                            .clicked()
+                                        {
                                             state.confirm_restore_id = None;
                                             action = Some(ViewAction::RestoreBackup(b.id.clone()));
                                         }
-                                    } else if ui.add(subtle_button("Restore")).clicked() {
+                                    } else if ui
+                                        .add(secondary_button(ui.ctx(), "Restore"))
+                                        .clicked()
+                                    {
                                         state.confirm_restore_id = Some(b.id.clone());
                                     }
                                 },
@@ -422,7 +584,6 @@ pub fn render_profiles_view(
             });
     }
 
-    let _ = teal_button;
     action
 }
 
@@ -432,7 +593,9 @@ pub fn render_settings_view(
     current_settings: &AppSettings,
     status: &SystemStatus,
 ) -> Option<ViewAction> {
+    let p = palette(ui.ctx());
     if !draft.loaded {
+        draft.light_theme = current_settings.light_theme;
         let ov = match current_settings.active_game {
             crate::types::GameId::Ets2 => &current_settings.ets2_paths,
             crate::types::GameId::Ats => &current_settings.ats_paths,
@@ -480,31 +643,82 @@ pub fn render_settings_view(
     let game_short = current_settings.active_game.short_name();
     let app_id = current_settings.active_game.steam_app_id();
     let mut action = None;
-    ui.heading("Settings");
+
+    ui.label(p.display("Settings", 24.0, p.text_primary));
     ui.label(
-        egui::RichText::new(format!(
-            "Leave fields blank to use auto-detected {game_short} and Steam directories."
+        RichText::new(format!(
+            "Configure theme appearance and optional directory overrides for {game_short} and Steam."
         ))
         .size(12.0)
-        .color(TEXT_MUTED),
+        .color(p.text_muted),
     );
+    ui.add_space(8.0);
 
-    card_frame().show(ui, |ui| {
+    // Appearance Card
+    card_frame(ui.ctx()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(p.semibold("Appearance", 14.0, p.text_primary));
+                ui.label(
+                    RichText::new("Switch between Carbon Night (cab telemetry) and Dispatch Paper (daylight).")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut light = current_settings.light_theme;
+                if segmented_control(
+                    ui,
+                    &mut light,
+                    &[(false, "Carbon Night"), (true, "Dispatch Paper")],
+                    false,
+                ) {
+                    draft.light_theme = light;
+                    action = Some(ViewAction::ToggleTheme(light));
+                }
+            });
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // Directories Card
+    card_frame(ui.ctx()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(p.semibold(
+            format!("{game_short} & Steam Directories"),
+            14.0,
+            p.text_primary,
+        ));
+        ui.label(
+            RichText::new(
+                "Leave any path blank to use automatic Windows Registry and VDF detection.",
+            )
+            .size(11.5)
+            .color(p.text_muted),
+        );
+        ui.add_space(6.0);
+
         let mut path_row = |label: &str, val: &mut String, hint: Option<&str>| {
-            ui.label(egui::RichText::new(label).size(12.5).strong());
+            ui.label(p.semibold(label, 12.0, p.text_secondary));
             ui.horizontal(|ui| {
+                let avail = (ui.available_width() - 108.0).max(260.0);
                 ui.add(
                     egui::TextEdit::singleline(val)
                         .hint_text(hint.unwrap_or("Auto-detect"))
                         .font(egui::TextStyle::Monospace)
-                        .desired_width(480.0),
+                        .desired_width(avail),
                 );
-                if ui.add(subtle_button("Browse...")).clicked() {
+                if icon_action_button(ui, Icon::Folder, "Browse", ActionVariant::Secondary, true)
+                    .clicked()
+                {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         *val = dir.to_string_lossy().into_owned();
                     }
                 }
             });
+            ui.add_space(4.0);
         };
 
         path_row(
@@ -529,34 +743,44 @@ pub fn render_settings_view(
         );
 
         ui.add_space(6.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(amber_button("Save & Rescan")).clicked() {
-                let opt = |s: &str| {
-                    let t = s.trim();
-                    if t.is_empty() {
-                        None
-                    } else {
-                        Some(t.to_string())
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_action_button(
+                    ui,
+                    Icon::Check,
+                    "Save & Rescan",
+                    ActionVariant::Primary,
+                    true,
+                )
+                .clicked()
+                {
+                    let opt = |s: &str| {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    };
+                    let mut next_settings = current_settings.clone();
+                    let ov = crate::types::GamePathOverrides {
+                        docs_dir: opt(&draft.ets2_docs_dir),
+                        local_mod_dir: opt(&draft.local_mod_dir),
+                        steam_workshop_dir: opt(&draft.steam_workshop_dir),
+                    };
+                    match current_settings.active_game {
+                        crate::types::GameId::Ets2 => {
+                            next_settings.ets2_paths = ov;
+                            next_settings.ets2_docs_dir = None;
+                            next_settings.local_mod_dir = None;
+                            next_settings.steam_workshop_dir = None;
+                        }
+                        crate::types::GameId::Ats => next_settings.ats_paths = ov,
                     }
-                };
-                let mut next_settings = current_settings.clone();
-                let ov = crate::types::GamePathOverrides {
-                    docs_dir: opt(&draft.ets2_docs_dir),
-                    local_mod_dir: opt(&draft.local_mod_dir),
-                    steam_workshop_dir: opt(&draft.steam_workshop_dir),
-                };
-                match current_settings.active_game {
-                    crate::types::GameId::Ets2 => {
-                        next_settings.ets2_paths = ov;
-                        next_settings.ets2_docs_dir = None;
-                        next_settings.local_mod_dir = None;
-                        next_settings.steam_workshop_dir = None;
-                    }
-                    crate::types::GameId::Ats => next_settings.ats_paths = ov,
+                    next_settings.steam_userdata_dir = opt(&draft.steam_userdata_dir);
+                    action = Some(ViewAction::SaveSettings(next_settings));
                 }
-                next_settings.steam_userdata_dir = opt(&draft.steam_userdata_dir);
-                action = Some(ViewAction::SaveSettings(next_settings));
-            }
+            });
         });
     });
 
@@ -569,26 +793,51 @@ pub fn render_crash_log_view(
     report: &CrashLogReport,
     has_active_pack: bool,
 ) -> Option<ViewAction> {
+    let p = palette(ui.ctx());
     let mut action = None;
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.heading("Crash & Error Analyzer");
+            ui.horizontal(|ui| {
+                ui.label(p.display("Crash & Error Analyzer", 24.0, p.text_primary));
+                if report.crash_file_exists {
+                    pill_badge(
+                        ui,
+                        "game.crash.txt present",
+                        p.crimson,
+                        p.crimson_dim,
+                        p.crimson_border,
+                    );
+                }
+            });
             let summary = if !report.log_exists {
                 "No game.log.txt found yet. Launch the game at least once.".to_string()
             } else {
                 format!(
-                    "{} errors · {} warnings in latest game.log.txt",
-                    report.error_count, report.warning_count
+                    "Parsed latest game.log.txt · {} errors, {} warnings, {} suspect mod(s)",
+                    report.error_count,
+                    report.warning_count,
+                    report.suspects.len()
                 )
             };
-            ui.label(egui::RichText::new(summary).size(12.0).color(TEXT_MUTED));
+            ui.label(RichText::new(summary).size(12.0).color(p.text_muted));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(amber_button("Refresh")).clicked() {
+            if icon_action_button(ui, Icon::Refresh, "Refresh", ActionVariant::Primary, true)
+                .clicked()
+            {
                 action = Some(ViewAction::RefreshCrashLog);
             }
-            if report.log_exists && ui.add(subtle_button("Copy Summary")).clicked() {
+            if report.log_exists
+                && icon_action_button(
+                    ui,
+                    Icon::Copy,
+                    "Copy Summary",
+                    ActionVariant::Secondary,
+                    true,
+                )
+                .clicked()
+            {
                 let mut lines = vec![format!(
                     "HaulPack Crash Summary: {} errors, {} warnings",
                     report.error_count, report.warning_count
@@ -608,25 +857,55 @@ pub fn render_crash_log_view(
                     }
                 }
             }
-            if report.crash_file_exists {
-                pill_badge(ui, "game.crash.txt present", CRIMSON, CRIMSON_DIM, CRIMSON);
-            }
         });
+    });
+
+    ui.add_space(6.0);
+
+    // 3-Column Diagnostic Telemetry Strip
+    ui.columns(3, |cols| {
+        kpi_tile(
+            &mut cols[0],
+            &report.error_count.to_string(),
+            "Log Errors",
+            if report.error_count > 0 {
+                p.crimson
+            } else {
+                p.emerald
+            },
+        );
+        kpi_tile(
+            &mut cols[1],
+            &report.warning_count.to_string(),
+            "Log Warnings",
+            if report.warning_count > 0 {
+                p.accent
+            } else {
+                p.text_primary
+            },
+        );
+        kpi_tile(
+            &mut cols[2],
+            &report.suspects.len().to_string(),
+            "Suspect Mods Ranked",
+            if report.suspects.is_empty() {
+                p.emerald
+            } else {
+                p.accent
+            },
+        );
     });
 
     if let Some(ref summary) = report.crash_summary {
         ui.add_space(6.0);
         egui::Frame::NONE
-            .fill(CRIMSON_DIM)
-            .stroke(eframe::egui::Stroke::new(1.0_f32, CRIMSON))
-            .corner_radius(eframe::egui::CornerRadius::same(8))
-            .inner_margin(eframe::egui::Margin::same(12))
+            .fill(p.crimson_dim)
+            .stroke(Stroke::new(1.0_f32, p.crimson_border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(12))
             .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Latest game.crash.txt Summary")
-                        .color(CRIMSON)
-                        .strong(),
-                );
+                ui.set_min_width(ui.available_width());
+                ui.label(p.semibold("Latest game.crash.txt Summary", 13.0, p.crimson));
                 let mut meta_parts = Vec::new();
                 if let Some(ref ts) = summary.timestamp {
                     meta_parts.push(format!("Time: {ts}"));
@@ -642,20 +921,20 @@ pub fn render_crash_log_view(
                 }
                 if !meta_parts.is_empty() {
                     ui.label(
-                        egui::RichText::new(meta_parts.join(" · "))
+                        RichText::new(meta_parts.join(" · "))
                             .monospace()
                             .size(11.5)
-                            .color(TEXT_PRIMARY),
+                            .color(p.text_primary),
                     );
                 }
                 if !summary.mod_references.is_empty() {
                     ui.label(
-                        egui::RichText::new(format!(
+                        RichText::new(format!(
                             "Referenced mods: {}",
                             summary.mod_references.join(", ")
                         ))
                         .size(11.5)
-                        .color(AMBER),
+                        .color(p.accent),
                     );
                 }
             });
@@ -663,34 +942,59 @@ pub fn render_crash_log_view(
 
     if !report.suspects.is_empty() {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Suspect Mods").strong());
+        ui.label(p.semibold("Suspect Mods", 13.0, p.text_secondary));
         for s in &report.suspects {
-            card_frame().show(ui, |ui| {
+            let resp = card_frame(ui.ctx()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&s.display_name).strong());
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} errors · {} warnings",
-                                s.error_count, s.warning_count
-                            ))
-                            .size(11.5)
-                            .color(if s.error_count > 0 {
-                                CRIMSON
-                            } else {
-                                AMBER
-                            }),
-                        );
+                        ui.label(p.semibold(&s.display_name, 13.5, p.text_primary));
+                        ui.horizontal(|ui| {
+                            if s.error_count > 0 {
+                                let lbl = if s.error_count == 1 {
+                                    "1 error".to_string()
+                                } else {
+                                    format!("{} errors", s.error_count)
+                                };
+                                pill_badge(ui, &lbl, p.crimson, p.crimson_dim, p.crimson_border);
+                            }
+                            if s.warning_count > 0 {
+                                let lbl = if s.warning_count == 1 {
+                                    "1 warning".to_string()
+                                } else {
+                                    format!("{} warnings", s.warning_count)
+                                };
+                                pill_badge(ui, &lbl, p.accent, p.accent_dim, p.accent_border);
+                            }
+                        });
                     });
                     if has_active_pack {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(subtle_button("Disable in Active Pack")).clicked() {
+                            if ui
+                                .add(secondary_button(ui.ctx(), "Disable in Active Pack"))
+                                .clicked()
+                            {
                                 action = Some(ViewAction::DisableSuspectMod(s.package_id.clone()));
                             }
                         });
                     }
                 });
             });
+            let r = resp.response.rect;
+            let rail = if s.error_count > 0 {
+                p.crimson
+            } else {
+                p.accent
+            };
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(r.left() + 1.5, r.top() + 8.0),
+                    Vec2::new(3.0, (r.height() - 16.0).max(4.0)),
+                ),
+                1.5,
+                rail,
+            );
         }
     }
 
@@ -701,65 +1005,95 @@ pub fn render_crash_log_view(
                 .hint_text("Filter log lines...")
                 .desired_width(300.0),
         );
-        ui.selectable_value(&mut state.level_filter, None, "All");
-        ui.selectable_value(
+        segmented_control(
+            ui,
             &mut state.level_filter,
-            Some("ERROR".to_string()),
-            "Errors only",
-        );
-        ui.selectable_value(
-            &mut state.level_filter,
-            Some("WARNING".to_string()),
-            "Warnings only",
+            &[
+                (CrashLevelTab::All, "All"),
+                (CrashLevelTab::Errors, "Errors"),
+                (CrashLevelTab::Warnings, "Warnings"),
+            ],
+            false,
         );
     });
 
+    ui.add_space(4.0);
     let q = state.query.trim().to_lowercase();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             for ent in report.entries.iter().rev() {
-                if let Some(ref lf) = state.level_filter {
-                    if &ent.level != lf {
-                        continue;
+                match state.level_filter {
+                    CrashLevelTab::All => {}
+                    CrashLevelTab::Errors => {
+                        if ent.level != "ERROR" {
+                            continue;
+                        }
+                    }
+                    CrashLevelTab::Warnings => {
+                        if ent.level != "WARNING" {
+                            continue;
+                        }
                     }
                 }
                 if !q.is_empty() && !ent.text.to_lowercase().contains(&q) {
                     continue;
                 }
                 let is_err = ent.level == "ERROR";
-                egui::Frame::NONE
-                    .fill(BG_INPUT)
-                    .stroke(eframe::egui::Stroke::new(
+                let row_resp = egui::Frame::NONE
+                    .fill(p.inset)
+                    .stroke(Stroke::new(
                         1.0_f32,
-                        if is_err { CRIMSON_DIM } else { BORDER },
+                        if is_err {
+                            p.crimson_border
+                        } else {
+                            p.border_subtle
+                        },
                     ))
-                    .corner_radius(eframe::egui::CornerRadius::same(6))
-                    .inner_margin(eframe::egui::Margin::symmetric(10, 6))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 10,
+                        top: 6,
+                        bottom: 6,
+                    })
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal_top(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("L{}", ent.line_number))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(TEXT_MUTED),
+                            ui.add_sized(
+                                Vec2::new(48.0, 18.0),
+                                egui::Label::new(p.mono_bold(
+                                    format!("L{}", ent.line_number),
+                                    11.0,
+                                    p.text_muted,
+                                )),
                             );
                             if is_err {
-                                pill_badge(ui, "ERROR", CRIMSON, CRIMSON_DIM, CRIMSON);
+                                pill_badge(ui, "ERR", p.crimson, p.crimson_dim, p.crimson_border);
                             } else {
-                                pill_badge(ui, "WARN", AMBER, AMBER_DIM, AMBER);
+                                pill_badge(ui, "WRN", p.accent, p.accent_dim, p.accent_border);
                             }
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(&ent.text)
+                                    RichText::new(&ent.text)
                                         .monospace()
                                         .size(11.5)
-                                        .color(TEXT_PRIMARY),
+                                        .color(p.text_primary),
                                 )
                                 .wrap(),
                             );
                         });
                     });
+                let rr = row_resp.response.rect;
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(rr.left() + 1.5, rr.top() + 5.0),
+                        Vec2::new(2.5, (rr.height() - 10.0).max(4.0)),
+                    ),
+                    1.0,
+                    if is_err { p.crimson } else { p.accent },
+                );
             }
         });
 

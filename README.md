@@ -28,6 +28,7 @@ Download the latest portable `HaulPack.exe` (with `.sha256` checksum) from [GitH
 | **Downloads Watcher** | Supported | Auto-detects `.scs`, `.zip`, `.7z`, and `.rar` bundles in Downloads with locale-safe `tar -tvf` validation, glob/symlink rejection, 4 GiB/file & 8 GiB/archive caps, and transactional rollback |
 | **Crash & Error Analyzer** | Supported | Lossy UTF-8 `game.log.txt` & `game.crash.txt` analyzer (extracts last crash timestamp, exception code/address, fault module, and mod references) ranking suspect mods with 1-click Disable |
 | **Profile Safety (ETS2 & ATS)** | Supported | Isolated ETS2/ATS packs, backups, settings & profile IDs, live pre-apply filesystem validation, `ScsC` AES-256-CBC decryption (writes ETS2-native plaintext `SiiNunit`), running-game guard, fail-closed pre-restore backups, Steam Cloud sync notice (keep game closed until sync finishes), and `.corrupt.bak` store recovery banner |
+| **Dual-Theme Native Console UI** | Supported | Live-switchable **Carbon Night** (matte carbon + Highway Amber) and WCAG AA **Dispatch Paper** light theme, DIN-inspired `Bahnschrift` / `Segoe UI Semibold` typography, custom vector icons, proportional segmented controls, 3-tile crash telemetry, and accessible focus rings |
 
 ## Build & Test from Source
 ```powershell

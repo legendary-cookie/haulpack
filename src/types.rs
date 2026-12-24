@@ -300,6 +300,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub active_game: GameId,
     #[serde(default)]
+    pub light_theme: bool,
+    #[serde(default)]
     pub ets2_paths: GamePathOverrides,
     #[serde(default)]
     pub ats_paths: GamePathOverrides,

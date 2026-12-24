@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{self, CornerRadius, Margin, Stroke};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 
 use crate::ets2::downloads::{DownloadCandidate, DownloadKind};
 use crate::ets2::engine::{open_external_url, Engine};
@@ -11,11 +11,10 @@ use crate::types::{
 };
 use crate::ui::load_order::render_mod_thumb;
 use crate::ui::theme::{
-    danger_button, modal_backdrop, pill_badge, primary_button as amber_button, quiet_badge,
-    secondary_button as subtle_button, secondary_button as teal_button, AMBER, AMBER_DIM, BG_CAB,
-    BG_CARD as TEAL_DIM, BG_INPUT, BORDER, CRIMSON, CRIMSON_DIM, EMERALD as TEAL, TEXT_MUTED,
-    TEXT_PRIMARY,
+    emerald_button, kpi_tile, modal_backdrop, palette, pill_badge, primary_button, quiet_badge,
+    secondary_button, segmented_control,
 };
+use crate::ui::views::SourceFilterTab;
 
 #[derive(Default)]
 pub struct ShareModalState {
@@ -71,7 +70,7 @@ pub struct ApplyModalState {
 pub struct AddModsModalState {
     pub open: bool,
     pub query: String,
-    pub source_filter: Option<ModSource>,
+    pub source_filter: SourceFilterTab,
 }
 
 pub enum ModalAction {
@@ -108,16 +107,16 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
     if !state.open {
         return None;
     }
+    let p = palette(ctx);
     modal_backdrop(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.open = false;
         return None;
     }
-    let _ = quiet_badge;
     let mut action: Option<ModalAction> = None;
     let mut keep_open = state.open;
 
-    egui::Window::new(format!("Copy Load Order — {}", state.pack_name))
+    egui::Window::new(format!("Share Load Order · {}", state.pack_name))
         .order(egui::Order::Foreground)
         .open(&mut keep_open)
         .collapsible(false)
@@ -126,24 +125,16 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(state.tab == ShareTab::Code, "Share Code (Compact)")
-                    .clicked()
-                {
-                    state.tab = ShareTab::Code;
-                }
-                if ui
-                    .selectable_label(state.tab == ShareTab::Text, "Discord / Reddit List")
-                    .clicked()
-                {
-                    state.tab = ShareTab::Text;
-                }
-                if ui
-                    .selectable_label(state.tab == ShareTab::Json, ".haulpack.json")
-                    .clicked()
-                {
-                    state.tab = ShareTab::Json;
-                }
+                segmented_control(
+                    ui,
+                    &mut state.tab,
+                    &[
+                        (ShareTab::Code, "Share Code"),
+                        (ShareTab::Text, "Discord / Reddit"),
+                        (ShareTab::Json, ".haulpack.json"),
+                    ],
+                    false,
+                );
 
                 if state.tab == ShareTab::Text {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -154,24 +145,23 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
 
             if let Some((done, total)) = state.hashing_progress {
                 egui::Frame::NONE
-                    .fill(AMBER_DIM)
-                    .stroke(Stroke::new(1.0_f32, AMBER))
+                    .fill(p.accent_dim)
+                    .stroke(Stroke::new(1.0_f32, p.accent_border))
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(8))
+                    .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
+                            ui.label(p.semibold(
+                                format!(
                                     "Computing full SHA-256 Convoy fingerprints ({done}/{total})..."
-                                ))
-                                .size(12.0)
-                                .color(AMBER)
-                                .strong(),
-                            );
+                                ),
+                                12.0,
+                                p.accent,
+                            ));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.add(subtle_button("Cancel")).clicked() {
+                                    if ui.add(secondary_button(ctx, "Cancel")).clicked() {
                                         action = Some(ModalAction::CancelShareHashing);
                                     }
                                 },
@@ -208,23 +198,23 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
 
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(
+                    RichText::new(
                         "Top (#01) = highest priority. Friends can paste this into HaulPack.",
                     )
                     .size(11.5)
-                    .color(TEXT_MUTED),
+                    .color(p.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let has_export = state.export_data.is_some();
                     if ui
-                        .add_enabled(has_export, amber_button("Copy to Clipboard"))
+                        .add_enabled(has_export, primary_button(ctx, "Copy to Clipboard"))
                         .clicked()
                     {
                         match arboard::Clipboard::new() {
                             Ok(mut cb) => match cb.set_text(display_text.clone()) {
                                 Ok(()) => {
                                     action = Some(ModalAction::Notify(
-                                        "Copied load order to clipboard!".into(),
+                                        "Copied load order to clipboard".into(),
                                         false,
                                     ));
                                 }
@@ -245,7 +235,7 @@ pub fn render_share_modal(ctx: &egui::Context, state: &mut ShareModalState) -> O
                     }
                     if state.tab == ShareTab::Json
                         && ui
-                            .add_enabled(has_export, subtle_button("Save .json"))
+                            .add_enabled(has_export, secondary_button(ctx, "Save .json"))
                             .clicked()
                     {
                         let slug: String = state
@@ -285,6 +275,7 @@ pub fn render_paste_modal(
     if !state.open {
         return None;
     }
+    let p = palette(ctx);
     modal_backdrop(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         *state = PasteModalState::default();
@@ -326,14 +317,14 @@ pub fn render_paste_modal(
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(
+                    RichText::new(
                         "Supports HAULPACK1:... codes, .haulpack.json, profile.sii, or Discord/Reddit lists.",
                     )
                     .size(11.5)
-                    .color(TEXT_MUTED),
+                    .color(p.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(subtle_button("Load File")).clicked() {
+                    if ui.add(secondary_button(ctx, "Load File")).clicked() {
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("Load Order", &["json", "txt", "sii"])
                             .pick_file()
@@ -343,7 +334,7 @@ pub fn render_paste_modal(
                             }
                         }
                     }
-                    if ui.add(subtle_button("Paste Clipboard")).clicked() {
+                    if ui.add(secondary_button(ctx, "Paste Clipboard")).clicked() {
                         if let Ok(mut cb) = arboard::Clipboard::new() {
                             if let Ok(txt) = cb.get_text() {
                                 state.input = txt;
@@ -357,7 +348,7 @@ pub fn render_paste_modal(
                             "Fetch Workshop Collection"
                         };
                         if ui
-                            .add_enabled(!state.fetching_collection, teal_button(lbl))
+                            .add_enabled(!state.fetching_collection, emerald_button(ctx, lbl))
                             .clicked()
                         {
                             state.fetching_collection = true;
@@ -381,35 +372,34 @@ pub fn render_paste_modal(
 
             if let Some(ref err) = state.parse_error {
                 egui::Frame::NONE
-                    .fill(CRIMSON_DIM)
-                    .stroke(Stroke::new(1.0_f32, CRIMSON))
+                    .fill(p.crimson_dim)
+                    .stroke(Stroke::new(1.0_f32, p.crimson_border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(err).size(12.0).color(CRIMSON));
+                        ui.label(RichText::new(err).size(12.0).color(p.crimson));
                     });
             }
 
             if let Some((done, total)) = state.verifying_progress {
                 egui::Frame::NONE
-                    .fill(AMBER_DIM)
-                    .stroke(Stroke::new(1.0_f32, AMBER))
+                    .fill(p.accent_dim)
+                    .stroke(Stroke::new(1.0_f32, p.accent_border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
+                            ui.label(p.semibold(
+                                format!(
                                     "Verifying local mod SHA-256 fingerprints ({done}/{total})..."
-                                ))
-                                .size(12.0)
-                                .color(AMBER)
-                                .strong(),
-                            );
+                                ),
+                                12.0,
+                                p.accent,
+                            ));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.add(subtle_button("Cancel")).clicked() {
+                                    if ui.add(secondary_button(ctx, "Cancel")).clicked() {
                                         action = Some(ModalAction::CancelPasteVerify);
                                     }
                                 },
@@ -422,30 +412,29 @@ pub fn render_paste_modal(
                 if prev.game_mismatch {
                     if let Some(expected_game) = prev.game {
                         egui::Frame::NONE
-                            .fill(CRIMSON_DIM)
-                            .stroke(Stroke::new(1.0_f32, CRIMSON))
+                            .fill(p.crimson_dim)
+                            .stroke(Stroke::new(1.0_f32, p.crimson_border))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(8))
+                            .inner_margin(Margin::same(9))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
+                                    ui.label(p.semibold(
+                                        format!(
                                             "Blocked: this share code is for {}. Switch to {} before importing.",
                                             expected_game.short_name(),
                                             expected_game.short_name()
-                                        ))
-                                        .size(12.0)
-                                        .color(CRIMSON)
-                                        .strong(),
-                                    );
+                                        ),
+                                        12.0,
+                                        p.crimson,
+                                    ));
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui
-                                                .add(amber_button(&format!(
-                                                    "Switch to {}",
-                                                    expected_game.short_name()
-                                                )))
+                                                .add(primary_button(
+                                                    ctx,
+                                                    &format!("Switch to {}", expected_game.short_name()),
+                                                ))
                                                 .clicked()
                                             {
                                                 action = Some(ModalAction::SwitchGame(expected_game));
@@ -472,17 +461,23 @@ pub fn render_paste_modal(
                     .filter(|i| i.enabled && (i.version_mismatch || i.fingerprint_mismatch))
                     .count();
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     pill_badge(
                         ui,
                         &prev.detected_format.to_uppercase(),
-                        TEAL,
-                        TEAL_DIM,
-                        TEAL,
+                        p.emerald,
+                        p.emerald_dim,
+                        p.emerald_border,
                     );
                     match prev.convoy_readiness {
                         ConvoyReadiness::Ready => {
-                            pill_badge(ui, "Convoy Ready", TEAL, TEAL_DIM, TEAL);
+                            pill_badge(
+                                ui,
+                                "Convoy Ready",
+                                p.emerald,
+                                p.emerald_dim,
+                                p.emerald_border,
+                            );
                         }
                         ConvoyReadiness::PartiallyVerified => {
                             let lbl = if prev.unverified_count > 0 {
@@ -490,36 +485,54 @@ pub fn render_paste_modal(
                             } else {
                                 "Partially Verified".into()
                             };
-                            pill_badge(ui, &lbl, AMBER, AMBER_DIM, AMBER);
+                            pill_badge(ui, &lbl, p.accent, p.accent_dim, p.accent_border);
                         }
                         ConvoyReadiness::NotReady => {
-                            pill_badge(ui, "Not Ready", CRIMSON, CRIMSON_DIM, CRIMSON);
+                            pill_badge(
+                                ui,
+                                "Not Ready",
+                                p.crimson,
+                                p.crimson_dim,
+                                p.crimson_border,
+                            );
                         }
                     }
                     if prev.game_mismatch {
-                        pill_badge(ui, "Wrong Game (ETS2/ATS)", CRIMSON, CRIMSON_DIM, CRIMSON);
+                        pill_badge(
+                            ui,
+                            "Wrong Game (ETS2/ATS)",
+                            p.crimson,
+                            p.crimson_dim,
+                            p.crimson_border,
+                        );
                     }
                     if prev.game_version_mismatch {
-                        pill_badge(ui, "Game Version Mismatch", CRIMSON, CRIMSON_DIM, CRIMSON);
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("{matched} matched"))
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    if !missing.is_empty() {
-                        ui.label(
-                            egui::RichText::new(format!("{} missing", missing.len()))
-                                .color(AMBER)
-                                .strong(),
+                        pill_badge(
+                            ui,
+                            "Game Version Mismatch",
+                            p.crimson,
+                            p.crimson_dim,
+                            p.crimson_border,
                         );
+                    }
+                    ui.label(p.semibold(
+                        format!("{matched} matched"),
+                        12.0,
+                        p.text_primary,
+                    ));
+                    if !missing.is_empty() {
+                        ui.label(p.semibold(
+                            format!("{} missing", missing.len()),
+                            12.0,
+                            p.accent,
+                        ));
                     }
                     if mismatch_count > 0 {
-                        ui.label(
-                            egui::RichText::new(format!("{mismatch_count} mismatch"))
-                                .color(CRIMSON)
-                                .strong(),
-                        );
+                        ui.label(p.semibold(
+                            format!("{mismatch_count} mismatch"),
+                            12.0,
+                            p.crimson,
+                        ));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let missing_urls: Vec<&str> = missing
@@ -527,12 +540,15 @@ pub fn render_paste_modal(
                             .filter_map(|m| m.workshop_url.as_deref())
                             .collect();
                         if !missing_urls.is_empty() {
-                            if ui.add(teal_button("Open Missing in Workshop")).clicked() {
+                            if ui
+                                .add(emerald_button(ctx, "Open Missing in Workshop"))
+                                .clicked()
+                            {
                                 for u in missing_urls.iter().take(10) {
                                     let _ = open_external_url(u);
                                 }
                             }
-                            if ui.add(subtle_button("Copy Missing Links")).clicked() {
+                            if ui.add(secondary_button(ctx, "Copy Missing Links")).clicked() {
                                 if let Ok(mut cb) = arboard::Clipboard::new() {
                                     if cb.set_text(missing_urls.join("\n")).is_ok() {
                                         action = Some(ModalAction::Notify(
@@ -547,7 +563,9 @@ pub fn render_paste_modal(
                             }
                         }
                         if (missing_required > 0 || mismatch_count > 0 || prev.game_version_mismatch)
-                            && ui.add(subtle_button("Copy Convoy Checklist")).clicked()
+                            && ui
+                                .add(secondary_button(ctx, "Copy Convoy Checklist"))
+                                .clicked()
                         {
                             let mut lines = vec!["HaulPack Convoy Checklist:".to_string()];
                             if prev.game_version_mismatch {
@@ -596,28 +614,41 @@ pub fn render_paste_modal(
                 egui::ScrollArea::vertical()
                     .max_height(150.0)
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         for (idx, item) in prev.items.iter().enumerate() {
                             egui::Frame::NONE
-                                .fill(BG_INPUT)
-                                .stroke(Stroke::new(1.0_f32, BORDER))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 4))
+                                .fill(p.inset)
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(9, 5))
                                 .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("#{:02}", idx + 1))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(TEXT_MUTED),
-                                        );
+                                        ui.label(p.mono_bold(
+                                            format!("#{:02}", idx + 1),
+                                            11.0,
+                                            p.text_muted,
+                                        ));
                                         if !item.enabled {
                                             quiet_badge(ui, "DISABLED");
                                         } else if item.status == "matched" {
-                                            pill_badge(ui, "OK", TEAL, TEAL_DIM, TEAL);
+                                            pill_badge(
+                                                ui,
+                                                "OK",
+                                                p.emerald,
+                                                p.emerald_dim,
+                                                p.emerald_border,
+                                            );
                                         } else if item.mp_optional == Some(true) {
                                             quiet_badge(ui, "OPTIONAL");
                                         } else {
-                                            pill_badge(ui, "MISSING", AMBER, AMBER_DIM, AMBER);
+                                            pill_badge(
+                                                ui,
+                                                "MISSING",
+                                                p.accent,
+                                                p.accent_dim,
+                                                p.accent_border,
+                                            );
                                         }
                                         if item.version_mismatch {
                                             let exp = item.expected_version.as_deref().unwrap_or("?");
@@ -629,27 +660,36 @@ pub fn render_paste_modal(
                                             pill_badge(
                                                 ui,
                                                 &format!("v{act} != v{exp}"),
-                                                CRIMSON,
-                                                CRIMSON_DIM,
-                                                CRIMSON,
+                                                p.crimson,
+                                                p.crimson_dim,
+                                                p.crimson_border,
                                             );
                                         }
                                         if item.fingerprint_mismatch {
-                                            pill_badge(ui, "HASH DIFF", CRIMSON, CRIMSON_DIM, CRIMSON);
+                                            pill_badge(
+                                                ui,
+                                                "HASH DIFF",
+                                                p.crimson,
+                                                p.crimson_dim,
+                                                p.crimson_border,
+                                            );
                                         } else if item.unverified && item.enabled {
                                             quiet_badge(ui, "UNVERIFIED");
                                         }
                                         ui.label(
-                                            egui::RichText::new(&item.display_name)
+                                            RichText::new(&item.display_name)
                                                 .size(12.5)
-                                                .color(TEXT_PRIMARY),
+                                                .color(p.text_primary),
                                         );
                                         if item.status == "missing" {
                                             if let Some(ref url) = item.workshop_url {
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
-                                                        if ui.add(subtle_button("Workshop")).clicked() {
+                                                        if ui
+                                                            .add(secondary_button(ctx, "Workshop"))
+                                                            .clicked()
+                                                        {
                                                             let _ = open_external_url(url);
                                                         }
                                                     },
@@ -661,31 +701,28 @@ pub fn render_paste_modal(
                         }
                     });
 
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut state.mode, PasteMode::New, "Create New Modpack");
-                    ui.add_enabled_ui(has_active_pack, |ui| {
-                        ui.selectable_value(
-                            &mut state.mode,
-                            PasteMode::Replace,
-                            format!(
-                                "Replace Active ({})",
-                                active_pack_name.unwrap_or("None")
-                            ),
-                        );
-                        ui.selectable_value(
-                            &mut state.mode,
-                            PasteMode::Reorder,
-                            "Reorder Matching Only",
-                        );
-                    });
-                });
+                let replace_lbl = format!("Replace ({})", active_pack_name.unwrap_or("None"));
+                if has_active_pack {
+                    segmented_control(
+                        ui,
+                        &mut state.mode,
+                        &[
+                            (PasteMode::New, "Create New Pack"),
+                            (PasteMode::Replace, replace_lbl.as_str()),
+                            (PasteMode::Reorder, "Reorder Matching"),
+                        ],
+                        true,
+                    );
+                } else {
+                    state.mode = PasteMode::New;
+                }
 
                 if state.mode == PasteMode::New {
                     ui.horizontal(|ui| {
-                        ui.label("New Pack Name:");
+                        ui.label(p.semibold("New Pack Name:", 12.0, p.text_secondary));
                         ui.add(
                             egui::TextEdit::singleline(&mut state.new_name)
-                                .desired_width(300.0),
+                                .desired_width(320.0),
                         );
                     });
                 }
@@ -696,10 +733,10 @@ pub fn render_paste_modal(
                 let can_import = state
                     .preview
                     .as_ref()
-                    .map(|p| !p.items.is_empty() && !p.game_mismatch)
+                    .map(|pr| !pr.items.is_empty() && !pr.game_mismatch)
                     .unwrap_or(false);
                 if ui
-                    .add_enabled(can_import, amber_button("Import Load Order"))
+                    .add_enabled(can_import, primary_button(ctx, "Import Load Order"))
                     .clicked()
                 {
                     if let Some(ref prev) = state.preview {
@@ -781,7 +818,7 @@ pub fn render_paste_modal(
                         close_now = true;
                     }
                 }
-                if ui.add(subtle_button("Cancel")).clicked() {
+                if ui.add(secondary_button(ctx, "Cancel")).clicked() {
                     close_now = true;
                 }
             });
@@ -801,6 +838,7 @@ pub fn render_apply_modal(
     if !state.open {
         return None;
     }
+    let p = palette(ctx);
     modal_backdrop(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.open = false;
@@ -815,71 +853,73 @@ pub fn render_apply_modal(
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(false)
-        .default_width(500.0)
+        .default_width(510.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             if let Some(ref err) = state.error {
                 egui::Frame::NONE
-                    .fill(CRIMSON_DIM)
-                    .stroke(Stroke::new(1.0_f32, CRIMSON))
+                    .fill(p.crimson_dim)
+                    .stroke(Stroke::new(1.0_f32, p.crimson_border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(err).size(12.0).color(CRIMSON));
+                        ui.label(RichText::new(err).size(12.0).color(p.crimson));
                     });
             }
 
             if let Some(ref diff) = state.diff {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Target Profile:").color(TEXT_MUTED));
-                    ui.label(egui::RichText::new(&diff.profile_name).strong());
+                    ui.label(RichText::new("Target Profile:").color(p.text_muted));
+                    ui.label(p.semibold(&diff.profile_name, 14.0, p.text_primary));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let lbl = if diff.storage_type == "steam_cloud" {
                             "Steam Cloud"
                         } else {
                             "Local"
                         };
-                        pill_badge(ui, lbl, TEAL, TEAL_DIM, TEAL);
+                        pill_badge(ui, lbl, p.emerald, p.emerald_dim, p.emerald_border);
                     });
                 });
 
                 if diff.storage_type == "steam_cloud" {
                     egui::Frame::NONE
-                        .fill(TEAL_DIM)
-                        .stroke(Stroke::new(1.0_f32, TEAL))
+                        .fill(p.emerald_dim)
+                        .stroke(Stroke::new(1.0_f32, p.emerald_border))
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(8))
+                        .inner_margin(Margin::same(9))
                         .show(ui, |ui| {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Steam Cloud profile: Keep {game_short_name} closed while applying. Steam Cloud will sync your updated profile.sii on next launch."
+                                RichText::new(format!(
+                                    "Steam Cloud profile: Keep {game_short_name} closed while applying. Steam Cloud syncs your updated profile.sii on next launch."
                                 ))
                                 .size(11.5)
-                                .color(TEAL),
+                                .color(p.emerald),
                             );
                         });
                 }
 
                 if diff.ets2_running {
                     egui::Frame::NONE
-                        .fill(AMBER_DIM)
-                        .stroke(Stroke::new(1.0_f32, AMBER))
+                        .fill(p.accent_dim)
+                        .stroke(Stroke::new(1.0_f32, p.accent_border))
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(8))
+                        .inner_margin(Margin::same(9))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{game_short_name} is currently running! Close the game before applying."
-                                    ))
-                                    .size(12.0)
-                                    .color(AMBER)
-                                    .strong(),
-                                );
+                                ui.label(p.semibold(
+                                    format!(
+                                        "{game_short_name} is running. Close the game before applying."
+                                    ),
+                                    12.0,
+                                    p.accent,
+                                ));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.add(subtle_button("Re-check Game Status")).clicked() {
+                                        if ui
+                                            .add(secondary_button(ctx, "Re-check Game Status"))
+                                            .clicked()
+                                        {
                                             action = Some(ModalAction::RecheckApplyStatus);
                                         }
                                     },
@@ -890,88 +930,88 @@ pub fn render_apply_modal(
 
                 if !diff.missing_enabled.is_empty() {
                     egui::Frame::NONE
-                        .fill(CRIMSON_DIM)
-                        .stroke(Stroke::new(1.0_f32, CRIMSON))
+                        .fill(p.crimson_dim)
+                        .stroke(Stroke::new(1.0_f32, p.crimson_border))
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(8))
+                        .inner_margin(Margin::same(9))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
+                            ui.label(p.semibold(
+                                format!(
                                     "Blocked: {} enabled mod(s) are missing locally. Disable or install them first:",
                                     diff.missing_enabled.len()
-                                ))
-                                .size(12.0)
-                                .color(CRIMSON)
-                                .strong(),
-                            );
+                                ),
+                                12.0,
+                                p.crimson,
+                            ));
                             for m in diff.missing_enabled.iter().take(6) {
                                 ui.label(
-                                    egui::RichText::new(format!("• {}", m.display_name))
+                                    RichText::new(format!("• {}", m.display_name))
                                         .size(11.5)
-                                        .color(TEXT_PRIMARY),
+                                        .color(p.text_primary),
                                 );
                             }
                         });
                 }
 
+                ui.add_space(4.0);
                 ui.columns(3, |cols| {
-                    cols[0].vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("+{}", diff.added.len()))
-                                .size(20.0)
-                                .color(TEAL)
-                                .strong(),
-                        );
-                        ui.label(egui::RichText::new("Added").size(11.5).color(TEXT_MUTED));
-                    });
-                    cols[1].vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("-{}", diff.removed.len()))
-                                .size(20.0)
-                                .color(CRIMSON)
-                                .strong(),
-                        );
-                        ui.label(egui::RichText::new("Removed").size(11.5).color(TEXT_MUTED));
-                    });
-                    cols[2].vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("~{}", diff.reordered_count))
-                                .size(20.0)
-                                .color(AMBER)
-                                .strong(),
-                        );
-                        ui.label(egui::RichText::new("Reordered").size(11.5).color(TEXT_MUTED));
-                    });
+                    kpi_tile(
+                        &mut cols[0],
+                        &format!("+{}", diff.added.len()),
+                        "Added",
+                        p.emerald,
+                    );
+                    kpi_tile(
+                        &mut cols[1],
+                        &format!("-{}", diff.removed.len()),
+                        "Removed",
+                        p.crimson,
+                    );
+                    kpi_tile(
+                        &mut cols[2],
+                        &format!("~{}", diff.reordered_count),
+                        "Reordered",
+                        p.accent,
+                    );
                 });
 
                 if !diff.added.is_empty() || !diff.removed.is_empty() {
-                    egui::ScrollArea::vertical()
-                        .max_height(120.0)
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(p.inset)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
-                            for m in &diff.added {
-                                ui.label(
-                                    egui::RichText::new(format!("+ {}", m.display_name))
-                                        .size(12.0)
-                                        .color(TEAL),
-                                );
-                            }
-                            for m in &diff.removed {
-                                ui.label(
-                                    egui::RichText::new(format!("- {}", m.display_name))
-                                        .size(12.0)
-                                        .color(CRIMSON),
-                                );
-                            }
+                            ui.set_min_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .max_height(120.0)
+                                .show(ui, |ui| {
+                                    for m in &diff.added {
+                                        ui.label(
+                                            RichText::new(format!("+ {}", m.display_name))
+                                                .size(12.0)
+                                                .color(p.emerald),
+                                        );
+                                    }
+                                    for m in &diff.removed {
+                                        ui.label(
+                                            RichText::new(format!("- {}", m.display_name))
+                                                .size(12.0)
+                                                .color(p.crimson),
+                                        );
+                                    }
+                                });
                         });
                 }
 
                 ui.label(
-                    egui::RichText::new(format!(
-                        "HaulPack automatically creates a timestamped backup before writing {} active mods.",
+                    RichText::new(format!(
+                        "HaulPack automatically saves a timestamped backup before writing {} active mods.",
                         diff.total_after
                     ))
                     .size(11.5)
-                    .color(TEXT_MUTED),
+                    .color(p.text_muted),
                 );
             }
 
@@ -983,7 +1023,7 @@ pub fn render_apply_modal(
                     .map(|d| !d.ets2_running && d.missing_enabled.is_empty())
                     .unwrap_or(false);
                 if ui
-                    .add_enabled(can_apply, amber_button("Backup & Apply to Profile"))
+                    .add_enabled(can_apply, primary_button(ctx, "Backup & Apply to Profile"))
                     .clicked()
                 {
                     action = Some(ModalAction::ApplyConfirmed {
@@ -992,7 +1032,7 @@ pub fn render_apply_modal(
                     });
                     close_now = true;
                 }
-                if ui.add(subtle_button("Cancel")).clicked() {
+                if ui.add(secondary_button(ctx, "Cancel")).clicked() {
                     close_now = true;
                 }
             });
@@ -1014,6 +1054,7 @@ pub fn render_conflict_modal(
     if !*open {
         return None;
     }
+    let p = palette(ctx);
     modal_backdrop(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         *open = false;
@@ -1042,23 +1083,23 @@ pub fn render_conflict_modal(
             };
 
             egui::ScrollArea::vertical()
-                .max_height(400.0)
+                .max_height(420.0)
                 .show(ui, |ui| {
                     if !rep.map_order_warnings.is_empty() {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
+                            ui.label(p.semibold(
+                                format!(
                                     "Map & Patch Order Warnings ({})",
                                     rep.map_order_warnings.len()
-                                ))
-                                .color(AMBER)
-                                .strong(),
-                            );
+                                ),
+                                13.0,
+                                p.accent,
+                            ));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add(amber_button("Fix Suggested Order (Auto-Sort)"))
+                                        .add(primary_button(ctx, "Fix Suggested Order (Auto-Sort)"))
                                         .clicked()
                                     {
                                         action = Some(ModalAction::FixSuggestedOrder);
@@ -1068,51 +1109,43 @@ pub fn render_conflict_modal(
                         });
                         for w in &rep.map_order_warnings {
                             egui::Frame::NONE
-                                .fill(AMBER_DIM)
-                                .stroke(Stroke::new(1.0_f32, AMBER))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(8))
+                                .fill(p.accent_dim)
+                                .stroke(Stroke::new(1.0_f32, p.accent_border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(9))
                                 .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(&w.message).size(12.0).color(AMBER),
-                                    );
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(RichText::new(&w.message).size(12.0).color(p.accent));
                                 });
                         }
                         ui.add_space(6.0);
                     }
 
                     if !rep.dependency_hints.is_empty() {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Dependency Hints ({})",
-                                rep.dependency_hints.len()
-                            ))
-                            .color(AMBER)
-                            .strong(),
-                        );
+                        ui.label(p.semibold(
+                            format!("Dependency Hints ({})", rep.dependency_hints.len()),
+                            13.0,
+                            p.accent,
+                        ));
                         for h in &rep.dependency_hints {
                             egui::Frame::NONE
-                                .fill(AMBER_DIM)
-                                .stroke(Stroke::new(1.0_f32, AMBER))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(8))
+                                .fill(p.accent_dim)
+                                .stroke(Stroke::new(1.0_f32, p.accent_border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(9))
                                 .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(&h.message).size(12.0).color(AMBER),
-                                    );
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(RichText::new(&h.message).size(12.0).color(p.accent));
                                 });
                         }
                         ui.add_space(6.0);
                     }
                     if !rep.duplicates.is_empty() {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Duplicate Mods ({})",
-                                rep.duplicates.len()
-                            ))
-                            .color(AMBER)
-                            .strong(),
-                        );
+                        ui.label(p.semibold(
+                            format!("Duplicate Mods ({})", rep.duplicates.len()),
+                            13.0,
+                            p.accent,
+                        ));
                         for d in &rep.duplicates {
                             ui.label(format!(
                                 "• {} ({})",
@@ -1124,18 +1157,16 @@ pub fn render_conflict_modal(
                     }
 
                     if !rep.missing_package_ids.is_empty() {
+                        ui.label(p.semibold(
+                            format!("Missing Locally ({})", rep.missing_package_ids.len()),
+                            13.0,
+                            p.crimson,
+                        ));
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Missing Locally ({})",
-                                rep.missing_package_ids.len()
-                            ))
-                            .color(CRIMSON)
-                            .strong(),
-                        );
-                        ui.label(
-                            egui::RichText::new(rep.missing_package_ids.join(", "))
+                            RichText::new(rep.missing_package_ids.join(", "))
                                 .monospace()
-                                .size(11.5),
+                                .size(11.5)
+                                .color(p.text_secondary),
                         );
                         ui.add_space(6.0);
                     }
@@ -1149,39 +1180,36 @@ pub fn render_conflict_modal(
                     } else {
                         format!("Overlapping Game Files ({})", rep.file_conflicts.len())
                     };
-                    ui.label(
-                        egui::RichText::new(conflict_heading)
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    );
+                    ui.label(p.semibold(conflict_heading, 13.0, p.text_primary));
                     if rep.file_conflicts.is_empty() {
                         ui.label(
-                            egui::RichText::new(
+                            RichText::new(
                                 "No overlapping game asset files detected among enabled mods.",
                             )
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                         );
                     } else {
                         for fc in &rep.file_conflicts {
                             egui::Frame::NONE
-                                .fill(BG_INPUT)
-                                .stroke(Stroke::new(1.0_f32, BORDER))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(8))
+                                .fill(p.inset)
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(9))
                                 .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
                                     ui.label(
-                                        egui::RichText::new(&fc.path)
+                                        RichText::new(&fc.path)
                                             .monospace()
                                             .size(11.5)
-                                            .color(TEXT_PRIMARY),
+                                            .color(p.text_primary),
                                     );
                                     ui.horizontal_wrapped(|ui| {
                                         pill_badge(
                                             ui,
                                             &format!("Winner: {}", name_of(&fc.winner_package_id)),
-                                            TEAL,
-                                            TEAL_DIM,
-                                            TEAL,
+                                            p.emerald,
+                                            p.emerald_dim,
+                                            p.emerald_border,
                                         );
                                         let ov: Vec<String> = fc
                                             .overridden_package_ids
@@ -1189,12 +1217,9 @@ pub fn render_conflict_modal(
                                             .map(|id| name_of(id))
                                             .collect();
                                         ui.label(
-                                            egui::RichText::new(format!(
-                                                "Overrides: {}",
-                                                ov.join(", ")
-                                            ))
-                                            .size(11.5)
-                                            .color(TEXT_MUTED),
+                                            RichText::new(format!("Overrides: {}", ov.join(", ")))
+                                                .size(11.5)
+                                                .color(p.text_muted),
                                         );
                                     });
                                 });
@@ -1217,6 +1242,7 @@ pub fn render_add_mods_modal(
     if !state.open {
         return None;
     }
+    let p = palette(ctx);
     modal_backdrop(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.open = false;
@@ -1225,7 +1251,7 @@ pub fn render_add_mods_modal(
     let mut action: Option<ModalAction> = None;
     let mut keep_open = state.open;
     let active_ids: HashSet<&str> = active_pack
-        .map(|p| p.items.iter().map(|i| i.package_id.as_str()).collect())
+        .map(|pk| pk.items.iter().map(|i| i.package_id.as_str()).collect())
         .unwrap_or_default();
 
     egui::Window::new("Add Mods to Pack")
@@ -1233,25 +1259,31 @@ pub fn render_add_mods_modal(
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
-        .default_width(600.0)
+        .default_width(640.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.query)
                         .hint_text("Search Workshop & local mods...")
-                        .desired_width(260.0),
+                        .desired_width(240.0),
                 );
-                ui.selectable_value(&mut state.source_filter, None, "All");
-                ui.selectable_value(
+                segmented_control(
+                    ui,
                     &mut state.source_filter,
-                    Some(ModSource::Workshop),
-                    "Workshop",
+                    &[
+                        (SourceFilterTab::All, "All"),
+                        (SourceFilterTab::Workshop, "Workshop"),
+                        (SourceFilterTab::Local, "Local"),
+                    ],
+                    false,
                 );
-                ui.selectable_value(&mut state.source_filter, Some(ModSource::Local), "Local");
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(subtle_button("Install .scs / .zip")).clicked() {
+                    if ui
+                        .add(secondary_button(ctx, "Install .scs / .zip"))
+                        .clicked()
+                    {
                         action = Some(ModalAction::InstallLocalMods);
                     }
                 });
@@ -1261,10 +1293,19 @@ pub fn render_add_mods_modal(
             egui::ScrollArea::vertical()
                 .max_height(380.0)
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     for m in mods {
-                        if let Some(ref sf) = state.source_filter {
-                            if &m.source != sf {
-                                continue;
+                        match state.source_filter {
+                            SourceFilterTab::All => {}
+                            SourceFilterTab::Workshop => {
+                                if m.source != ModSource::Workshop {
+                                    continue;
+                                }
+                            }
+                            SourceFilterTab::Local => {
+                                if m.source != ModSource::Local {
+                                    continue;
+                                }
                             }
                         }
                         if !q.is_empty()
@@ -1277,44 +1318,38 @@ pub fn render_add_mods_modal(
 
                         let in_pack = active_ids.contains(m.package_id.as_str());
                         egui::Frame::NONE
-                            .fill(BG_CAB)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 6))
+                            .fill(p.surface)
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(10, 7))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    render_mod_thumb(ui, textures.get(&m.package_id), 34.0);
+                                    render_mod_thumb(ui, textures.get(&m.package_id), 36.0);
                                     ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(&m.display_name)
-                                                .size(13.0)
-                                                .color(TEXT_PRIMARY)
-                                                .strong(),
-                                        );
+                                        ui.label(p.semibold(&m.display_name, 13.0, p.text_primary));
                                         let src_lbl = if m.source == ModSource::Workshop {
                                             "Workshop"
                                         } else {
                                             "Local"
                                         };
                                         ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} · {}",
-                                                m.author, src_lbl
-                                            ))
-                                            .size(11.5)
-                                            .color(TEXT_MUTED),
+                                            RichText::new(format!("{} · {}", m.author, src_lbl))
+                                                .size(11.5)
+                                                .color(p.text_muted),
                                         );
                                     });
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if in_pack {
-                                                if ui.add(teal_button("Added")).clicked() {
+                                                if ui.add(emerald_button(ctx, "Added")).clicked() {
                                                     action = Some(ModalAction::RemoveModFromPack(
                                                         m.package_id.clone(),
                                                     ));
                                                 }
-                                            } else if ui.add(amber_button("+ Add")).clicked() {
+                                            } else if ui.add(primary_button(ctx, "+ Add")).clicked()
+                                            {
                                                 action = Some(ModalAction::AddModToPack(Box::new(
                                                     m.clone(),
                                                 )));
@@ -1328,7 +1363,6 @@ pub fn render_add_mods_modal(
         });
 
     state.open = keep_open;
-    let _ = danger_button;
     action
 }
 
@@ -1349,6 +1383,7 @@ pub fn render_mod_details_modal(
         return None;
     };
 
+    let p = palette(ctx);
     modal_backdrop(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         *inspect_mod_id = None;
@@ -1358,7 +1393,7 @@ pub fn render_mod_details_modal(
     let mut action = None;
     let mut keep_open = true;
 
-    egui::Window::new(format!("Mod Details — {}", m.display_name))
+    egui::Window::new(format!("Mod Details · {}", m.display_name))
         .order(egui::Order::Foreground)
         .open(&mut keep_open)
         .collapsible(false)
@@ -1369,16 +1404,11 @@ pub fn render_mod_details_modal(
             ui.horizontal(|ui| {
                 render_mod_thumb(ui, textures.get(&m.package_id), 64.0);
                 ui.vertical(|ui| {
+                    ui.label(p.semibold(&m.display_name, 16.0, p.text_primary));
                     ui.label(
-                        egui::RichText::new(&m.display_name)
-                            .size(16.0)
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("by {}", m.author))
+                        RichText::new(format!("by {}", m.author))
                             .size(12.5)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                     ui.horizontal_wrapped(|ui| {
                         quiet_badge(
@@ -1393,7 +1423,10 @@ pub fn render_mod_details_modal(
                         if !ver.is_empty() {
                             quiet_badge(ui, &format!("v{ver}"));
                         }
-                        quiet_badge(ui, &format!("{:.1} MB", m.size_bytes as f64 / (1024.0 * 1024.0)));
+                        quiet_badge(
+                            ui,
+                            &format!("{:.1} MB", m.size_bytes as f64 / (1024.0 * 1024.0)),
+                        );
                         for c in &m.categories {
                             quiet_badge(ui, c);
                         }
@@ -1404,47 +1437,54 @@ pub fn render_mod_details_modal(
             ui.add_space(6.0);
             if !m.compatible_versions.is_empty() {
                 ui.label(
-                    egui::RichText::new(format!(
+                    RichText::new(format!(
                         "Compatible versions: {}",
                         m.compatible_versions.join(", ")
                     ))
                     .size(12.0)
-                    .color(TEXT_MUTED),
+                    .color(p.text_muted),
                 );
             }
             ui.label(
-                egui::RichText::new(format!("Package ID: {}", m.package_id))
+                RichText::new(format!("Package ID: {}", m.package_id))
                     .monospace()
                     .size(11.0)
-                    .color(TEXT_MUTED),
+                    .color(p.text_muted),
             );
             if let Some(ts) = m.workshop_updated_at {
                 if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(ts as i64, 0) {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!(
+                            RichText::new(format!(
                                 "Workshop Updated: {}",
                                 dt.format("%Y-%m-%d")
                             ))
                             .size(11.5)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                         );
                         if m.has_pending_workshop_update() {
-                            pill_badge(ui, "Update available on Steam", AMBER, AMBER_DIM, AMBER);
+                            pill_badge(
+                                ui,
+                                "Update available on Steam",
+                                p.accent,
+                                p.accent_dim,
+                                p.accent_border,
+                            );
                         }
                     });
                 }
             }
 
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if let Some(ref url) = m.workshop_url {
-                    if ui.add(amber_button("Open Workshop")).clicked() {
+                    if ui.add(primary_button(ctx, "Open Workshop")).clicked() {
                         if let Err(e) = open_external_url(url) {
                             action = Some(ModalAction::Notify(e, true));
                         }
                     }
                 }
-                if ui.add(subtle_button("Reveal in Explorer")).clicked() {
+                if ui.add(secondary_button(ctx, "Reveal in Explorer")).clicked() {
                     if let Err(e) = engine.reveal_path(&m.file_path) {
                         action = Some(ModalAction::Notify(e, true));
                     }
@@ -1453,24 +1493,28 @@ pub fn render_mod_details_modal(
 
             if !m.description.trim().is_empty() {
                 ui.separator();
-                ui.label(egui::RichText::new("Description").strong());
+                ui.label(p.semibold("Description", 12.5, p.text_secondary));
                 egui::ScrollArea::vertical()
                     .max_height(160.0)
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(&m.description).size(12.0));
+                        ui.label(RichText::new(&m.description).size(12.0).color(p.text_primary));
                     });
             }
 
             if in_active_pack {
                 ui.separator();
-                ui.label(egui::RichText::new("Personal Note (Active Pack)").strong());
+                ui.label(p.semibold(
+                    "Personal Note (Active Pack)",
+                    12.5,
+                    p.text_secondary,
+                ));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(note_draft)
                             .hint_text("e.g. Keep above ProMods, optional for Convoy...")
-                            .desired_width(450.0),
+                            .desired_width(440.0),
                     );
-                    if ui.add(amber_button("Save Note")).clicked() {
+                    if ui.add(primary_button(ctx, "Save Note")).clicked() {
                         action = Some(ModalAction::SaveModNote {
                             package_id: m.package_id.clone(),
                             note: note_draft.clone(),
@@ -1493,11 +1537,11 @@ pub fn render_mod_details_modal(
                 if wins > 0 || overridden > 0 {
                     ui.separator();
                     ui.label(
-                        egui::RichText::new(format!(
+                        RichText::new(format!(
                             "Conflicts in active pack: wins {wins} file(s), overridden on {overridden} file(s)"
                         ))
                         .size(12.0)
-                        .color(AMBER),
+                        .color(p.accent),
                     );
                 }
             }
@@ -1518,6 +1562,7 @@ pub fn render_downloads_modal(
     if !*open {
         return None;
     }
+    let p = palette(ctx);
     modal_backdrop(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         *open = false;
@@ -1536,13 +1581,13 @@ pub fn render_downloads_modal(
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Detected ETS2/ATS mod archives in your Downloads folder.")
+                    RichText::new("Detected ETS2/ATS mod archives in your Downloads folder.")
                         .size(12.0)
-                        .color(TEXT_MUTED),
+                        .color(p.text_muted),
                 );
                 if !scanning && !downloads.is_empty() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(amber_button("Install All")).clicked() {
+                        if ui.add(primary_button(ctx, "Install All")).clicked() {
                             action = Some(ModalAction::InstallAllDownloads);
                         }
                     });
@@ -1550,19 +1595,14 @@ pub fn render_downloads_modal(
             });
 
             if scanning {
-                ui.label(
-                    egui::RichText::new("Scanning Downloads...")
-                        .size(12.5)
-                        .color(AMBER)
-                        .strong(),
-                );
+                ui.label(p.semibold("Scanning Downloads...", 12.5, p.accent));
                 return;
             }
 
             if downloads.is_empty() {
                 ui.label(
-                    egui::RichText::new("No .scs or ETS2 .zip files found in Downloads.")
-                        .color(TEXT_MUTED),
+                    RichText::new("No .scs or ETS2 .zip files found in Downloads.")
+                        .color(p.text_muted),
                 );
                 return;
             }
@@ -1570,21 +1610,18 @@ pub fn render_downloads_modal(
             egui::ScrollArea::vertical()
                 .max_height(340.0)
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     for (idx, d) in downloads.iter().enumerate() {
                         egui::Frame::NONE
-                            .fill(BG_CAB)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 6))
+                            .fill(p.surface)
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(10, 7))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(&d.file_name)
-                                                .size(13.0)
-                                                .color(TEXT_PRIMARY)
-                                                .strong(),
-                                        );
+                                        ui.label(p.semibold(&d.file_name, 13.0, p.text_primary));
                                         ui.horizontal(|ui| {
                                             quiet_badge(
                                                 ui,
@@ -1613,12 +1650,18 @@ pub fn render_downloads_modal(
                                                 pill_badge(
                                                     ui,
                                                     "Update in-place",
-                                                    TEAL,
-                                                    TEAL_DIM,
-                                                    TEAL,
+                                                    p.emerald,
+                                                    p.emerald_dim,
+                                                    p.emerald_border,
                                                 );
                                             } else {
-                                                pill_badge(ui, "New", AMBER, AMBER_DIM, AMBER);
+                                                pill_badge(
+                                                    ui,
+                                                    "New",
+                                                    p.accent,
+                                                    p.accent_dim,
+                                                    p.accent_border,
+                                                );
                                             }
                                         });
                                     });
@@ -1630,7 +1673,7 @@ pub fn render_downloads_modal(
                                             } else {
                                                 "Install"
                                             };
-                                            if ui.add(amber_button(lbl)).clicked() {
+                                            if ui.add(primary_button(ctx, lbl)).clicked() {
                                                 action = Some(ModalAction::InstallDownload(idx));
                                             }
                                         },
