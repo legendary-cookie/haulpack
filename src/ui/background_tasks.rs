@@ -446,7 +446,13 @@ impl HaulPackApp {
             }
             if self.paste_modal.open {
                 if let Some(ref mut preview) = self.paste_modal.preview {
-                    if preview.convoy_readiness == ConvoyReadiness::Ready {
+                    let has_required_to_verify = !preview.game_mismatch
+                        && preview
+                            .items
+                            .iter()
+                            .any(|it| it.enabled && it.mp_optional != Some(true));
+                    if has_required_to_verify && preview.convoy_readiness == ConvoyReadiness::Ready
+                    {
                         preview.convoy_readiness = ConvoyReadiness::PartiallyVerified;
                     }
                 }

@@ -418,7 +418,7 @@ pub fn render_profiles_view(
     if let Some(ref active_clone) = state.cloning_name {
         egui::Frame::NONE
             .fill(p.accent_dim)
-            .stroke(egui::Stroke::new(1.0, p.accent_border))
+            .stroke(egui::Stroke::new(1.0_f32, p.accent_border))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {

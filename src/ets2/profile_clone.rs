@@ -834,7 +834,7 @@ mod tests {
 
     #[test]
     fn clone_cancellation_aborts_before_publish_and_active_staging_is_protected() {
-        use std::sync::{Arc, Barrier};
+        use std::sync::{mpsc, Arc};
 
         let tmp = tempfile::tempdir().unwrap();
         let (docs, engine) = make_clone_test_engine(tmp.path());
@@ -848,12 +848,10 @@ mod tests {
 
         let paths = engine.paths.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        let entered_hook = Arc::new(Barrier::new(2));
-        let release_hook = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
 
         let cancel_bg = Arc::clone(&cancel);
-        let entered_bg = Arc::clone(&entered_hook);
-        let release_bg = Arc::clone(&release_hook);
         let docs_for_check = docs.clone();
 
         let handle = std::thread::spawn(move || {
@@ -863,23 +861,26 @@ mod tests {
                 "CancelledClone",
                 Some(&cancel_bg),
                 |stage_dir| {
-                    entered_bg.wait();
+                    let _ = entered_tx.send(());
                     // While paused inside active clone staging, orphan cleanup (even age 0!) MUST NOT delete stage_dir
                     cleanup_orphan_clone_staging_with_age(&docs_for_check, Duration::ZERO);
+                    let survived = stage_dir.is_dir();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
                     assert!(
-                        stage_dir.is_dir(),
+                        survived,
                         "Active clone staging dir must be protected from orphan cleanup"
                     );
-                    release_bg.wait();
                     Ok(())
                 },
             )
         });
 
-        // Wait until worker is paused right before publish, then trigger cancellation
-        entered_hook.wait();
+        // Wait (with bounded timeout) until worker is paused right before publish, then cancel
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Clone worker did not reach before_publish hook in time");
         cancel.store(true, Ordering::Relaxed);
-        release_hook.wait();
+        let _ = release_tx.send(());
 
         let err = handle.join().unwrap().unwrap_err();
         assert!(
