@@ -8,6 +8,7 @@ use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
+use crate::ets2::hashfs::is_valid_sha256_fingerprint;
 use crate::ets2::mod_scanner::workshop_id_to_package_id;
 use crate::ets2::sii_parser::parse_profile_sii;
 use crate::types::{
@@ -174,6 +175,8 @@ pub fn sanitize_single_line(val: &str) -> String {
         .join(" ")
 }
 
+pub const MAX_CONVOY_SERVER_MODS: usize = 100;
+
 pub fn export_convoy_server_packages(
     pack: &Modpack,
     mods_by_id: &HashMap<String, ModInfo>,
@@ -181,21 +184,7 @@ pub fn export_convoy_server_packages(
     let enabled: Vec<_> = pack.items.iter().filter(|i| i.enabled).collect();
     let mut optional_count = 0usize;
     let mut missing_sha_count = 0usize;
-    let safe_pack_name = sanitize_single_line(&pack.name);
-    let mut lines = vec![
-        "SiiNunit".to_string(),
-        "{".to_string(),
-        format!(
-            "// HaulPack Convoy export for {} ({}) — {} active mod(s)",
-            safe_pack_name,
-            pack.game.short_name(),
-            enabled.len()
-        ),
-        "server_packages_info : _nameless.haulpack {".to_string(),
-        format!(" time_stamp: {}", chrono::Utc::now().timestamp()),
-        format!(" mod_list: {}", enabled.len()),
-    ];
-    for (idx, item) in enabled.iter().rev().enumerate() {
+    for item in &enabled {
         let info = mods_by_id.get(&item.package_id);
         let is_opt = info.and_then(|m| m.mp_optional) == Some(true);
         if is_opt {
@@ -203,11 +192,45 @@ pub fn export_convoy_server_packages(
         }
         let has_sha = info
             .and_then(|m| m.content_fingerprint.as_deref())
-            .map(|f| f.starts_with("sha256:"))
+            .map(is_valid_sha256_fingerprint)
             .unwrap_or(false);
         if !has_sha && !is_opt {
             missing_sha_count += 1;
         }
+    }
+
+    let mut summary_parts = vec![format!("{} active mod(s)", enabled.len())];
+    if enabled.len() > MAX_CONVOY_SERVER_MODS {
+        summary_parts.push(format!(
+            "WARNING: exceeds {MAX_CONVOY_SERVER_MODS}-mod Convoy limit ({}/{MAX_CONVOY_SERVER_MODS}) — export blocked",
+            enabled.len()
+        ));
+        if optional_count > 0 {
+            summary_parts.push(format!("{optional_count} optional"));
+        }
+        if missing_sha_count > 0 {
+            summary_parts.push(format!("{missing_sha_count} missing SHA-256"));
+        }
+        return (String::new(), summary_parts.join(" · "));
+    }
+
+    let safe_pack_name = sanitize_single_line(&pack.name);
+    let mut lines = vec![
+        "SiiNunit".to_string(),
+        "{".to_string(),
+        format!(
+            "// ALL TS Mod Manager Server Mod List Preview for {} ({}) — {} active mod(s)",
+            safe_pack_name,
+            pack.game.short_name(),
+            enabled.len()
+        ),
+        "// Planning reference only: NOT a complete server_packages.sii (missing map/DLC data and server_packages.dat).".to_string(),
+        "// Run 'export_server_packages' in the in-game console to generate both required server files.".to_string(),
+        "server_packages_info : _nameless.haulpack_preview {".to_string(),
+        format!(" time_stamp: {}", chrono::Utc::now().timestamp()),
+        format!(" mod_list: {}", enabled.len()),
+    ];
+    for (idx, item) in enabled.iter().rev().enumerate() {
         let esc_pkg =
             crate::ets2::sii_parser::escape_sii_string(&sanitize_single_line(&item.package_id));
         let esc_name =
@@ -217,15 +240,10 @@ pub fn export_convoy_server_packages(
     lines.push("}".to_string());
     lines.push("}".to_string());
 
-    let mut summary_parts = vec![format!("{} active mod(s)", enabled.len())];
-    if enabled.len() > 100 {
-        summary_parts.push(format!(
-            "WARNING: exceeds 100-mod Convoy limit ({}/100)",
-            enabled.len()
-        ));
-    } else {
-        summary_parts.push(format!("{}/100 Convoy limit", enabled.len()));
-    }
+    summary_parts.push(format!(
+        "{}/{MAX_CONVOY_SERVER_MODS} Convoy limit",
+        enabled.len()
+    ));
     if optional_count > 0 {
         summary_parts.push(format!("{optional_count} optional"));
     }
@@ -330,7 +348,7 @@ fn match_mod<'a>(
     None
 }
 
-fn evaluate_item_verification(
+pub(crate) fn evaluate_item_verification(
     matched: Option<&ModInfo>,
     expected_version: Option<&str>,
     expected_fingerprint: Option<&str>,
@@ -368,8 +386,8 @@ fn evaluate_item_verification(
         .filter(|s| !s.is_empty());
     let fingerprint_mismatch = match (&exp_f, &act_f) {
         (Some(e), Some(a)) => {
-            // Only compare fingerprints of the same algorithm family (both sha256: or both q1:)
-            let same_scheme = (e.starts_with("sha256:") && a.starts_with("sha256:"))
+            // Only compare fingerprints of the same valid algorithm family (both valid sha256: or both q1:)
+            let same_scheme = (is_valid_sha256_fingerprint(e) && is_valid_sha256_fingerprint(a))
                 || (e.starts_with("q1:") && a.starts_with("q1:"))
                 || (!e.contains(':') && !a.contains(':'));
             same_scheme && e != a
@@ -378,7 +396,9 @@ fn evaluate_item_verification(
     };
 
     let full_fp_verified = match (&exp_f, &act_f) {
-        (Some(e), Some(a)) => e.starts_with("sha256:") && a.starts_with("sha256:") && e == a,
+        (Some(e), Some(a)) => {
+            is_valid_sha256_fingerprint(e) && is_valid_sha256_fingerprint(a) && e == a
+        }
         _ => false,
     };
 
@@ -389,20 +409,16 @@ fn evaluate_item_verification(
     (version_mismatch, fingerprint_mismatch, unverified)
 }
 
-fn finalize_preview(
-    detected_format: String,
-    game: Option<GameId>,
-    pack_name: Option<String>,
-    game_version: Option<String>,
-    items: Vec<ShareParsedItem>,
+pub(crate) fn recompute_preview_readiness(
+    preview: &mut ShareImportPreview,
     current_game: GameId,
     current_game_version: Option<&str>,
-) -> ShareImportPreview {
+) {
     let mut missing_required = 0usize;
     let mut mismatch_count = 0usize;
     let mut unverified_count = 0usize;
 
-    for it in &items {
+    for it in &preview.items {
         if !it.enabled || it.mp_optional == Some(true) {
             continue;
         }
@@ -418,20 +434,23 @@ fn finalize_preview(
         }
     }
 
-    let (game_mismatch, game_unknown) = match game {
+    let (game_mismatch, game_unknown) = match preview.game {
         Some(g) => (g != current_game, false),
         None => (false, true),
     };
 
     let (game_version_mismatch, game_version_unknown) = match (
-        game_version.as_deref().and_then(major_minor),
+        preview.game_version.as_deref().and_then(major_minor),
         current_game_version.and_then(major_minor),
     ) {
         (Some(exp), Some(cur)) => (exp != cur, false),
         _ => (false, true),
     };
 
-    let convoy_readiness =
+    preview.unverified_count = unverified_count;
+    preview.game_version_mismatch = game_version_mismatch;
+    preview.game_mismatch = game_mismatch;
+    preview.convoy_readiness =
         if missing_required > 0 || mismatch_count > 0 || game_version_mismatch || game_mismatch {
             ConvoyReadiness::NotReady
         } else if unverified_count > 0 || game_version_unknown || game_unknown {
@@ -439,18 +458,30 @@ fn finalize_preview(
         } else {
             ConvoyReadiness::Ready
         };
+}
 
-    ShareImportPreview {
+fn finalize_preview(
+    detected_format: String,
+    game: Option<GameId>,
+    pack_name: Option<String>,
+    game_version: Option<String>,
+    items: Vec<ShareParsedItem>,
+    current_game: GameId,
+    current_game_version: Option<&str>,
+) -> ShareImportPreview {
+    let mut preview = ShareImportPreview {
         detected_format,
         game,
         pack_name,
         game_version,
         items,
-        convoy_readiness,
-        unverified_count,
-        game_version_mismatch,
-        game_mismatch,
-    }
+        convoy_readiness: ConvoyReadiness::PartiallyVerified,
+        unverified_count: 0,
+        game_version_mismatch: false,
+        game_mismatch: false,
+    };
+    recompute_preview_readiness(&mut preview, current_game, current_game_version);
+    preview
 }
 
 fn strip_list_rank_prefix(line: &str) -> String {
@@ -1205,9 +1236,9 @@ mod tests {
                 "Injected SII directive leaked: {line}"
             );
         }
-        assert!(sii
-            .lines()
-            .any(|l| l.starts_with("// HaulPack Convoy export for Evil package_name[]:")));
+        assert!(sii.lines().any(|l| l.starts_with(
+            "// ALL TS Mod Manager Server Mod List Preview for Evil package_name[]:"
+        )));
         assert!(sii.contains("mod_list[0]: \"pkg Injected|Name active_mods[]: \\\"boom\\\"\""));
 
         // Also ensure imported JSON pack names collapse newlines and control chars

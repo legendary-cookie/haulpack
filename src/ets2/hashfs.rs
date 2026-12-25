@@ -1,29 +1,324 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub const SHA256_CACHE_VERSION: u32 = 2;
+
+pub fn is_valid_sha256_fingerprint(s: &str) -> bool {
+    let trimmed = s.trim();
+    let Some(hex) = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+    else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn is_symlink_or_reparse_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FileIdentity {
+    pub is_dir: bool,
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub paths_hash: u64,
+    pub dir_identity_hash: u64,
+    pub volume_or_dev: u64,
+    pub file_id_or_ino: u64,
+    pub change_time_hi: i64,
+    pub change_time_lo: i64,
+    pub raw_write_time: u64,
+    pub identity_certain: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum DiskProbe {
+    Present(FileIdentity),
+    Missing,
+    Unreadable(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedSha256 {
-    pub mtime_secs: u64,
-    pub size_bytes: u64,
-    #[serde(default)]
-    pub paths_hash: u64,
+    pub identity: FileIdentity,
     pub hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Sha256CacheEnvelope {
+    version: u32,
+    entries: HashMap<String, CachedSha256>,
+}
+
+#[cfg(windows)]
+fn windows_handle_identity(file: &File) -> Option<(u64, u64, u64, i64, i64, u64, bool)> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[repr(C)]
+    struct FileBasicInfo {
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        file_attributes: u32,
+        _padding: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFileInformationByHandleEx(
+            h_file: *mut c_void,
+            file_information_class: i32,
+            lp_file_information: *mut c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+    }
+
+    let handle = file.as_raw_handle();
+    let mut bh: ByHandleFileInformation = unsafe { zeroed() };
+    let bh_ok = unsafe { GetFileInformationByHandle(handle, &mut bh) } != 0;
+    if !bh_ok {
+        return None;
+    }
+    let volume = bh.volume_serial_number as u64;
+    let file_id = ((bh.file_index_high as u64) << 32) | (bh.file_index_low as u64);
+    let size = ((bh.file_size_high as u64) << 32) | (bh.file_size_low as u64);
+    let bh_write = ((bh.last_write_time.high as u64) << 32) | (bh.last_write_time.low as u64);
+    let bh_create = (((bh.creation_time.high as u64) << 32) | (bh.creation_time.low as u64)) as i64;
+
+    let mut basic: FileBasicInfo = unsafe { zeroed() };
+    const FILE_BASIC_INFO_CLASS: i32 = 0;
+    let basic_ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FILE_BASIC_INFO_CLASS,
+            (&mut basic as *mut FileBasicInfo).cast::<c_void>(),
+            size_of::<FileBasicInfo>() as u32,
+        )
+    } != 0;
+
+    let (change_time, create_time, raw_write, certain) = if basic_ok {
+        let rw = if basic.last_write_time > 0 {
+            basic.last_write_time as u64
+        } else {
+            bh_write
+        };
+        let certain = volume != 0 && file_id != 0 && basic.change_time > 0 && rw > 0;
+        (basic.change_time, basic.creation_time, rw, certain)
+    } else {
+        (0, bh_create, bh_write, false)
+    };
+
+    Some((
+        volume,
+        file_id,
+        size,
+        change_time,
+        create_time,
+        raw_write,
+        certain,
+    ))
+}
+
+pub fn probe_file_identity(path: &Path) -> DiskProbe {
+    let link_meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return DiskProbe::Missing,
+        Err(e) => return DiskProbe::Unreadable(e.to_string()),
+    };
+    if is_symlink_or_reparse_meta(&link_meta) {
+        return DiskProbe::Unreadable("Mod archive is a symlink or reparse point".into());
+    }
+    if !link_meta.file_type().is_file() {
+        return DiskProbe::Missing;
+    }
+
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return DiskProbe::Missing,
+        Err(e) => return DiskProbe::Unreadable(e.to_string()),
+    };
+
+    let handle_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return DiskProbe::Missing,
+        Err(e) => return DiskProbe::Unreadable(e.to_string()),
+    };
+    if is_symlink_or_reparse_meta(&handle_meta) || !handle_meta.is_file() {
+        return DiskProbe::Unreadable("Opened mod archive handle is not a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if handle_meta.dev() != link_meta.dev() || handle_meta.ino() != link_meta.ino() {
+            return DiskProbe::Unreadable("Mod archive path changed during open".into());
+        }
+    }
+    if let Ok(post_link) = std::fs::symlink_metadata(path) {
+        if is_symlink_or_reparse_meta(&post_link) || !post_link.file_type().is_file() {
+            return DiskProbe::Unreadable("Mod archive became a symlink or non-file".into());
+        }
+    }
+
+    let (mtime_secs, mtime_nanos, mtime_ok) = handle_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos(), true))
+        .unwrap_or((0, 0, false));
+
+    #[cfg(windows)]
+    {
+        if let Some((vol, fid, sz, change_hi, create_lo, raw_write, win_certain)) =
+            windows_handle_identity(&file)
+        {
+            return DiskProbe::Present(FileIdentity {
+                is_dir: false,
+                mtime_secs,
+                mtime_nanos,
+                size_bytes: sz,
+                file_count: 1,
+                paths_hash: 0,
+                dir_identity_hash: 0,
+                volume_or_dev: vol,
+                file_id_or_ino: fid,
+                change_time_hi: change_hi,
+                change_time_lo: create_lo,
+                raw_write_time: raw_write,
+                identity_certain: mtime_ok && win_certain,
+            });
+        }
+        use std::os::windows::fs::MetadataExt;
+        DiskProbe::Present(FileIdentity {
+            is_dir: false,
+            mtime_secs,
+            mtime_nanos,
+            size_bytes: handle_meta.len(),
+            file_count: 1,
+            paths_hash: 0,
+            dir_identity_hash: 0,
+            volume_or_dev: 0,
+            file_id_or_ino: 0,
+            change_time_hi: 0,
+            change_time_lo: handle_meta.creation_time() as i64,
+            raw_write_time: handle_meta.last_write_time(),
+            identity_certain: false,
+        })
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev = handle_meta.dev();
+        let ino = handle_meta.ino();
+        let ctime_s = handle_meta.ctime();
+        let ctime_ns = handle_meta.ctime_nsec();
+        DiskProbe::Present(FileIdentity {
+            is_dir: false,
+            mtime_secs,
+            mtime_nanos,
+            size_bytes: handle_meta.len(),
+            file_count: 1,
+            paths_hash: 0,
+            dir_identity_hash: 0,
+            volume_or_dev: dev,
+            file_id_or_ino: ino,
+            change_time_hi: ctime_s,
+            change_time_lo: ctime_ns,
+            raw_write_time: 0,
+            identity_certain: mtime_ok && dev != 0 && ino != 0 && ctime_s > 0,
+        })
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        DiskProbe::Present(FileIdentity {
+            is_dir: false,
+            mtime_secs,
+            mtime_nanos,
+            size_bytes: handle_meta.len(),
+            file_count: 1,
+            paths_hash: 0,
+            dir_identity_hash: 0,
+            volume_or_dev: 0,
+            file_id_or_ino: 0,
+            change_time_hi: 0,
+            change_time_lo: 0,
+            raw_write_time: 0,
+            identity_certain: false,
+        })
+    }
 }
 
 pub fn load_sha256_cache(data_dir: &Path) -> HashMap<String, CachedSha256> {
     let path = data_dir.join("sha256_cache.json");
-    let Ok(txt) = std::fs::read_to_string(path) else {
+    let Ok(txt) = std::fs::read_to_string(&path) else {
         return HashMap::new();
     };
-    serde_json::from_str(&txt).unwrap_or_default()
+    match serde_json::from_str::<Sha256CacheEnvelope>(&txt) {
+        Ok(env) if env.version == SHA256_CACHE_VERSION => env
+            .entries
+            .into_iter()
+            .filter(|(_, v)| v.identity.identity_certain && is_valid_sha256_fingerprint(&v.hash))
+            .collect(),
+        _ => {
+            // Migrate/invalidate legacy v1 or corrupted cache entries immediately on disk
+            let _ = save_sha256_cache(data_dir, &HashMap::new());
+            HashMap::new()
+        }
+    }
 }
 
 pub fn save_sha256_cache(
@@ -31,7 +326,16 @@ pub fn save_sha256_cache(
     cache: &HashMap<String, CachedSha256>,
 ) -> Result<(), String> {
     let path = data_dir.join("sha256_cache.json");
-    let json = serde_json::to_string_pretty(cache).map_err(|e| e.to_string())?;
+    let filtered: HashMap<String, CachedSha256> = cache
+        .iter()
+        .filter(|(_, v)| v.identity.identity_certain && is_valid_sha256_fingerprint(&v.hash))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let env = Sha256CacheEnvelope {
+        version: SHA256_CACHE_VERSION,
+        entries: filtered,
+    };
+    let json = serde_json::to_string_pretty(&env).map_err(|e| e.to_string())?;
     let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| {
@@ -289,23 +593,38 @@ fn format_sha256_hex(digest: &[u8]) -> String {
     s
 }
 
-/// Streaming full-file SHA-256 hash for cryptographically verified Convoy fingerprints.
-pub fn compute_full_file_fingerprint(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+/// Streaming full-file SHA-256 hash returning structured I/O errors so callers
+/// can distinguish missing files from unreadable/locked files.
+pub fn compute_full_file_fingerprint_checked(path: &Path) -> Result<String, io::Error> {
+    let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65_536];
     loop {
-        let n = file.read(&mut buf).ok()?;
+        let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
-    Some(format_sha256_hex(&hasher.finalize()))
+    Ok(format_sha256_hex(&hasher.finalize()))
+}
+
+/// Streaming full-file SHA-256 hash for cryptographically verified Convoy fingerprints.
+#[allow(dead_code)]
+pub fn compute_full_file_fingerprint(path: &Path) -> Option<String> {
+    compute_full_file_fingerprint_checked(path).ok()
 }
 
 /// Uncapped recursive directory listing returning sorted relative paths using `/`.
-pub fn walk_dir_all_sorted(dir_path: &Path) -> Vec<String> {
+/// Fails closed if any directory, symlink/reparse point, or entry cannot be read safely.
+pub fn walk_dir_all_sorted_checked(dir_path: &Path) -> Result<Vec<String>, io::Error> {
+    let root_meta = std::fs::symlink_metadata(dir_path)?;
+    if is_symlink_or_reparse_meta(&root_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Refusing to hash symlink/reparse directory",
+        ));
+    }
     let mut results = Vec::new();
     let mut stack = vec![String::new()];
     while let Some(rel) = stack.pop() {
@@ -314,50 +633,69 @@ pub fn walk_dir_all_sorted(dir_path: &Path) -> Vec<String> {
         } else {
             dir_path.join(&rel)
         };
-        let Ok(entries) = std::fs::read_dir(&abs) else {
-            continue;
-        };
-        for ent in entries.flatten() {
+        let entries = std::fs::read_dir(&abs)?;
+        for ent_res in entries {
+            let ent = ent_res?;
+            let path = ent.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if is_symlink_or_reparse_meta(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Symlink or reparse point inside mod directory: {}",
+                        path.display()
+                    ),
+                ));
+            }
             let name = ent.file_name().to_string_lossy().into_owned();
             let child_rel = if rel.is_empty() {
                 name
             } else {
                 format!("{rel}/{name}")
             };
-            if let Ok(ft) = ent.file_type() {
-                if ft.is_dir() {
-                    stack.push(child_rel);
-                } else if ft.is_file() {
-                    results.push(child_rel);
-                }
+            if meta.file_type().is_dir() {
+                stack.push(child_rel);
+            } else if meta.file_type().is_file() {
+                results.push(child_rel);
             }
         }
     }
     results.sort_unstable();
-    results
+    Ok(results)
+}
+
+#[allow(dead_code)]
+pub fn walk_dir_all_sorted(dir_path: &Path) -> Vec<String> {
+    walk_dir_all_sorted_checked(dir_path).unwrap_or_default()
 }
 
 /// Streaming full-directory SHA-256 hash over ALL sorted relative paths and full file contents.
-pub fn compute_full_dir_fingerprint(dir_path: &Path) -> Option<String> {
-    let sorted = walk_dir_all_sorted(dir_path);
+/// Fails closed if any directory or file cannot be opened or read.
+pub fn compute_full_dir_fingerprint_checked(dir_path: &Path) -> Result<String, io::Error> {
+    let sorted = walk_dir_all_sorted_checked(dir_path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65_536];
     for rel in sorted {
         hasher.update(rel.as_bytes());
         hasher.update([0u8]);
         let full = dir_path.join(&rel);
-        let mut f = File::open(&full).ok()?;
-        let len = f.metadata().ok()?.len();
+        let mut f = File::open(&full)?;
+        let len = f.metadata()?.len();
         hasher.update(len.to_le_bytes());
         loop {
-            let n = f.read(&mut buf).ok()?;
+            let n = f.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             hasher.update(&buf[..n]);
         }
     }
-    Some(format_sha256_hex(&hasher.finalize()))
+    Ok(format_sha256_hex(&hasher.finalize()))
+}
+
+#[allow(dead_code)]
+pub fn compute_full_dir_fingerprint(dir_path: &Path) -> Option<String> {
+    compute_full_dir_fingerprint_checked(dir_path).ok()
 }
 
 #[derive(Debug, Clone)]
@@ -647,6 +985,17 @@ impl HashFsArchive {
             return None;
         }
         self.read_entry_by_hash(h, max_bytes)
+    }
+
+    pub fn entry_uncompressed_size(&self, path: &str) -> Option<u64> {
+        let cleaned = path.replace('\\', "/");
+        let cleaned = cleaned.trim_start_matches('/');
+        let h = hash_path_with_salt(cleaned, self.salt);
+        let ent = self.entries.get(&h)?;
+        if ent.is_dir {
+            return None;
+        }
+        Some(ent.usize_bytes)
     }
 
     fn parse_dir_payload(&self, raw: &[u8]) -> Vec<(bool, String)> {

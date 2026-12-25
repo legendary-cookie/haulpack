@@ -29,7 +29,7 @@ pub struct VersionPackageEntry {
     pub compatible_versions: Vec<String>,
 }
 
-fn unquote(val: &str) -> String {
+pub(crate) fn unquote(val: &str) -> String {
     let trimmed = val.trim();
     if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
         let inner = &trimmed[1..trimmed.len() - 1];
@@ -64,7 +64,7 @@ pub fn escape_sii_string(val: &str) -> String {
     cleaned.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn strip_line_comment(line: &str) -> &str {
+pub(crate) fn strip_line_comment(line: &str) -> &str {
     let mut in_quotes = false;
     let mut backslashes = 0usize;
     let bytes = line.as_bytes();
@@ -91,7 +91,7 @@ fn strip_line_comment(line: &str) -> &str {
     line
 }
 
-fn brace_delta_outside_quotes(line: &str) -> i32 {
+pub(crate) fn brace_delta_outside_quotes(line: &str) -> i32 {
     let mut in_quotes = false;
     let mut backslashes = 0usize;
     let mut delta = 0i32;

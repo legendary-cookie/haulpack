@@ -1,3 +1,4 @@
+pub mod conflict_export;
 pub mod conflicts;
 pub mod crash_log;
 pub mod discovery;
@@ -6,7 +7,10 @@ pub mod engine;
 pub mod game_config;
 pub mod hashfs;
 pub mod mod_scanner;
+pub mod profile_clone;
+pub mod server_packages;
 pub mod share_codec;
 pub mod sii_crypto;
 pub mod sii_parser;
 pub mod steam_api;
+pub mod verification;

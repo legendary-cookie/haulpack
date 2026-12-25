@@ -1,4 +1,4 @@
-name: Release HaulPack
+name: Release ALL TS Mod Manager
 
 on:
   push:
@@ -13,9 +13,9 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -28,18 +28,87 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
-      - name: Build release binary
+      - name: Build release binary & verify metadata + smoke tests
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           cargo build --release --locked
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\haulpack.exe dist\HaulPack.exe -Force
-          $hash = (Get-FileHash dist\HaulPack.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  HaulPack.exe" | Out-File -FilePath dist\HaulPack.exe.sha256 -Encoding ascii
+          Copy-Item -LiteralPath "target\release\haulpack.exe" -Destination "dist\ALL-TS-Mod-Manager.exe" -Force
 
-      - name: Upload Release Asset
+          # Verify Win32 PE metadata & version consistency across Cargo.toml, Inno Setup, PE, and git tag
+          $cargoToml = Get-Content -Raw -LiteralPath "Cargo.toml"
+          $cargoVer = ([regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $issText = Get-Content -Raw -LiteralPath "installer\ALL-TS-Mod-Manager.iss"
+          $issVer = ([regex]::Match($issText, '(?m)^AppVersion=(.+)$')).Groups[1].Value.Trim()
+          if (-not $cargoVer -or $cargoVer -ne $issVer) {
+            throw "Version mismatch: Cargo.toml=$cargoVer vs installer/ALL-TS-Mod-Manager.iss=$issVer"
+          }
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            if ($env:GITHUB_REF_NAME -ne "v$cargoVer") {
+              throw "Tag ($($env:GITHUB_REF_NAME)) does not match exact v$cargoVer from Cargo.toml"
+            }
+          }
+          $vi = (Get-Item -LiteralPath "dist\ALL-TS-Mod-Manager.exe").VersionInfo
+          if ($vi.ProductName -ne "ALL TS Mod Manager") {
+            throw "Unexpected PE ProductName: $($vi.ProductName)"
+          }
+          $pvOk = ($vi.ProductVersion -eq $cargoVer) -or ($vi.ProductVersion -eq "$cargoVer.0")
+          $fvOk = ($vi.FileVersion -eq $cargoVer) -or ($vi.FileVersion -eq "$cargoVer.0")
+          if (-not $pvOk -or -not $fvOk) {
+            throw "PE version mismatch: ProductVersion=$($vi.ProductVersion), FileVersion=$($vi.FileVersion), expected $cargoVer (or $cargoVer.0)"
+          }
+
+          # Run live portable & isolated smoke tests against the built release binary
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "allts_ci_smoke"
+          New-Item -ItemType Directory -Force -Path $smokeRoot | Out-Null
+          $smokeExe = Join-Path $smokeRoot "ALL-TS-Mod-Manager.exe"
+          Copy-Item -LiteralPath "dist\ALL-TS-Mod-Manager.exe" -Destination $smokeExe -Force
+          $p1 = Start-Process -FilePath $smokeExe -ArgumentList "--portable","--smoke-test" -Wait -PassThru
+          if ($p1.ExitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $smokeRoot "haulpack_data\backups"))) {
+            throw "Portable smoke test failed (exit=$($p1.ExitCode))"
+          }
+
+          # Generate canonical space-free SHA-256 checksum matching uploaded GitHub asset name
+          $hash = (Get-FileHash -LiteralPath "dist\ALL-TS-Mod-Manager.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  ALL-TS-Mod-Manager.exe" | Out-File -LiteralPath "dist\ALL-TS-Mod-Manager.exe.sha256" -Encoding ascii
+
+      - name: Build Inno Setup installer & checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path -LiteralPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup --version=6.7.1 -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DExeSource=..\dist\ALL-TS-Mod-Manager.exe" "/DOutDir=..\dist" "installer\ALL-TS-Mod-Manager.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupPath = "dist\ALL-TS-Mod-Manager-Setup.exe"
+          if (-not (Test-Path -LiteralPath $setupPath)) {
+            throw "Installer output missing at $setupPath"
+          }
+          $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLower()
+          "$setupHash  ALL-TS-Mod-Manager-Setup.exe" | Out-File -LiteralPath "dist\ALL-TS-Mod-Manager-Setup.exe.sha256" -Encoding ascii
+
+      - name: Verify checksum files
+        shell: bash
+        run: |
+          cd dist
+          sha256sum -c ALL-TS-Mod-Manager.exe.sha256
+          sha256sum -c ALL-TS-Mod-Manager-Setup.exe.sha256
+
+      - name: Upload Release Assets
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          fail_on_unmatched_files: true
           files: |
-            dist\HaulPack.exe
-            dist\HaulPack.exe.sha256
+            dist/ALL-TS-Mod-Manager.exe
+            dist/ALL-TS-Mod-Manager.exe.sha256
+            dist/ALL-TS-Mod-Manager-Setup.exe
+            dist/ALL-TS-Mod-Manager-Setup.exe.sha256

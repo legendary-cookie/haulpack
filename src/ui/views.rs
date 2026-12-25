@@ -33,6 +33,7 @@ pub struct ProfilesState {
     pub confirm_restore_id: Option<String>,
     pub clone_target_id: Option<String>,
     pub clone_name_draft: String,
+    pub cloning_name: Option<String>,
 }
 
 #[derive(Default)]
@@ -407,13 +408,33 @@ pub fn render_profiles_view(
     ));
     ui.label(
         RichText::new(
-            "Import your current in-game load order as a HaulPack, or restore a previous profile.sii backup.",
+            "Import your current in-game load order as a modpack, or restore a previous profile.sii backup.",
         )
         .size(12.0)
         .color(p.text_muted),
     );
 
     ui.add_space(10.0);
+    if let Some(ref active_clone) = state.cloning_name {
+        egui::Frame::NONE
+            .fill(p.accent_dim)
+            .stroke(egui::Stroke::new(1.0, p.accent_border))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "Cloning profile \"{active_clone}\" in background (streaming copy + SHA-256 & save verification)..."
+                        ))
+                        .size(12.0)
+                        .color(p.text_primary),
+                    );
+                });
+            });
+        ui.add_space(8.0);
+    }
     ui.label(p.semibold(
         format!("Detected {game_short_name} Profiles"),
         13.5,
@@ -521,11 +542,19 @@ pub fn render_profiles_view(
                                 {
                                     action = Some(ViewAction::ImportProfile(prof.id.clone()));
                                 }
-                                if prof.storage_type == "local"
-                                    && ui.add(secondary_button(ui.ctx(), "Clone")).clicked()
-                                {
-                                    state.clone_target_id = Some(prof.id.clone());
-                                    state.clone_name_draft = format!("{} Copy", prof.profile_name);
+                                if prof.storage_type == "local" {
+                                    let clone_enabled = state.cloning_name.is_none();
+                                    if ui
+                                        .add_enabled(
+                                            clone_enabled,
+                                            secondary_button(ui.ctx(), "Clone"),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.clone_target_id = Some(prof.id.clone());
+                                        state.clone_name_draft =
+                                            format!("{} Copy", prof.profile_name);
+                                    }
                                 }
                             });
                         }
@@ -559,7 +588,7 @@ pub fn render_profiles_view(
             ui.set_min_width(ui.available_width());
             ui.label(
                 RichText::new(
-                    "No backups yet for this game. HaulPack creates a verified backup every time you apply a modpack.",
+                    "No backups yet for this game. ALL TS Mod Manager creates a verified backup every time you apply a modpack.",
                 )
                 .size(12.0)
                 .color(p.text_muted),
@@ -962,7 +991,7 @@ pub fn render_settings_view(
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(p.semibold(
-                    format!("HaulPack v{}", env!("CARGO_PKG_VERSION")),
+                    format!("ALL TS Mod Manager v{}", env!("CARGO_PKG_VERSION")),
                     14.0,
                     p.text_primary,
                 ));
@@ -1076,7 +1105,7 @@ pub fn render_crash_log_view(
                 .clicked()
             {
                 let mut lines = vec![format!(
-                    "HaulPack Crash Summary: {} errors, {} warnings",
+                    "ALL TS Mod Manager Crash Summary: {} errors, {} warnings",
                     report.error_count, report.warning_count
                 )];
                 for s in &report.suspects {

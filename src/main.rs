@@ -12,6 +12,30 @@ use eframe::egui;
 use crate::ets2::engine::Engine;
 use crate::ui::app::HaulPackApp;
 
+pub(crate) fn is_app_executable_name(file_name: &str) -> bool {
+    let lower = file_name.trim().to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".exe") else {
+        return false;
+    };
+    let normalized = if let Some((prefix, suffix)) = stem.rsplit_once(" (") {
+        if let Some(digits) = suffix.strip_suffix(')') {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                prefix
+            } else {
+                stem
+            }
+        } else {
+            stem
+        }
+    } else {
+        stem
+    };
+    matches!(
+        normalized,
+        "all-ts-mod-manager" | "all ts mod manager" | "all.ts.mod.manager" | "haulpack"
+    )
+}
+
 #[cfg(windows)]
 fn focus_existing_instance() {
     extern "system" {
@@ -43,7 +67,7 @@ fn focus_existing_instance() {
     const SW_RESTORE: i32 = 9;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
-    unsafe fn is_haulpack_process(hwnd: *mut std::ffi::c_void) -> Option<u32> {
+    unsafe fn is_app_process(hwnd: *mut std::ffi::c_void) -> Option<u32> {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == 0 || pid == GetCurrentProcessId() {
@@ -62,7 +86,7 @@ fn focus_existing_instance() {
         }
         let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
         let file_name = full_path.rsplit(['\\', '/']).next().unwrap_or(&full_path);
-        if file_name.eq_ignore_ascii_case("haulpack.exe") {
+        if is_app_executable_name(file_name) {
             Some(pid)
         } else {
             None
@@ -77,8 +101,8 @@ fn focus_existing_instance() {
         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title.starts_with("HaulPack") {
-                if let Some(pid) = is_haulpack_process(hwnd) {
+            if title.starts_with("ALL TS Mod Manager") || title.starts_with("HaulPack") {
+                if let Some(pid) = is_app_process(hwnd) {
                     AllowSetForegroundWindow(pid);
                     ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
@@ -137,7 +161,7 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--smoke-test")
         || std::env::var("HAULPACK_SMOKE_TEST").as_deref() == Ok("1")
     {
-        let engine = Engine::new();
+        let engine = Engine::new_for_smoke_test();
         let status = engine.status();
         let profiles = engine.profiles();
         println!(
@@ -181,7 +205,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([960.0, 620.0])
-        .with_title("HaulPack | ETS2 & ATS Modpack Manager");
+        .with_title("ALL TS Mod Manager | ETS2 & ATS Modpack Manager");
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
@@ -193,7 +217,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "HaulPack",
+        "ALL TS Mod Manager",
         options,
         Box::new(move |cc| {
             Ok(Box::new(HaulPackApp::new(
@@ -204,4 +228,34 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::is_app_executable_name;
+
+    #[test]
+    fn recognizes_canonical_legacy_and_browser_renamed_executables() {
+        for ok in [
+            "ALL-TS-Mod-Manager.exe",
+            "ALL TS Mod Manager.exe",
+            "ALL.TS.Mod.Manager.exe",
+            "HaulPack.exe",
+            "ALL-TS-Mod-Manager (1).exe",
+            "ALL TS Mod Manager (2).exe",
+            "ALL.TS.Mod.Manager (12).exe",
+            "HaulPack (1).exe",
+        ] {
+            assert!(is_app_executable_name(ok), "Should recognize {ok}");
+        }
+        for bad in [
+            "notepad.exe",
+            "haulpack_other.exe",
+            "ALL-TS-Mod-Manager-Setup.exe",
+            "ALL TS Mod Manager (abc).exe",
+            "ALL-TS-Mod-Manager.txt",
+        ] {
+            assert!(!is_app_executable_name(bad), "Must reject {bad}");
+        }
+    }
 }

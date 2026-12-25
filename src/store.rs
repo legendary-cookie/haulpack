@@ -309,6 +309,24 @@ impl PackStore {
         profile_name: &str,
         raw_profile_sii_path: &Path,
     ) -> Result<BackupEntry, String> {
+        let raw_bytes = fs::read(raw_profile_sii_path).map_err(|e| e.to_string())?;
+        self.create_backup_from_bytes(
+            game,
+            profile_id,
+            profile_name,
+            raw_profile_sii_path,
+            &raw_bytes,
+        )
+    }
+
+    pub fn create_backup_from_bytes(
+        &self,
+        game: GameId,
+        profile_id: &str,
+        profile_name: &str,
+        raw_profile_sii_path: &Path,
+        raw_bytes: &[u8],
+    ) -> Result<BackupEntry, String> {
         let mut list: Vec<BackupEntry> = self.read_json_checked(&self.backups_index_file)?;
         let safe_profile: String = profile_id
             .chars()
@@ -326,11 +344,10 @@ impl PackStore {
         let id = Uuid::new_v4().to_string();
         let stamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ").to_string();
         let dest = dir.join(format!("{stamp}_{}.profile.sii", &id[..8]));
-        let raw_bytes = fs::read(raw_profile_sii_path).map_err(|e| e.to_string())?;
         let tmp = dir.join(format!("{}.tmp", Uuid::new_v4()));
         {
             let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            f.write_all(&raw_bytes).map_err(|e| {
+            f.write_all(raw_bytes).map_err(|e| {
                 let _ = fs::remove_file(&tmp);
                 e.to_string()
             })?;

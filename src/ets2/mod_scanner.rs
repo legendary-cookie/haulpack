@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -8,7 +8,8 @@ use zip::ZipArchive;
 
 use crate::ets2::discovery::DiscoveredPaths;
 use crate::ets2::hashfs::{
-    cityhash64, compute_dir_fingerprint, compute_file_fingerprint, HashFsArchive,
+    cityhash64, compute_dir_fingerprint, compute_file_fingerprint, is_symlink_or_reparse_meta,
+    probe_file_identity, DiskProbe, FileIdentity, HashFsArchive,
 };
 use crate::ets2::sii_parser::{
     parse_manifest_sii, parse_versions_sii, select_workshop_version_entry,
@@ -19,10 +20,7 @@ const MAX_INTERNAL_PATHS: usize = 50_000;
 
 #[derive(Debug, Clone)]
 pub struct CachedMod {
-    pub mtime_secs: u64,
-    pub size_bytes: u64,
-    pub file_count: u64,
-    pub paths_hash: u64,
+    pub identity: FileIdentity,
     pub info: ModInfo,
     pub icon_rel_path: Option<String>,
     pub internal_paths: Vec<String>,
@@ -54,24 +52,69 @@ pub fn safe_resolve_under(root_dir: &Path, rel_path: &str) -> Option<PathBuf> {
 }
 
 pub struct DirScanResult {
-    pub mtime_secs: u64,
-    pub total_bytes: u64,
-    pub file_count: u64,
-    pub paths_hash: u64,
+    pub identity: FileIdentity,
     pub modified_at: String,
     pub internal_paths: Vec<String>,
     pub paths_truncated: bool,
+    #[allow(dead_code)]
+    pub read_error: Option<String>,
+}
+
+fn meta_platform_identity_words(meta: &fs::Metadata) -> (u64, u64, i64, i64, u64) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (
+            meta.file_attributes() as u64,
+            0,
+            meta.last_write_time() as i64,
+            meta.creation_time() as i64,
+            meta.last_write_time(),
+        )
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec(), 0)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = meta;
+        (0, 0, 0, 0, 0)
+    }
+}
+
+struct DirFileRecord {
+    rel: String,
+    size: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    w0: u64,
+    w1: u64,
+    w2: i64,
+    w3: i64,
+    w4: u64,
 }
 
 pub fn scan_dir_once(dir_path: &Path, max_files: usize) -> DirScanResult {
-    let mut max_mtime = 0u64;
+    let mut max_mtime: (u64, u32) = (0, 0);
     let mut total_bytes = 0u64;
     let mut file_count = 0u64;
     let mut latest_time = None;
-    let mut rel_paths: Vec<String> = Vec::new();
+    let mut all_mtimes_ok = true;
+    let mut read_error: Option<String> = None;
+    let mut file_records: Vec<DirFileRecord> = Vec::new();
     let mut internal_paths: Vec<String> = Vec::new();
     let mut paths_truncated = false;
     let mut stack = vec![String::new()];
+
+    let root_meta = match fs::metadata(dir_path) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            read_error = Some(e.to_string());
+            None
+        }
+    };
 
     while let Some(rel) = stack.pop() {
         let cur = if rel.is_empty() {
@@ -79,12 +122,33 @@ pub fn scan_dir_once(dir_path: &Path, max_files: usize) -> DirScanResult {
         } else {
             dir_path.join(&rel)
         };
-        let Ok(entries) = fs::read_dir(&cur) else {
-            continue;
-        };
-        for ent in entries.flatten() {
-            let Ok(ft) = ent.file_type() else {
+        let entries = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if read_error.is_none() {
+                    read_error = Some(e.to_string());
+                }
                 continue;
+            }
+        };
+        for ent_res in entries {
+            let ent = match ent_res {
+                Ok(e) => e,
+                Err(e) => {
+                    if read_error.is_none() {
+                        read_error = Some(e.to_string());
+                    }
+                    continue;
+                }
+            };
+            let ft = match ent.file_type() {
+                Ok(ft) => ft,
+                Err(e) => {
+                    if read_error.is_none() {
+                        read_error = Some(e.to_string());
+                    }
+                    continue;
+                }
             };
             let name = ent.file_name().to_string_lossy().into_owned();
             let child_rel = if rel.is_empty() {
@@ -102,66 +166,303 @@ pub fn scan_dir_once(dir_path: &Path, max_files: usize) -> DirScanResult {
                 } else {
                     paths_truncated = true;
                 }
-                rel_paths.push(child_rel);
-                if let Ok(meta) = fs::metadata(&path) {
-                    total_bytes = total_bytes.saturating_add(meta.len());
-                    if let Ok(mod_t) = meta.modified() {
-                        if let Ok(dur) = mod_t.duration_since(UNIX_EPOCH) {
-                            let secs = dur.as_secs();
-                            if secs > max_mtime {
-                                max_mtime = secs;
-                                latest_time = Some(mod_t);
-                            }
+                match fs::metadata(&path) {
+                    Ok(meta) => {
+                        let sz = meta.len();
+                        total_bytes = total_bytes.saturating_add(sz);
+                        let (secs, nanos, ok) = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| {
+                                t.duration_since(UNIX_EPOCH)
+                                    .ok()
+                                    .map(|d| (d.as_secs(), d.subsec_nanos(), t))
+                            })
+                            .map(|(s, ns, t)| {
+                                if (s, ns) > max_mtime {
+                                    max_mtime = (s, ns);
+                                    latest_time = Some(t);
+                                }
+                                (s, ns, true)
+                            })
+                            .unwrap_or((0, 0, false));
+                        if !ok {
+                            all_mtimes_ok = false;
                         }
+                        let (w0, w1, w2, w3, w4) = meta_platform_identity_words(&meta);
+                        file_records.push(DirFileRecord {
+                            rel: child_rel,
+                            size: sz,
+                            mtime_secs: secs,
+                            mtime_nanos: nanos,
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                            w4,
+                        });
+                    }
+                    Err(e) => {
+                        if read_error.is_none() {
+                            read_error = Some(e.to_string());
+                        }
+                        all_mtimes_ok = false;
+                        file_records.push(DirFileRecord {
+                            rel: child_rel,
+                            size: 0,
+                            mtime_secs: 0,
+                            mtime_nanos: 0,
+                            w0: 0,
+                            w1: 0,
+                            w2: 0,
+                            w3: 0,
+                            w4: 0,
+                        });
                     }
                 }
             }
         }
     }
 
-    rel_paths.sort_unstable();
-    let mut buf = Vec::with_capacity(rel_paths.len() * 24 + 8);
-    buf.extend_from_slice(&(rel_paths.len() as u64).to_le_bytes());
-    for p in &rel_paths {
-        buf.extend_from_slice(p.as_bytes());
-        buf.push(0);
-    }
-    let paths_hash = cityhash64(&buf);
+    file_records.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
 
-    let (mtime_secs, fallback_bytes, modified_at) = if max_mtime == 0 {
-        let (m, s, fmt) = file_mtime_and_size(dir_path);
-        (m, s, fmt)
+    let mut paths_buf = Vec::with_capacity(file_records.len() * 24 + 8);
+    paths_buf.extend_from_slice(&(file_records.len() as u64).to_le_bytes());
+    let mut id_buf = Vec::with_capacity(file_records.len() * 64 + 16);
+    id_buf.extend_from_slice(&(file_records.len() as u64).to_le_bytes());
+    for rec in &file_records {
+        paths_buf.extend_from_slice(rec.rel.as_bytes());
+        paths_buf.push(0);
+
+        id_buf.extend_from_slice(rec.rel.as_bytes());
+        id_buf.push(0);
+        id_buf.extend_from_slice(&rec.size.to_le_bytes());
+        id_buf.extend_from_slice(&rec.mtime_secs.to_le_bytes());
+        id_buf.extend_from_slice(&rec.mtime_nanos.to_le_bytes());
+        id_buf.extend_from_slice(&rec.w0.to_le_bytes());
+        id_buf.extend_from_slice(&rec.w1.to_le_bytes());
+        id_buf.extend_from_slice(&rec.w2.to_le_bytes());
+        id_buf.extend_from_slice(&rec.w3.to_le_bytes());
+        id_buf.extend_from_slice(&rec.w4.to_le_bytes());
+    }
+    let paths_hash = cityhash64(&paths_buf);
+    let dir_identity_hash = cityhash64(&id_buf);
+
+    let (root_w0, root_w1, root_w2, root_w3, root_w4, root_mtime_ok, root_mtime, root_fmt) =
+        match root_meta {
+            Some(ref rm) => {
+                let (w0, w1, w2, w3, w4) = meta_platform_identity_words(rm);
+                let (s, ns, ok, fmt) = rm
+                    .modified()
+                    .ok()
+                    .and_then(|t| {
+                        t.duration_since(UNIX_EPOCH).ok().map(|d| {
+                            (
+                                d.as_secs(),
+                                d.subsec_nanos(),
+                                true,
+                                chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339(),
+                            )
+                        })
+                    })
+                    .unwrap_or((0, 0, false, String::new()));
+                (w0, w1, w2, w3, w4, ok, (s, ns), fmt)
+            }
+            None => (0, 0, 0, 0, 0, false, (0, 0), String::new()),
+        };
+
+    let ((mtime_secs, mtime_nanos), modified_at) = if max_mtime == (0, 0) {
+        (root_mtime, root_fmt)
     } else {
         let modified_at = latest_time
             .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
             .unwrap_or_default();
-        (max_mtime, total_bytes, modified_at)
+        (max_mtime, modified_at)
+    };
+
+    let identity_certain = read_error.is_none()
+        && all_mtimes_ok
+        && (file_count > 0 || root_mtime_ok)
+        && (mtime_secs > 0 || mtime_nanos > 0);
+
+    let identity = FileIdentity {
+        is_dir: true,
+        mtime_secs,
+        mtime_nanos,
+        size_bytes: total_bytes,
+        file_count,
+        paths_hash,
+        dir_identity_hash,
+        volume_or_dev: root_w0,
+        file_id_or_ino: root_w1,
+        change_time_hi: root_w2,
+        change_time_lo: root_w3,
+        raw_write_time: root_w4,
+        identity_certain,
     };
 
     DirScanResult {
-        mtime_secs,
-        total_bytes: if max_mtime == 0 {
-            fallback_bytes
-        } else {
-            total_bytes
-        },
-        file_count,
-        paths_hash,
+        identity,
         modified_at,
         internal_paths,
         paths_truncated,
+        read_error,
     }
 }
 
-pub fn dir_stats(dir_path: &Path) -> (u64, u64, u64, u64, String) {
-    let r = scan_dir_once(dir_path, 0);
-    (
-        r.mtime_secs,
-        r.total_bytes,
-        r.file_count,
-        r.paths_hash,
-        r.modified_at,
-    )
+pub fn probe_dir_identity(dir_path: &Path) -> DiskProbe {
+    let root_meta = match fs::symlink_metadata(dir_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return DiskProbe::Missing,
+        Err(e) => return DiskProbe::Unreadable(e.to_string()),
+    };
+    if is_symlink_or_reparse_meta(&root_meta) {
+        return DiskProbe::Unreadable("Mod directory is a symlink or reparse point".into());
+    }
+    if !root_meta.file_type().is_dir() {
+        return DiskProbe::Missing;
+    }
+
+    let mut max_mtime: (u64, u32) = (0, 0);
+    let mut total_bytes = 0u64;
+    let mut file_count = 0u64;
+    let mut all_certain = true;
+    let mut file_records: Vec<(String, FileIdentity)> = Vec::new();
+    let mut stack = vec![String::new()];
+
+    while let Some(rel) = stack.pop() {
+        let cur = if rel.is_empty() {
+            dir_path.to_path_buf()
+        } else {
+            dir_path.join(&rel)
+        };
+        let entries = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return if rel.is_empty() {
+                    DiskProbe::Missing
+                } else {
+                    DiskProbe::Unreadable(e.to_string())
+                };
+            }
+            Err(e) => return DiskProbe::Unreadable(e.to_string()),
+        };
+        for ent_res in entries {
+            let ent = match ent_res {
+                Ok(e) => e,
+                Err(e) => return DiskProbe::Unreadable(e.to_string()),
+            };
+            let path = ent.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => return DiskProbe::Unreadable(e.to_string()),
+            };
+            if is_symlink_or_reparse_meta(&meta) {
+                return DiskProbe::Unreadable(format!(
+                    "Symlink or reparse point inside directory mod: {}",
+                    path.display()
+                ));
+            }
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if meta.file_type().is_dir() {
+                stack.push(child_rel);
+            } else if meta.file_type().is_file() {
+                match probe_file_identity(&path) {
+                    DiskProbe::Present(fid) => {
+                        file_count += 1;
+                        total_bytes = total_bytes.saturating_add(fid.size_bytes);
+                        if (fid.mtime_secs, fid.mtime_nanos) > max_mtime {
+                            max_mtime = (fid.mtime_secs, fid.mtime_nanos);
+                        }
+                        all_certain &= fid.identity_certain;
+                        file_records.push((child_rel, fid));
+                    }
+                    DiskProbe::Missing => {
+                        return DiskProbe::Unreadable(format!(
+                            "File vanished while probing directory mod: {}",
+                            path.display()
+                        ));
+                    }
+                    DiskProbe::Unreadable(reason) => return DiskProbe::Unreadable(reason),
+                }
+            }
+        }
+    }
+
+    file_records.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let mut paths_buf = Vec::with_capacity(file_records.len() * 24 + 8);
+    paths_buf.extend_from_slice(&(file_records.len() as u64).to_le_bytes());
+    let mut id_buf = Vec::with_capacity(file_records.len() * 80 + 16);
+    id_buf.extend_from_slice(&(file_records.len() as u64).to_le_bytes());
+    for (p, fid) in &file_records {
+        paths_buf.extend_from_slice(p.as_bytes());
+        paths_buf.push(0);
+
+        id_buf.extend_from_slice(p.as_bytes());
+        id_buf.push(0);
+        id_buf.extend_from_slice(&fid.size_bytes.to_le_bytes());
+        id_buf.extend_from_slice(&fid.mtime_secs.to_le_bytes());
+        id_buf.extend_from_slice(&fid.mtime_nanos.to_le_bytes());
+        id_buf.extend_from_slice(&fid.volume_or_dev.to_le_bytes());
+        id_buf.extend_from_slice(&fid.file_id_or_ino.to_le_bytes());
+        id_buf.extend_from_slice(&fid.change_time_hi.to_le_bytes());
+        id_buf.extend_from_slice(&fid.change_time_lo.to_le_bytes());
+        id_buf.extend_from_slice(&fid.raw_write_time.to_le_bytes());
+    }
+    let paths_hash = cityhash64(&paths_buf);
+    let dir_identity_hash = cityhash64(&id_buf);
+
+    let (root_w0, root_w1, root_w2, root_w3, root_w4) = meta_platform_identity_words(&root_meta);
+    let (root_mtime, root_mtime_ok) = root_meta
+        .modified()
+        .ok()
+        .and_then(|t| {
+            t.duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|d| ((d.as_secs(), d.subsec_nanos()), true))
+        })
+        .unwrap_or(((0, 0), false));
+    let (mtime_secs, mtime_nanos) = if max_mtime == (0, 0) {
+        root_mtime
+    } else {
+        max_mtime
+    };
+
+    let identity_certain = if file_count > 0 {
+        all_certain
+    } else {
+        root_mtime_ok && (root_w2 != 0 || root_w4 != 0)
+    };
+
+    DiskProbe::Present(FileIdentity {
+        is_dir: true,
+        mtime_secs,
+        mtime_nanos,
+        size_bytes: total_bytes,
+        file_count,
+        paths_hash,
+        dir_identity_hash,
+        volume_or_dev: root_w0,
+        file_id_or_ino: root_w1,
+        change_time_hi: root_w2,
+        change_time_lo: root_w3,
+        raw_write_time: root_w4,
+        identity_certain,
+    })
+}
+
+pub fn probe_mod_disk_state(path: &Path, is_dir: bool) -> DiskProbe {
+    if is_dir {
+        probe_dir_identity(path)
+    } else {
+        probe_file_identity(path)
+    }
 }
 
 fn read_file_lossy_capped(path: &Path, max_bytes: u64) -> Option<String> {
@@ -171,24 +472,12 @@ fn read_file_lossy_capped(path: &Path, max_bytes: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn file_mtime_and_size(path: &Path) -> (u64, u64, String) {
-    match fs::metadata(path) {
-        Ok(meta) => {
-            let mtime_secs = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let modified_at = meta
-                .modified()
-                .ok()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
-                .unwrap_or_default();
-            (mtime_secs, meta.len(), modified_at)
-        }
-        Err(_) => (0, 0, String::new()),
-    }
+fn file_modified_rfc3339(path: &Path) -> String {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+        .unwrap_or_default()
 }
 
 fn resolve_display_name(
@@ -224,8 +513,15 @@ fn read_zip_mod(
     source: ModSource,
     workshop_id: Option<String>,
     known_titles: &HashMap<String, String>,
+    pre_identity: Option<FileIdentity>,
 ) -> CachedMod {
-    let (mtime_secs, size_bytes, modified_at) = file_mtime_and_size(file_path);
+    let identity = pre_identity.unwrap_or_else(|| match probe_file_identity(file_path) {
+        DiskProbe::Present(id) => id,
+        DiskProbe::Missing | DiskProbe::Unreadable(_) => FileIdentity::default(),
+    });
+    let mtime_secs = identity.mtime_secs;
+    let size_bytes = identity.size_bytes;
+    let modified_at = file_modified_rfc3339(file_path);
 
     let mut magic = [0u8; 4];
     if let Ok(mut f) = File::open(file_path) {
@@ -381,10 +677,7 @@ fn read_zip_mod(
     };
 
     CachedMod {
-        mtime_secs,
-        size_bytes,
-        file_count: 1,
-        paths_hash: 0,
+        identity,
         info,
         icon_rel_path,
         internal_paths,
@@ -401,14 +694,14 @@ fn read_directory_mod(
     precomputed: DirScanResult,
 ) -> CachedMod {
     let DirScanResult {
-        mtime_secs,
-        total_bytes: size_bytes,
-        file_count,
-        paths_hash,
+        identity,
         modified_at,
         internal_paths,
         paths_truncated,
+        read_error: _,
     } = precomputed;
+    let mtime_secs = identity.mtime_secs;
+    let size_bytes = identity.size_bytes;
     let manifest_path = dir_path.join("manifest.sii");
     let manifest_text = read_file_lossy_capped(&manifest_path, 512 * 1024).unwrap_or_default();
     let parsed = if manifest_text.is_empty() {
@@ -475,10 +768,7 @@ fn read_directory_mod(
     };
 
     CachedMod {
-        mtime_secs,
-        size_bytes,
-        file_count,
-        paths_hash,
+        identity,
         info,
         icon_rel_path,
         internal_paths,
@@ -546,10 +836,9 @@ pub fn scan_all_mods(
                     let scan = scan_dir_once(&full_path, MAX_INTERNAL_PATHS);
                     let cached = match cache.get(&key) {
                         Some(c)
-                            if c.mtime_secs == scan.mtime_secs
-                                && c.size_bytes == scan.total_bytes
-                                && c.file_count == scan.file_count
-                                && c.paths_hash == scan.paths_hash =>
+                            if c.identity.identity_certain
+                                && scan.identity.identity_certain
+                                && c.identity == scan.identity =>
                         {
                             c.clone()
                         }
@@ -582,9 +871,21 @@ pub fn scan_all_mods(
                             .file_stem()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        let (mtime_secs, size_bytes, _) = file_mtime_and_size(&full_path);
-                        let cached = match cache.get(&key) {
-                            Some(c) if c.mtime_secs == mtime_secs && c.size_bytes == size_bytes => {
+                        let probe = probe_file_identity(&full_path);
+                        let live_id = match probe {
+                            DiskProbe::Missing => {
+                                cache.remove(&key);
+                                continue;
+                            }
+                            DiskProbe::Present(id) => Some(id),
+                            DiskProbe::Unreadable(_) => None,
+                        };
+                        let cached = match (cache.get(&key), live_id.as_ref()) {
+                            (Some(c), Some(id))
+                                if c.identity.identity_certain
+                                    && id.identity_certain
+                                    && c.identity == *id =>
+                            {
                                 c.clone()
                             }
                             _ => {
@@ -594,6 +895,7 @@ pub fn scan_all_mods(
                                     ModSource::Local,
                                     None,
                                     known_titles,
+                                    live_id,
                                 );
                                 cache.insert(key, c.clone());
                                 c
@@ -694,10 +996,9 @@ pub fn scan_all_mods(
                     let scan = scan_dir_once(&target, MAX_INTERNAL_PATHS);
                     match cache.get(&key) {
                         Some(c)
-                            if c.mtime_secs == scan.mtime_secs
-                                && c.size_bytes == scan.total_bytes
-                                && c.file_count == scan.file_count
-                                && c.paths_hash == scan.paths_hash =>
+                            if c.identity.identity_certain
+                                && scan.identity.identity_certain
+                                && c.identity == scan.identity =>
                         {
                             c.clone()
                         }
@@ -715,9 +1016,21 @@ pub fn scan_all_mods(
                         }
                     }
                 } else {
-                    let (mtime_secs, size_bytes, _) = file_mtime_and_size(&target);
-                    match cache.get(&key) {
-                        Some(c) if c.mtime_secs == mtime_secs && c.size_bytes == size_bytes => {
+                    let probe = probe_file_identity(&target);
+                    let live_id = match probe {
+                        DiskProbe::Missing => {
+                            cache.remove(&key);
+                            continue;
+                        }
+                        DiskProbe::Present(id) => Some(id),
+                        DiskProbe::Unreadable(_) => None,
+                    };
+                    match (cache.get(&key), live_id.as_ref()) {
+                        (Some(c), Some(id))
+                            if c.identity.identity_certain
+                                && id.identity_certain
+                                && c.identity == *id =>
+                        {
                             c.clone()
                         }
                         _ => {
@@ -727,6 +1040,7 @@ pub fn scan_all_mods(
                                 ModSource::Workshop,
                                 Some(workshop_id.clone()),
                                 known_titles,
+                                live_id,
                             );
                             cache.insert(key, c.clone());
                             c
@@ -742,6 +1056,12 @@ pub fn scan_all_mods(
             }
         }
     }
+
+    let seen_paths: HashSet<String> = by_pkg
+        .values()
+        .map(|(info, _)| info.file_path.clone())
+        .collect();
+    cache.retain(|k, _| seen_paths.contains(k));
 
     let mut mods = Vec::with_capacity(by_pkg.len());
     let mut internal_paths_by_pkg = HashMap::with_capacity(by_pkg.len());
