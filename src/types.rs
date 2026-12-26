@@ -370,6 +370,14 @@ pub struct SystemStatus {
     pub profile_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileLabelChange {
+    pub package_id: String,
+    pub from_display_name: String,
+    pub to_display_name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyDiffResult {
@@ -389,6 +397,12 @@ pub struct ApplyDiffResult {
     pub duplicate_enabled: Vec<DuplicateRowConflict>,
     #[serde(default)]
     pub identity_conflicts: Vec<IdentityConflict>,
+    #[serde(default)]
+    pub label_changes: Vec<ProfileLabelChange>,
+    #[serde(default)]
+    pub has_changes: bool,
+    #[serde(default)]
+    pub recovery_warnings: Vec<String>,
     #[serde(default)]
     pub profile_sha256: String,
 }
@@ -410,7 +424,8 @@ pub struct ShareExportResult {
 #[serde(rename_all = "camelCase")]
 pub struct ApplyProfileResult {
     pub applied: bool,
-    pub backup: BackupEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupEntry>,
     pub active_count: usize,
 }
 

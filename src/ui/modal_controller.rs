@@ -720,10 +720,17 @@ impl HaulPackApp {
                 self.apply_modal.pack_snapshot = None;
                 self.apply_modal.error = None;
                 self.sync_ui_from_engine(None, true);
-                self.notify(
-                    format!("Applied {} active mods. Backup saved.", res.active_count),
-                    false,
-                );
+                if res.applied {
+                    self.notify(
+                        format!("Applied {} active mods. Backup saved.", res.active_count),
+                        false,
+                    );
+                } else {
+                    self.notify(
+                        "Profile already matches this modpack — no changes written and no backup created.",
+                        false,
+                    );
+                }
             }
             Err(ApplyProfileError::StalePreview { .. }) => {
                 // Keep the Apply modal open and refresh the diff so any mods added/changed on

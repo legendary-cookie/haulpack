@@ -28,7 +28,11 @@ use crate::ets2::downloads::{
     DownloadCandidate,
 };
 use crate::ets2::game_config::validate_launch_args;
-use crate::ets2::hashfs::{is_valid_sha256_fingerprint, DiskProbe, FileIdentity};
+#[cfg(windows)]
+use crate::ets2::hashfs::probe_file_identity;
+use crate::ets2::hashfs::{
+    is_symlink_or_reparse_meta, is_valid_sha256_fingerprint, DiskProbe, FileIdentity,
+};
 use crate::ets2::mod_scanner::{get_mod_icon_bytes, scan_all_mods, CachedMod};
 use crate::ets2::profile_clone::{cleanup_orphan_clone_staging, hex_encode_lower};
 use crate::ets2::server_packages::{
@@ -40,7 +44,8 @@ use crate::ets2::share_codec::{
 };
 use crate::ets2::sii_crypto::{decrypt_scsc_header_preview, decrypt_sii_bytes};
 use crate::ets2::sii_parser::{
-    parse_profile_sii, rewrite_profile_active_mods, version_pattern_matches,
+    audit_profile_active_mods_section, parse_profile_sii, rewrite_profile_active_mods,
+    version_pattern_matches,
 };
 use crate::ets2::steam_api::{load_cache, now_unix_secs, save_cache, WorkshopMeta};
 #[cfg(test)]
@@ -52,8 +57,8 @@ pub use crate::ets2::verification::{
 use crate::store::PackStore;
 use crate::types::{
     AppSettings, ApplyDiffResult, ApplyProfileResult, BackupEntry, ConflictReport, CrashLogReport,
-    GameId, ModInfo, Modpack, ModpackItem, ProfileActiveMod, ProfileInfo, ShareExportResult,
-    ShareImportPreview, SystemStatus,
+    GameId, ModInfo, Modpack, ModpackItem, ProfileActiveMod, ProfileInfo, ProfileLabelChange,
+    ShareExportResult, ShareImportPreview, SystemStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,11 +194,6 @@ fn is_valid_profile_sii_bytes(bytes: &[u8]) -> bool {
     let mut max_depth: i32 = 0;
     let mut opened_root = false;
     let mut closed_root = false;
-    let mut saw_user_profile = false;
-    let mut pending_user_profile_open = false;
-    let mut in_user_profile = false;
-    let mut declared_active_mods: Option<usize> = None;
-    let mut seen_active_mod_indices: Vec<usize> = Vec::new();
 
     for raw_line in trimmed.lines() {
         let bytes = raw_line.as_bytes();
@@ -206,12 +206,9 @@ fn is_valid_profile_sii_bytes(bytes: &[u8]) -> bool {
             continue;
         }
 
-        // Extract pre-comment code slice for structural active_mods validation within user_profile
-        let mut code_end = bytes.len();
         let mut in_quotes = false;
         let mut backslashes = 0usize;
         let mut i = 0usize;
-        let depth_before_line = depth;
         while i < bytes.len() {
             let b = bytes[i];
             if closed_root {
@@ -235,7 +232,6 @@ fn is_valid_profile_sii_bytes(bytes: &[u8]) -> bool {
             } else {
                 if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
                     // Comment inside the SiiNunit body: ignore rest of this line.
-                    code_end = i;
                     break;
                 }
                 match b {
@@ -267,76 +263,182 @@ fn is_valid_profile_sii_bytes(bytes: &[u8]) -> bool {
         if in_quotes {
             return false;
         }
+    }
 
-        let code = raw_line[..code_end].trim();
-        if pending_user_profile_open && depth >= 2 {
-            in_user_profile = true;
-            pending_user_profile_open = false;
-        }
-        if depth_before_line == 1 && code.starts_with("user_profile") {
-            saw_user_profile = true;
-            if depth >= 2 {
-                in_user_profile = true;
-                pending_user_profile_open = false;
-            } else {
-                pending_user_profile_open = true;
+    opened_root
+        && closed_root
+        && depth == 0
+        && max_depth >= 2
+        && audit_profile_active_mods_section(&dec.text).is_canonical
+}
+
+const MAX_PENDING_APPLY_JOURNAL_BYTES: u64 = 64 * 1024;
+
+fn is_json_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
+/// Reads raw bytes from a pending-Apply recovery journal safely, rejecting symlinks/reparse
+/// points, FIFOs, directories, special files, and oversized files BEFORE opening them so an
+/// unrelated FIFO or crafted special file in `pending_applies/` can never hang Apply or refresh.
+fn read_regular_journal_bytes_bounded(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_meta(&meta) || !meta.is_file() {
+                return Err(format!(
+                    "{} is not a regular file (symlink/reparse/FIFO/special file rejected)",
+                    path.display()
+                ));
+            }
+            if meta.len() > MAX_PENDING_APPLY_JOURNAL_BYTES {
+                return Err(format!(
+                    "{} exceeds {MAX_PENDING_APPLY_JOURNAL_BYTES}-byte journal safety limit",
+                    path.display()
+                ));
             }
         }
-        if in_user_profile && depth_before_line == 2 {
-            if let Some(rest) = code.strip_prefix("active_mods") {
-                let rest_trim = rest.trim_start();
-                if let Some(after_colon) = rest_trim.strip_prefix(':') {
-                    let Ok(count) = after_colon.trim().parse::<usize>() else {
-                        return false;
-                    };
-                    if declared_active_mods.is_some() {
-                        return false;
-                    }
-                    declared_active_mods = Some(count);
-                } else if let Some(after_bracket) = rest_trim.strip_prefix('[') {
-                    let Some((idx_str, after_close)) = after_bracket.split_once(']') else {
-                        return false;
-                    };
-                    let Ok(idx) = idx_str.trim().parse::<usize>() else {
-                        return false;
-                    };
-                    let Some(val_part) = after_close.trim_start().strip_prefix(':') else {
-                        return false;
-                    };
-                    let val_trim = val_part.trim();
-                    if !(val_trim.starts_with('"')
-                        && val_trim.ends_with('"')
-                        && val_trim.len() >= 2)
-                    {
-                        return false;
-                    }
-                    seen_active_mod_indices.push(idx);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+    }
+
+    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_PENDING_APPLY_JOURNAL_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_PENDING_APPLY_JOURNAL_BYTES {
+        return Err(format!(
+            "{} exceeds {MAX_PENDING_APPLY_JOURNAL_BYTES}-byte journal safety limit",
+            path.display()
+        ));
+    }
+    Ok(Some(buf))
+}
+
+fn read_regular_journal_bounded(path: &Path) -> Result<Option<String>, String> {
+    let Some(buf) = read_regular_journal_bytes_bounded(path)? else {
+        return Ok(None);
+    };
+    let text =
+        String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))?;
+    Ok(Some(text))
+}
+
+/// Validates that a journal's embedded `profileSiiPath` is a legitimate `profile.sii` path (no
+/// `..` traversal, not a symlink/non-regular file) and matches `expected_target_sii` when scoped
+/// to a target profile (preventing a mismatched journal from recovering or touching another file).
+fn validate_journal_destination(
+    data_dir: &Path,
+    journal_path: &Path,
+    sii_path: &Path,
+    expected_target_sii: Option<&Path>,
+) -> Result<(), String> {
+    let valid_name = sii_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("profile.sii"));
+    let has_parent_traversal = sii_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if !valid_name || has_parent_traversal || sii_path.parent().is_none() {
+        return Err(format!(
+            "CRITICAL: Pending Apply journal {} references invalid destination '{}'. Refusing recovery.",
+            journal_path.display(),
+            sii_path.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(sii_path) {
+        if is_symlink_or_reparse_meta(&meta) || !meta.is_file() {
+            return Err(format!(
+                "CRITICAL: Pending Apply journal {} targets non-regular/symlink path '{}'. Refusing recovery.",
+                journal_path.display(),
+                sii_path.display()
+            ));
+        }
+    }
+    if let Some(expected) = expected_target_sii {
+        if !paths_refer_to_same_file(sii_path, expected) {
+            return Err(format!(
+                "CRITICAL: Pending Apply journal {} references destination '{}' instead of expected target '{}'. Refusing recovery to protect unrelated profiles.",
+                journal_path.display(),
+                sii_path.display(),
+                expected.display()
+            ));
+        }
+    } else {
+        // Startup recovery safeguard: require the journal filename to match the canonical hash
+        // derived from its embedded `profileSiiPath` (case-insensitively) so renamed or spoofed
+        // journals cannot drive unintended background overwrites on startup.
+        let expected_journal = pending_apply_journal_path(data_dir, sii_path);
+        let same_name = journal_path
+            .file_name()
+            .and_then(|a| a.to_str())
+            .zip(expected_journal.file_name().and_then(|b| b.to_str()))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !same_name {
+            return Err(format!(
+                "CRITICAL: Pending Apply journal {} filename does not match embedded destination '{}'. Inspect manually before recovery.",
+                journal_path.display(),
+                sii_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Attempts to extract `profileSiiPath` from an incomplete or partially corrupt JSON journal so
+/// corrupt target journals stored under an alternate filename still fail closed instead of being
+/// downgraded to unrelated warnings.
+fn extract_partial_journal_target_path(raw: &str) -> Option<PathBuf> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        if let Some(s) = val.get("profileSiiPath").and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    // Truncated JSON fallback: find `"profileSiiPath"` followed by `:` and a JSON string literal.
+    let key = "\"profileSiiPath\"";
+    let key_pos = raw.find(key)?;
+    let after_key = raw[key_pos + key.len()..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    if !after_colon.starts_with('"') {
+        return None;
+    }
+    let bytes = after_colon.as_bytes();
+    let mut i = 1usize;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            let literal = &after_colon[..=i];
+            if let Ok(decoded) = serde_json::from_str::<String>(literal) {
+                if !decoded.trim().is_empty() {
+                    return Some(PathBuf::from(decoded));
                 }
             }
+            return None;
         }
-        if in_user_profile && depth <= 1 {
-            in_user_profile = false;
-        }
+        i += 1;
     }
-
-    let Some(expected_count) = declared_active_mods else {
-        return false;
-    };
-    if seen_active_mod_indices.len() != expected_count {
-        return false;
-    }
-    let mut seen_flags = vec![false; expected_count];
-    for idx in seen_active_mod_indices {
-        if idx >= expected_count || seen_flags[idx] {
-            return false;
-        }
-        seen_flags[idx] = true;
-    }
-
-    opened_root && closed_root && depth == 0 && max_depth >= 2 && saw_user_profile
+    None
 }
 
 /// Automatically recovers a demonstrably interrupted Apply commit recorded in `journal_path`.
+/// - Validates the journal is a bounded regular file and its embedded `profileSiiPath` is a valid
+///   `profile.sii` matching `expected_target_sii` (when scoped) before opening or modifying anything.
 /// - If `profile.sii` already matches `target_sha256` or `original_sha256`, clears the journal
 ///   (propagating cleanup errors).
 /// - If `profile.sii` contains a DIFFERENT valid `profile.sii` (e.g., newer game progress saved
@@ -346,13 +448,24 @@ fn is_valid_profile_sii_bytes(bytes: &[u8]) -> bool {
 ///   snapshot first, verifies the recorded backup's SHA-256 against `original_sha256`, restores
 ///   the exact original bytes, verifies read-back SHA-256, and removes the journal.
 /// - If `profile.sii` is genuinely `NotFound`, recreates it with atomic no-replace `create_new(true)`.
-///   If another writer (game/Steam Cloud) recreates `profile.sii` concurrently (`AlreadyExists`),
-///   retains the journal and re-evaluates the newly created file instead of overwriting it.
-///   If writing the recreated file fails, both the file and journal are retained (never unlinked
-///   after dropping the handle) so no concurrent replacement can be deleted.
+#[cfg(all(test, windows))]
 fn recover_pending_apply_file(journal_path: &Path) -> Result<Option<String>, String> {
+    let data_dir = journal_path
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(Path::new("."));
+    recover_pending_apply_file_inner(data_dir, journal_path, None, None, false)
+}
+
+fn recover_pending_apply_file_for_target(
+    data_dir: &Path,
+    journal_path: &Path,
+    expected_target_sii: Option<&Path>,
+) -> Result<Option<String>, String> {
     recover_pending_apply_file_inner(
+        data_dir,
         journal_path,
+        expected_target_sii,
         None,
         #[cfg(test)]
         false,
@@ -360,19 +473,21 @@ fn recover_pending_apply_file(journal_path: &Path) -> Result<Option<String>, Str
 }
 
 fn recover_pending_apply_file_inner(
+    data_dir: &Path,
     journal_path: &Path,
+    expected_target_sii: Option<&Path>,
     before_missing_create_hook: Option<&dyn Fn(&Path)>,
     #[cfg(test)] fail_missing_write: bool,
 ) -> Result<Option<String>, String> {
-    if !journal_path.is_file() {
-        return Ok(None);
-    }
-    let raw_journal = fs::read_to_string(journal_path).map_err(|e| {
+    let Some(raw_journal) = read_regular_journal_bounded(journal_path).map_err(|e| {
         format!(
-            "CRITICAL: Unreadable pending Apply recovery journal at {}: {e}",
+            "CRITICAL: Unreadable or invalid pending Apply recovery journal at {}: {e}. Refusing to overwrite profile until inspected.",
             journal_path.display()
         )
-    })?;
+    })?
+    else {
+        return Ok(None);
+    };
     let journal: PendingApplyJournal = serde_json::from_str(&raw_journal).map_err(|e| {
         format!(
             "CRITICAL: Corrupt pending Apply recovery journal at {}: {e}. Refusing to overwrite profiles until inspected.",
@@ -380,6 +495,7 @@ fn recover_pending_apply_file_inner(
         )
     })?;
     let sii_path = Path::new(&journal.profile_sii_path);
+    validate_journal_destination(data_dir, journal_path, sii_path, expected_target_sii)?;
 
     match open_profile_exclusive_rw(sii_path) {
         Ok(mut locked) => {
@@ -540,7 +656,9 @@ fn recover_pending_apply_file_inner(
                     // File appeared concurrently (e.g., game or Steam Cloud saved it): retain
                     // journal and re-evaluate the existing file without overwriting it.
                     recover_pending_apply_file_inner(
+                        data_dir,
                         journal_path,
+                        expected_target_sii,
                         None,
                         #[cfg(test)]
                         false,
@@ -560,45 +678,365 @@ fn recover_pending_apply_file_inner(
     }
 }
 
-fn recover_all_pending_applies_checked(data_dir: &Path) -> Result<Vec<String>, String> {
-    let dir = pending_apply_dir(data_dir);
-    if !dir.is_dir() {
-        return Ok(Vec::new());
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
     }
-    let entries = fs::read_dir(&dir).map_err(|e| {
-        format!(
-            "CRITICAL: Cannot read pending Apply recovery directory {}: {e}",
-            dir.display()
-        )
-    })?;
-    let mut notes = Vec::new();
-    for entry in entries.flatten() {
+    #[cfg(windows)]
+    {
+        if let (DiskProbe::Present(ia), DiskProbe::Present(ib)) =
+            (probe_file_identity(a), probe_file_identity(b))
+        {
+            if ia.identity_certain
+                && ib.identity_certain
+                && ia.volume_or_dev != 0
+                && ia.file_id_or_ino != 0
+                && ia.volume_or_dev == ib.volume_or_dev
+                && ia.file_id_or_ino == ib.file_id_or_ino
+            {
+                return true;
+            }
+        }
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Resolves the expected `profile.sii` path for a profile ID even if `profile.sii` is currently
+/// missing on disk (e.g., after an interrupted Apply commit prior to target-journal recovery).
+fn expected_profile_sii_path_for_id(paths: &DiscoveredPaths, profile_id: &str) -> Option<PathBuf> {
+    let game_tag = paths.active_game.short_name().to_ascii_lowercase();
+    let rest = if let Some(r) = profile_id.strip_prefix(&format!("{game_tag}:")) {
+        r
+    } else if paths.active_game == GameId::Ets2
+        && (profile_id.starts_with("local:") || profile_id.starts_with("steam:"))
+    {
+        profile_id
+    } else {
+        return None;
+    };
+    let is_safe_segment = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.contains('/')
+            && !seg.contains('\\')
+            && !seg.contains('\0')
+    };
+    if let Some(hex_name) = rest.strip_prefix("local:") {
+        if !is_safe_segment(hex_name) {
+            return None;
+        }
+        return paths
+            .ets2_docs_dir
+            .as_ref()
+            .map(|docs| docs.join("profiles").join(hex_name).join("profile.sii"));
+    }
+    if let Some(steam_rest) = rest.strip_prefix("steam:") {
+        let (uid, hex_name) = steam_rest.split_once(':')?;
+        if !is_safe_segment(uid) || !is_safe_segment(hex_name) {
+            return None;
+        }
+        return paths.steam_userdata_dir.as_ref().map(|ud| {
+            ud.join(uid)
+                .join(paths.active_game.steam_app_id())
+                .join("remote")
+                .join("profiles")
+                .join(hex_name)
+                .join("profile.sii")
+        });
+    }
+    None
+}
+
+/// Recovers any pending Apply journal matching `target_sii_path` (failing closed if the target
+/// profile's own journal — canonical, case-variant hash alias, or alternate-filename journal
+/// identifying `target_sii_path` — is unreadable, non-regular, corrupt, mismatched, or unrecoverable)
+/// while reporting unrelated damaged/pending/non-regular journals in `pending_applies/` as
+/// non-blocking warnings without opening FIFOs or symlinks.
+fn recover_pending_apply_for_target(
+    data_dir: &Path,
+    target_sii_path: &Path,
+) -> Result<(Option<String>, Vec<String>), String> {
+    let target_journal = pending_apply_journal_path(data_dir, target_sii_path);
+    let target_journal_name = target_journal
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let mut target_note =
+        recover_pending_apply_file_for_target(data_dir, &target_journal, Some(target_sii_path))?;
+    let mut unrelated_warnings = Vec::new();
+
+    let dir = pending_apply_dir(data_dir);
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((target_note, unrelated_warnings));
+        }
+        Err(e) => {
+            return Err(format!(
+                "CRITICAL: Cannot read pending Apply recovery directory {}: {e}",
+                dir.display()
+            ));
+        }
+    };
+
+    let mut json_paths = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            format!(
+                "CRITICAL: Failed iterating pending Apply recovery directory {}: {e}",
+                dir.display()
+            )
+        })?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        if is_json_extension(&path) {
+            json_paths.push(path);
+        }
+    }
+    json_paths.sort();
+
+    for path in json_paths {
+        let is_exact_canonical = path == target_journal
+            || (target_journal.exists() && paths_refer_to_same_file(&path, &target_journal));
+        if is_exact_canonical {
             continue;
         }
-        if let Some(msg) = recover_pending_apply_file(&path)? {
-            notes.push(msg);
+        // Case-insensitive hash filename alias (e.g. `<HASH>.JSON` on Linux) belongs to this target
+        let is_target_hash_alias = path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+            !target_journal_name.is_empty() && n.eq_ignore_ascii_case(target_journal_name)
+        });
+        if is_target_hash_alias {
+            if let Some(msg) =
+                recover_pending_apply_file_for_target(data_dir, &path, Some(target_sii_path))?
+            {
+                target_note = Some(msg);
+            }
+            continue;
+        }
+
+        let raw_bytes = match read_regular_journal_bytes_bounded(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(err) => {
+                unrelated_warnings.push(format!(
+                    "Unrelated invalid or unreadable recovery journal at {} ({err}). Apply to this profile can proceed, but inspect or remove that file.",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+
+        let raw = match String::from_utf8(raw_bytes) {
+            Ok(text) => text,
+            Err(utf8_err) => {
+                let bytes = utf8_err.as_bytes();
+                let valid_prefix =
+                    std::str::from_utf8(&bytes[..utf8_err.utf8_error().valid_up_to()])
+                        .unwrap_or("");
+                let lossy = String::from_utf8_lossy(bytes);
+                let partial_target = extract_partial_journal_target_path(valid_prefix)
+                    .or_else(|| extract_partial_journal_target_path(&lossy));
+                if let Some(target) = partial_target {
+                    if paths_refer_to_same_file(&target, target_sii_path) {
+                        return Err(format!(
+                            "CRITICAL: Corrupt pending Apply recovery journal at {} (invalid UTF-8: {utf8_err}) targeting {}. Refusing to overwrite profile until inspected.",
+                            path.display(),
+                            target_sii_path.display()
+                        ));
+                    }
+                }
+                unrelated_warnings.push(format!(
+                    "Unrelated invalid or unreadable recovery journal at {} (invalid UTF-8: {utf8_err}). Apply to this profile can proceed, but inspect or remove that file.",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+
+        match serde_json::from_str::<PendingApplyJournal>(&raw) {
+            Ok(journal) => {
+                if paths_refer_to_same_file(Path::new(&journal.profile_sii_path), target_sii_path) {
+                    if let Some(msg) = recover_pending_apply_file_for_target(
+                        data_dir,
+                        &path,
+                        Some(target_sii_path),
+                    )? {
+                        target_note = Some(msg);
+                    }
+                } else {
+                    unrelated_warnings.push(format!(
+                        "Unrelated pending Apply recovery journal at {} (for {}). Inspect it or restart the app; Apply to this profile is unaffected.",
+                        path.display(),
+                        journal.profile_sii_path
+                    ));
+                }
+            }
+            Err(err) => {
+                if let Some(partial_target) = extract_partial_journal_target_path(&raw) {
+                    if paths_refer_to_same_file(&partial_target, target_sii_path) {
+                        return Err(format!(
+                            "CRITICAL: Corrupt pending Apply recovery journal at {} targeting {}: {err}. Refusing to overwrite profile until inspected.",
+                            path.display(),
+                            target_sii_path.display()
+                        ));
+                    }
+                }
+                unrelated_warnings.push(format!(
+                    "Unrelated damaged recovery journal at {} ({err}). Apply to this profile can proceed, but inspect or remove that file.",
+                    path.display()
+                ));
+            }
         }
     }
-    Ok(notes)
+
+    Ok((target_note, unrelated_warnings))
+}
+
+/// Non-destructively inspects `pending_applies/` using bounded regular-file checks so damaged,
+/// non-regular, or pending recovery journals remain visible in `scan_warnings` across engine
+/// refreshes without hanging on FIFOs/symlinks or mutating unrelated profiles.
+fn inspect_pending_apply_warnings(data_dir: &Path) -> Vec<String> {
+    let dir = pending_apply_dir(data_dir);
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            return vec![format!(
+                "Cannot read pending Apply recovery directory {}: {e}",
+                dir.display()
+            )];
+        }
+    };
+    let mut json_paths = Vec::new();
+    let mut warnings = Vec::new();
+    for entry_res in entries {
+        match entry_res {
+            Ok(entry) => {
+                let path = entry.path();
+                if is_json_extension(&path) {
+                    json_paths.push(path);
+                }
+            }
+            Err(e) => warnings.push(format!(
+                "Failed iterating pending Apply recovery directory {}: {e}",
+                dir.display()
+            )),
+        }
+    }
+    json_paths.sort();
+    for path in json_paths {
+        match read_regular_journal_bounded(&path) {
+            Ok(None) => {}
+            Ok(Some(raw)) => match serde_json::from_str::<PendingApplyJournal>(&raw) {
+                Ok(journal) => warnings.push(format!(
+                    "Pending Apply recovery journal at {} (for {}). Inspect before modifying that profile.",
+                    path.display(),
+                    journal.profile_sii_path
+                )),
+                Err(err) => warnings.push(format!(
+                    "Damaged pending Apply recovery journal at {} ({err}). Inspect or remove that file.",
+                    path.display()
+                )),
+            },
+            Err(err) => warnings.push(format!(
+                "Invalid or unreadable pending Apply recovery journal at {} ({err}). Inspect or remove that file.",
+                path.display()
+            )),
+        }
+    }
+    warnings
+}
+
+fn normalize_active_mod_for_sii(package_id: &str, display_name: &str) -> ProfileActiveMod {
+    let clean = |s: &str| {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+    };
+    ProfileActiveMod {
+        package_id: clean(package_id),
+        display_name: clean(display_name),
+    }
+}
+
+enum ApplyRewritePlan {
+    NoOp,
+    Write(String),
+}
+
+/// Single authoritative planner shared by `diff_profile` and `apply_profile_checked_inner` so
+/// preview `has_changes` and actual commit behavior can never disagree:
+/// - Validates `rewrite_profile_active_mods` succeeds (rejecting profiles missing `active_mods:`).
+/// - Separates semantic no-op detection (`audit_profile_active_mods_section`, which allows
+///   harmless trailing comments after the closing root brace) from strict torn-write crash
+///   recovery, while requiring exact parsed count == declared count and explicit `|` labels.
+/// - Prevents byte-identical plaintext rewrites.
+fn evaluate_apply_rewrite_plan(
+    raw_bytes: &[u8],
+    dec: &crate::ets2::sii_crypto::DecryptedSii,
+    desired_normalized: &[ProfileActiveMod],
+) -> Result<ApplyRewritePlan, String> {
+    let rewritten = rewrite_profile_active_mods(&dec.text, desired_normalized)?;
+    let audit = audit_profile_active_mods_section(&dec.text);
+    let semantic_match = audit.is_canonical
+        && audit.declared_count == Some(desired_normalized.len())
+        && audit.parsed_mods == desired_normalized
+        && audit.all_entries_have_pipe;
+    let byte_identical_canonical_plaintext =
+        audit.is_canonical && !dec.was_encrypted && rewritten.as_bytes() == raw_bytes;
+    if semantic_match || byte_identical_canonical_plaintext {
+        Ok(ApplyRewritePlan::NoOp)
+    } else {
+        Ok(ApplyRewritePlan::Write(rewritten))
+    }
 }
 
 fn recover_all_pending_applies(data_dir: &Path) -> Vec<String> {
     let dir = pending_apply_dir(data_dir);
-    if !dir.is_dir() {
-        return Vec::new();
-    }
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            return vec![format!(
+                "Cannot read pending Apply recovery directory {}: {e}",
+                dir.display()
+            )];
+        }
     };
     let mut notes = Vec::new();
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                notes.push(format!(
+                    "Failed iterating pending Apply recovery directory {}: {e}",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        if !is_json_extension(&path) {
             continue;
         }
-        match recover_pending_apply_file(&path) {
+        match recover_pending_apply_file_for_target(data_dir, &path, None) {
             Ok(Some(msg)) => notes.push(msg),
             Ok(None) => {}
             Err(err) => notes.push(err),
@@ -748,8 +1186,9 @@ impl Engine {
                     .or_insert_with(|| meta.title.clone());
             }
         }
-        let (mut mods, internal_paths_by_pkg, scan_warnings) =
+        let (mut mods, internal_paths_by_pkg, mut scan_warnings) =
             scan_all_mods(&self.paths, &known_titles, &mut self.scan_cache);
+        scan_warnings.extend(inspect_pending_apply_warnings(&self.store.data_dir));
         let verified_identities = hydrate_cached_fingerprints(
             &self.store.data_dir,
             &mut mods,
@@ -1025,6 +1464,47 @@ impl Engine {
         matches!(check_mod_availability_on_disk(m), DiskProbe::Present(_))
     }
 
+    fn resolve_profile_with_target_recovery(
+        &self,
+        profile_id: &str,
+    ) -> Result<(ProfileInfo, Vec<String>), String> {
+        if let Some(profile) = self
+            .profiles()
+            .into_iter()
+            .find(|p| profile_id_matches(&p.id, profile_id, self.paths.active_game))
+        {
+            let (recovered_note, unrelated_warnings) = recover_pending_apply_for_target(
+                &self.store.data_dir,
+                Path::new(&profile.profile_sii_path),
+            )?;
+            let refreshed_profile = if recovered_note.is_some() {
+                self.profiles()
+                    .into_iter()
+                    .find(|p| profile_id_matches(&p.id, profile_id, self.paths.active_game))
+                    .unwrap_or(profile)
+            } else {
+                profile
+            };
+            return Ok((refreshed_profile, unrelated_warnings));
+        }
+
+        if let Some(expected_sii) = expected_profile_sii_path_for_id(&self.paths, profile_id) {
+            let (recovered_note, unrelated_warnings) =
+                recover_pending_apply_for_target(&self.store.data_dir, &expected_sii)?;
+            if recovered_note.is_some() {
+                if let Some(profile) = self
+                    .profiles()
+                    .into_iter()
+                    .find(|p| profile_id_matches(&p.id, profile_id, self.paths.active_game))
+                {
+                    return Ok((profile, unrelated_warnings));
+                }
+            }
+        }
+
+        Err("Profile not found.".to_string())
+    }
+
     pub fn diff_profile(
         &self,
         profile_id: &str,
@@ -1038,14 +1518,9 @@ impl Engine {
             ));
         }
 
-        // Recover any interrupted Apply commits BEFORE discovering or reading profiles.
-        let _ = recover_all_pending_applies_checked(&self.store.data_dir)?;
-
-        let profile = self
-            .profiles()
-            .into_iter()
-            .find(|p| profile_id_matches(&p.id, profile_id, self.paths.active_game))
-            .ok_or_else(|| "Profile not found.".to_string())?;
+        // Recover any pending Apply journal matching the target profile only; unrelated damaged
+        // journals stay visible in `recovery_warnings` without blocking Apply to this profile.
+        let (profile, recovery_warnings) = self.resolve_profile_with_target_recovery(profile_id)?;
 
         let sii_path = Path::new(&profile.profile_sii_path);
 
@@ -1069,10 +1544,7 @@ impl Engine {
             .items
             .iter()
             .filter(|i| i.enabled)
-            .map(|i| ProfileActiveMod {
-                package_id: i.package_id.clone(),
-                display_name: i.display_name.clone(),
-            })
+            .map(|i| normalize_active_mod_for_sii(&i.package_id, &i.display_name))
             .collect();
 
         let missing_enabled: Vec<ProfileActiveMod> = desired
@@ -1081,36 +1553,90 @@ impl Engine {
             .cloned()
             .collect();
 
-        let current_set: HashSet<&str> = current_active_mods
+        // Multiset-aware diff so surplus duplicate entries already on disk (e.g. two `a|A` rows
+        // reduced to one `a|A`) are explicitly surfaced under `removed` instead of being hidden.
+        let mut current_counts: HashMap<&str, usize> = HashMap::new();
+        for m in &current_active_mods {
+            *current_counts.entry(m.package_id.as_str()).or_insert(0) += 1;
+        }
+        let mut desired_counts: HashMap<&str, usize> = HashMap::new();
+        for m in &desired {
+            *desired_counts.entry(m.package_id.as_str()).or_insert(0) += 1;
+        }
+
+        let mut rem_cur_for_add = current_counts.clone();
+        let mut added = Vec::new();
+        for m in &desired {
+            if let Some(cnt) = rem_cur_for_add
+                .get_mut(m.package_id.as_str())
+                .filter(|c| **c > 0)
+            {
+                *cnt -= 1;
+            } else {
+                added.push(m.clone());
+            }
+        }
+
+        let mut rem_des_for_rem = desired_counts.clone();
+        let mut removed = Vec::new();
+        for m in &current_active_mods {
+            if let Some(cnt) = rem_des_for_rem
+                .get_mut(m.package_id.as_str())
+                .filter(|c| **c > 0)
+            {
+                *cnt -= 1;
+            } else {
+                removed.push(m.clone());
+            }
+        }
+
+        let mut current_label_by_pkg: HashMap<&str, &str> = HashMap::new();
+        for m in &current_active_mods {
+            current_label_by_pkg
+                .entry(m.package_id.as_str())
+                .or_insert(m.display_name.as_str());
+        }
+        let mut seen_label_change_pkgs: HashSet<&str> = HashSet::new();
+        let mut label_changes = Vec::new();
+        for d in &desired {
+            if let Some(&cur_label) = current_label_by_pkg.get(d.package_id.as_str()) {
+                if cur_label != d.display_name && seen_label_change_pkgs.insert(&d.package_id) {
+                    label_changes.push(ProfileLabelChange {
+                        package_id: d.package_id.clone(),
+                        from_display_name: cur_label.to_string(),
+                        to_display_name: d.display_name.clone(),
+                    });
+                }
+            }
+        }
+
+        // Order-preserving multiset matching (Hunt-Szymanski LCS via LIS):
+        // Shared multiset cardinality is sum_p min(count_cur(p), count_des(p)); the longest common
+        // subsequence between filtered current and desired sequences yields exact unchanged count
+        // even when surplus duplicates exist (e.g. [A, B, A] -> [B, A] reports 1 removal, 0 reorders).
+        let shared_len: usize = desired_counts
+            .iter()
+            .map(|(pkg, &des_c)| {
+                let cur_c = current_counts.get(pkg).copied().unwrap_or(0);
+                cur_c.min(des_c)
+            })
+            .sum();
+        let cur_filtered: Vec<&str> = current_active_mods
             .iter()
             .map(|m| m.package_id.as_str())
+            .filter(|id| desired_counts.contains_key(id))
             .collect();
-        let desired_set: HashSet<&str> = desired.iter().map(|m| m.package_id.as_str()).collect();
-
-        let added = desired
-            .iter()
-            .filter(|m| !current_set.contains(m.package_id.as_str()))
-            .cloned()
-            .collect();
-        let removed = current_active_mods
-            .iter()
-            .filter(|m| !desired_set.contains(m.package_id.as_str()))
-            .cloned()
-            .collect();
-
-        let shared_before: Vec<&str> = current_active_mods
+        let des_filtered: Vec<&str> = desired
             .iter()
             .map(|m| m.package_id.as_str())
-            .filter(|id| desired_set.contains(id))
+            .filter(|id| current_counts.contains_key(id))
             .collect();
-        let shared_after: Vec<&str> = desired
-            .iter()
-            .map(|m| m.package_id.as_str())
-            .filter(|id| current_set.contains(id))
-            .collect();
-
-        let reordered_count = compute_lis_reordered_count(&shared_before, &shared_after);
-        let unchanged_count = shared_before.len().saturating_sub(reordered_count);
+        let unchanged_count = compute_lcs_len(&cur_filtered, &des_filtered).min(shared_len);
+        let reordered_count = shared_len.saturating_sub(unchanged_count);
+        let has_changes = matches!(
+            evaluate_apply_rewrite_plan(&raw_sii, &dec, &desired)?,
+            ApplyRewritePlan::Write(_)
+        );
 
         Ok(ApplyDiffResult {
             profile_id: profile.id,
@@ -1126,6 +1652,9 @@ impl Engine {
             missing_enabled,
             duplicate_enabled,
             identity_conflicts,
+            label_changes,
+            has_changes,
+            recovery_warnings,
             profile_sha256,
         })
     }
@@ -1176,15 +1705,11 @@ impl Engine {
             )));
         }
 
-        // Recover any interrupted Apply commits BEFORE discovering or opening profiles.
-        let _ = recover_all_pending_applies_checked(&self.store.data_dir)
+        // Recover only the journal matching the target profile so unrelated damaged journals
+        // do not block Apply to this healthy profile.
+        let (profile, _) = self
+            .resolve_profile_with_target_recovery(profile_id)
             .map_err(ApplyProfileError::Failed)?;
-
-        let profile = self
-            .profiles()
-            .into_iter()
-            .find(|p| profile_id_matches(&p.id, profile_id, self.paths.active_game))
-            .ok_or_else(|| ApplyProfileError::Failed("Profile not found.".to_string()))?;
 
         if !force && is_ets2_running(self.paths.active_game) {
             return Err(ApplyProfileError::Failed(format!(
@@ -1222,17 +1747,12 @@ impl Engine {
 
         let sii_path = Path::new(&profile.profile_sii_path);
         let journal_path = pending_apply_journal_path(&self.store.data_dir, sii_path);
-        // Complete any pending crash recovery on this profile before opening/applying.
-        let _ = recover_pending_apply_file(&journal_path).map_err(ApplyProfileError::Failed)?;
 
         let enabled_mods: Vec<ProfileActiveMod> = pack
             .items
             .iter()
             .filter(|i| i.enabled)
-            .map(|i| ProfileActiveMod {
-                package_id: i.package_id.clone(),
-                display_name: i.display_name.clone(),
-            })
+            .map(|i| normalize_active_mod_for_sii(&i.package_id, &i.display_name))
             .collect();
 
         // On Windows, hold an exclusive write/delete handle (FILE_SHARE_READ only) continuously
@@ -1241,7 +1761,7 @@ impl Engine {
         // pointing at the verified backup so an interrupted process or power loss automatically
         // recovers profile.sii on the next open/diff/apply.
         #[cfg(windows)]
-        let (backup, active_count) = {
+        let (applied, backup, active_count) = {
             let mut locked_file = open_profile_exclusive_rw(sii_path).map_err(|e| {
                 ApplyProfileError::Failed(format!(
                     "Failed to open profile.sii exclusively for apply (it may be open in another program or read-only): {e}"
@@ -1261,144 +1781,158 @@ impl Engine {
             }
             let dec = decrypt_sii_bytes(&raw).map_err(ApplyProfileError::Failed)?;
             // ETS2/ATS natively loads plaintext SiiNunit profile.sii files.
-            let rewritten = rewrite_profile_active_mods(&dec.text, &enabled_mods)
+            let plan = evaluate_apply_rewrite_plan(&raw, &dec, &enabled_mods)
                 .map_err(ApplyProfileError::Failed)?;
-            let target_sha256 = sha256_hex(rewritten.as_bytes());
-            let backup = self
-                .store
-                .create_backup_from_bytes(
-                    self.paths.active_game,
-                    &profile.id,
-                    &profile.profile_name,
-                    sii_path,
-                    &raw,
-                )
-                .map_err(ApplyProfileError::Failed)?;
+            match plan {
+                ApplyRewritePlan::NoOp => (false, None, enabled_mods.len()),
+                ApplyRewritePlan::Write(rewritten) => {
+                    let target_sha256 = sha256_hex(rewritten.as_bytes());
+                    let backup = self
+                        .store
+                        .create_backup_from_bytes(
+                            self.paths.active_game,
+                            &profile.id,
+                            &profile.profile_name,
+                            sii_path,
+                            &raw,
+                        )
+                        .map_err(ApplyProfileError::Failed)?;
 
-            // Persist durable recovery journal BEFORE touching live profile.sii
-            let j_dir = pending_apply_dir(&self.store.data_dir);
-            fs::create_dir_all(&j_dir).map_err(|e| {
-                ApplyProfileError::Failed(format!("Failed creating Apply recovery directory: {e}"))
-            })?;
-            let journal = PendingApplyJournal {
-                profile_sii_path: sii_path.to_string_lossy().to_string(),
-                backup_id: backup.id.clone(),
-                backup_file_path: backup.file_path.clone(),
-                original_sha256: original_sha256.clone(),
-                target_sha256,
-            };
-            let journal_bytes = serde_json::to_vec_pretty(&journal)
-                .map_err(|e| ApplyProfileError::Failed(e.to_string()))?;
-            write_bytes_atomic(&journal_path, &journal_bytes).map_err(|e| {
-                ApplyProfileError::Failed(format!("Failed writing Apply recovery journal: {e}"))
-            })?;
+                    // Persist durable recovery journal BEFORE touching live profile.sii
+                    let j_dir = pending_apply_dir(&self.store.data_dir);
+                    fs::create_dir_all(&j_dir).map_err(|e| {
+                        ApplyProfileError::Failed(format!(
+                            "Failed creating Apply recovery directory: {e}"
+                        ))
+                    })?;
+                    let journal = PendingApplyJournal {
+                        profile_sii_path: sii_path.to_string_lossy().to_string(),
+                        backup_id: backup.id.clone(),
+                        backup_file_path: backup.file_path.clone(),
+                        original_sha256: original_sha256.clone(),
+                        target_sha256,
+                    };
+                    let journal_bytes = serde_json::to_vec_pretty(&journal)
+                        .map_err(|e| ApplyProfileError::Failed(e.to_string()))?;
+                    write_bytes_atomic(&journal_path, &journal_bytes).map_err(|e| {
+                        ApplyProfileError::Failed(format!(
+                            "Failed writing Apply recovery journal: {e}"
+                        ))
+                    })?;
 
-            if let Some(hook) = after_backup_hook {
-                hook(sii_path);
-            }
+                    if let Some(hook) = after_backup_hook {
+                        hook(sii_path);
+                    }
 
-            #[cfg(test)]
-            if matches!(
-                fault_injection,
-                Some(ApplyFaultInjection::SimulateCrashAfterPartialWrite)
-            ) {
-                let partial_len = rewritten.len().min(24);
-                let _ = locked_file.seek(SeekFrom::Start(0));
-                let _ = locked_file.write_all(&rewritten.as_bytes()[..partial_len]);
-                let _ = locked_file.sync_all();
-                return Err(ApplyProfileError::Failed(
-                    "Simulated abrupt crash after partial profile.sii write".into(),
-                ));
-            }
-
-            let commit_res: Result<(), std::io::Error> = {
-                #[cfg(test)]
-                let injected_fail = matches!(
-                    fault_injection,
-                    Some(ApplyFaultInjection::CommitWriteError { .. })
-                );
-                #[cfg(not(test))]
-                let injected_fail = false;
-
-                if injected_fail {
-                    let partial_len = rewritten.len().min(24);
-                    let _ = locked_file.seek(SeekFrom::Start(0));
-                    let _ = locked_file.write_all(&rewritten.as_bytes()[..partial_len]);
-                    Err(std::io::Error::other("simulated disk write failure"))
-                } else {
-                    write_and_sync_in_place(&mut locked_file, rewritten.as_bytes())
-                }
-            };
-
-            if let Err(commit_err) = commit_res {
-                let rollback_res: Result<(), String> = {
                     #[cfg(test)]
-                    let injected_rb_fail = matches!(
+                    if matches!(
                         fault_injection,
-                        Some(ApplyFaultInjection::CommitWriteError {
-                            fail_rollback: true
-                        })
-                    );
-                    #[cfg(not(test))]
-                    let injected_rb_fail = false;
-
-                    if injected_rb_fail {
-                        Err("simulated rollback I/O failure".into())
-                    } else {
-                        write_and_sync_in_place(&mut locked_file, &raw)
-                            .map_err(|e| e.to_string())
-                            .and_then(|()| {
-                                let verified = read_all_from_start(&mut locked_file)
-                                    .map_err(|e| format!("read-back verification failed: {e}"))?;
-                                if sha256_hex(&verified).eq_ignore_ascii_case(&original_sha256) {
-                                    Ok(())
-                                } else {
-                                    Err("read-back SHA-256 mismatch after rollback".into())
-                                }
-                            })
+                        Some(ApplyFaultInjection::SimulateCrashAfterPartialWrite)
+                    ) {
+                        let partial_len = rewritten.len().min(24);
+                        let _ = locked_file.seek(SeekFrom::Start(0));
+                        let _ = locked_file.write_all(&rewritten.as_bytes()[..partial_len]);
+                        let _ = locked_file.sync_all();
+                        return Err(ApplyProfileError::Failed(
+                            "Simulated abrupt crash after partial profile.sii write".into(),
+                        ));
                     }
-                };
 
-                return match rollback_res {
-                    Ok(()) => match remove_journal_checked(&journal_path) {
-                        Ok(()) => Err(ApplyProfileError::Failed(format!(
-                            "Failed writing profile.sii ({commit_err}). Original profile bytes were verified restored; backup {} is also saved at {}.",
-                            backup.id, backup.file_path
-                        ))),
-                        Err(rm_err) => Err(ApplyProfileError::Failed(format!(
-                            "Failed writing profile.sii ({commit_err}). Original profile bytes were verified restored (backup {} saved at {}), but {rm_err}.",
-                            backup.id, backup.file_path
-                        ))),
-                    },
-                    Err(rb_err) => {
-                        // Keep journal_path on disk so automatic recovery runs on next access.
-                        Err(ApplyProfileError::Failed(format!(
-                            "CRITICAL: Failed writing profile.sii ({commit_err}) AND rollback failed ({rb_err}). Recovery is required — pending journal preserved at {}; original backup {} is saved at {}.",
-                            journal_path.display(),
-                            backup.id,
-                            backup.file_path
-                        )))
+                    let commit_res: Result<(), std::io::Error> = {
+                        #[cfg(test)]
+                        let injected_fail = matches!(
+                            fault_injection,
+                            Some(ApplyFaultInjection::CommitWriteError { .. })
+                        );
+                        #[cfg(not(test))]
+                        let injected_fail = false;
+
+                        if injected_fail {
+                            let partial_len = rewritten.len().min(24);
+                            let _ = locked_file.seek(SeekFrom::Start(0));
+                            let _ = locked_file.write_all(&rewritten.as_bytes()[..partial_len]);
+                            Err(std::io::Error::other("simulated disk write failure"))
+                        } else {
+                            write_and_sync_in_place(&mut locked_file, rewritten.as_bytes())
+                        }
+                    };
+
+                    if let Err(commit_err) = commit_res {
+                        let rollback_res: Result<(), String> = {
+                            #[cfg(test)]
+                            let injected_rb_fail = matches!(
+                                fault_injection,
+                                Some(ApplyFaultInjection::CommitWriteError {
+                                    fail_rollback: true
+                                })
+                            );
+                            #[cfg(not(test))]
+                            let injected_rb_fail = false;
+
+                            if injected_rb_fail {
+                                Err("simulated rollback I/O failure".into())
+                            } else {
+                                write_and_sync_in_place(&mut locked_file, &raw)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|()| {
+                                        let verified = read_all_from_start(&mut locked_file)
+                                            .map_err(|e| {
+                                                format!("read-back verification failed: {e}")
+                                            })?;
+                                        if sha256_hex(&verified)
+                                            .eq_ignore_ascii_case(&original_sha256)
+                                        {
+                                            Ok(())
+                                        } else {
+                                            Err("read-back SHA-256 mismatch after rollback".into())
+                                        }
+                                    })
+                            }
+                        };
+
+                        return match rollback_res {
+                        Ok(()) => match remove_journal_checked(&journal_path) {
+                            Ok(()) => Err(ApplyProfileError::Failed(format!(
+                                "Failed writing profile.sii ({commit_err}). Original profile bytes were verified restored; backup {} is also saved at {}.",
+                                backup.id, backup.file_path
+                            ))),
+                            Err(rm_err) => Err(ApplyProfileError::Failed(format!(
+                                "Failed writing profile.sii ({commit_err}). Original profile bytes were verified restored (backup {} saved at {}), but {rm_err}.",
+                                backup.id, backup.file_path
+                            ))),
+                        },
+                        Err(rb_err) => {
+                            // Keep journal_path on disk so automatic recovery runs on next access.
+                            Err(ApplyProfileError::Failed(format!(
+                                "CRITICAL: Failed writing profile.sii ({commit_err}) AND rollback failed ({rb_err}). Recovery is required — pending journal preserved at {}; original backup {} is saved at {}.",
+                                journal_path.display(),
+                                backup.id,
+                                backup.file_path
+                            )))
+                        }
+                    };
                     }
-                };
+
+                    remove_journal_checked(&journal_path).map_err(|rm_err| {
+                    ApplyProfileError::Failed(format!(
+                        "Applied {} active mods to profile.sii (backup {} saved), but {rm_err}. Clear that file before the next Apply.",
+                        enabled_mods.len(),
+                        backup.id
+                    ))
+                })?;
+                    (true, Some(backup), enabled_mods.len())
+                }
             }
-
-            remove_journal_checked(&journal_path).map_err(|rm_err| {
-                ApplyProfileError::Failed(format!(
-                    "Applied {} active mods to profile.sii (backup {} saved), but {rm_err}. Clear that file before the next Apply.",
-                    enabled_mods.len(),
-                    backup.id
-                ))
-            })?;
-            (backup, enabled_mods.len())
         };
 
         // Non-Windows fallback: atomic temp-file rename provides crash consistency; immediate
         // pre-rename SHA-256 revalidation provides best-effort concurrent-write narrowing
         // (mandatory write-exclusive OS file locks are Windows-only in std).
         #[cfg(not(windows))]
-        let (backup, active_count) = {
+        let (applied, backup, active_count) = {
             #[cfg(test)]
             let _ = fault_injection;
+            let _ = journal_path;
             let raw = fs::read(sii_path).map_err(|e| ApplyProfileError::Failed(e.to_string()))?;
             let actual = sha256_hex(&raw);
             if let Some(expected) = expected_profile_sha256 {
@@ -1410,55 +1944,60 @@ impl Engine {
                 }
             }
             let dec = decrypt_sii_bytes(&raw).map_err(ApplyProfileError::Failed)?;
-            let rewritten = rewrite_profile_active_mods(&dec.text, &enabled_mods)
+            let plan = evaluate_apply_rewrite_plan(&raw, &dec, &enabled_mods)
                 .map_err(ApplyProfileError::Failed)?;
-            let backup = self
-                .store
-                .create_backup_from_bytes(
-                    self.paths.active_game,
-                    &profile.id,
-                    &profile.profile_name,
-                    sii_path,
-                    &raw,
-                )
-                .map_err(ApplyProfileError::Failed)?;
-            if let Some(hook) = after_backup_hook {
-                hook(sii_path);
+            match plan {
+                ApplyRewritePlan::NoOp => (false, None, enabled_mods.len()),
+                ApplyRewritePlan::Write(rewritten) => {
+                    let backup = self
+                        .store
+                        .create_backup_from_bytes(
+                            self.paths.active_game,
+                            &profile.id,
+                            &profile.profile_name,
+                            sii_path,
+                            &raw,
+                        )
+                        .map_err(ApplyProfileError::Failed)?;
+                    if let Some(hook) = after_backup_hook {
+                        hook(sii_path);
+                    }
+                    let tmp = sii_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+                    {
+                        let mut f = File::create(&tmp)
+                            .map_err(|e| ApplyProfileError::Failed(e.to_string()))?;
+                        f.write_all(rewritten.as_bytes()).map_err(|e| {
+                            let _ = fs::remove_file(&tmp);
+                            ApplyProfileError::Failed(e.to_string())
+                        })?;
+                        f.sync_all().map_err(|e| {
+                            let _ = fs::remove_file(&tmp);
+                            ApplyProfileError::Failed(e.to_string())
+                        })?;
+                    }
+                    let recheck = fs::read(sii_path).map_err(|e| {
+                        let _ = fs::remove_file(&tmp);
+                        ApplyProfileError::Failed(e.to_string())
+                    })?;
+                    let recheck_sha = sha256_hex(&recheck);
+                    if recheck_sha != actual {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(ApplyProfileError::StalePreview {
+                            expected_sha256: actual,
+                            actual_sha256: recheck_sha,
+                        });
+                    }
+                    fs::rename(&tmp, sii_path).map_err(|e| {
+                        let _ = fs::remove_file(&tmp);
+                        ApplyProfileError::Failed(e.to_string())
+                    })?;
+                    (true, Some(backup), enabled_mods.len())
+                }
             }
-            let tmp = sii_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-            {
-                let mut f =
-                    File::create(&tmp).map_err(|e| ApplyProfileError::Failed(e.to_string()))?;
-                f.write_all(rewritten.as_bytes()).map_err(|e| {
-                    let _ = fs::remove_file(&tmp);
-                    ApplyProfileError::Failed(e.to_string())
-                })?;
-                f.sync_all().map_err(|e| {
-                    let _ = fs::remove_file(&tmp);
-                    ApplyProfileError::Failed(e.to_string())
-                })?;
-            }
-            let recheck = fs::read(sii_path).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                ApplyProfileError::Failed(e.to_string())
-            })?;
-            let recheck_sha = sha256_hex(&recheck);
-            if recheck_sha != actual {
-                let _ = fs::remove_file(&tmp);
-                return Err(ApplyProfileError::StalePreview {
-                    expected_sha256: actual,
-                    actual_sha256: recheck_sha,
-                });
-            }
-            fs::rename(&tmp, sii_path).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                ApplyProfileError::Failed(e.to_string())
-            })?;
-            (backup, enabled_mods.len())
         };
 
         Ok(ApplyProfileResult {
-            applied: true,
+            applied,
             backup,
             active_count,
         })
@@ -1938,35 +2477,44 @@ impl Engine {
     }
 }
 
+/// Computes Longest Common Subsequence length between `before` and `after` in O(K log N)
+/// using Hunt-Szymanski (descending target-index LIS), handling duplicates without inflating
+/// reorder counts (e.g. `[A, B, A]` vs `[B, A]` has LCS length 2 -> 0 reorders).
+fn compute_lcs_len(before: &[&str], after: &[&str]) -> usize {
+    if before.is_empty() || after.is_empty() {
+        return 0;
+    }
+    let mut positions_after: HashMap<&str, Vec<usize>> = HashMap::with_capacity(after.len());
+    for (idx, &id) in after.iter().enumerate() {
+        positions_after.entry(id).or_default().push(idx);
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    for &id in before {
+        if let Some(indices) = positions_after.get(id) {
+            for &pos in indices.iter().rev() {
+                match tails.binary_search(&pos) {
+                    Ok(_) => {}
+                    Err(ins) => {
+                        if ins == tails.len() {
+                            tails.push(pos);
+                        } else {
+                            tails[ins] = pos;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tails.len()
+}
+
 /// Computes how many items must move to transform `before` order into `after` order
 /// using Longest Increasing Subsequence (LIS).
 pub fn compute_lis_reordered_count(before: &[&str], after: &[&str]) -> usize {
     if before.len() <= 1 || before.len() != after.len() {
         return 0;
     }
-    let pos_after: HashMap<&str, usize> =
-        after.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-    let seq: Vec<usize> = before
-        .iter()
-        .filter_map(|id| pos_after.get(id).copied())
-        .collect();
-    if seq.is_empty() {
-        return 0;
-    }
-    let mut tails: Vec<usize> = Vec::new();
-    for x in seq {
-        match tails.binary_search(&x) {
-            Ok(_) => {}
-            Err(idx) => {
-                if idx == tails.len() {
-                    tails.push(x);
-                } else {
-                    tails[idx] = x;
-                }
-            }
-        }
-    }
-    before.len().saturating_sub(tails.len())
+    before.len().saturating_sub(compute_lcs_len(before, after))
 }
 
 #[derive(Debug, Clone)]
@@ -3605,7 +4153,7 @@ mod tests {
             .unwrap();
         assert!(res.applied);
         assert_eq!(
-            fs::read_to_string(&res.backup.file_path).unwrap(),
+            fs::read_to_string(&res.backup.as_ref().unwrap().file_path).unwrap(),
             modified_sii
         );
 
@@ -3944,10 +4492,14 @@ mod tests {
                 .unwrap();
             let committed_sha = sha256_hex(&fs::read(&sii_path).unwrap());
             // Re-plant the outstanding journal as if cleanup failed right after sync_all()
+            let applied_backup = applied_res
+                .backup
+                .as_ref()
+                .expect("backup created on apply");
             let stale_journal = PendingApplyJournal {
                 profile_sii_path: sii_path.to_string_lossy().to_string(),
-                backup_id: applied_res.backup.id.clone(),
-                backup_file_path: applied_res.backup.file_path.clone(),
+                backup_id: applied_backup.id.clone(),
+                backup_file_path: applied_backup.file_path.clone(),
                 original_sha256: diff_pre.profile_sha256.clone(),
                 target_sha256: committed_sha,
             };
@@ -4023,8 +4575,14 @@ mod tests {
             let recreate_hook = |p: &Path| {
                 fs::write(p, &concurrent_recreated).unwrap();
             };
-            let race_err =
-                recover_pending_apply_file_inner(&j_path, Some(&recreate_hook), false).unwrap_err();
+            let race_err = recover_pending_apply_file_inner(
+                &engine.store.data_dir,
+                &j_path,
+                Some(&sii_path),
+                Some(&recreate_hook),
+                false,
+            )
+            .unwrap_err();
             assert!(
                 race_err.contains("Automatic rollback was refused"),
                 "Concurrent recreation of valid save during missing-file recovery must refuse rollback, got: {race_err}"
@@ -4044,7 +4602,14 @@ mod tests {
             // If another writer then replaces profile.sii with a valid newer save, subsequent
             // recovery must still preserve that newer save byte-for-byte.
             fs::remove_file(&sii_path).unwrap();
-            let write_fail_err = recover_pending_apply_file_inner(&j_path, None, true).unwrap_err();
+            let write_fail_err = recover_pending_apply_file_inner(
+                &engine.store.data_dir,
+                &j_path,
+                Some(&sii_path),
+                None,
+                true,
+            )
+            .unwrap_err();
             assert!(write_fail_err.contains("Pending journal retained"));
             assert!(
                 sii_path.is_file(),
@@ -4101,6 +4666,633 @@ mod tests {
                 torn_count_mismatch,
                 "Damaged count-mismatch plaintext bytes must be preserved before restoration"
             );
+        }
+    }
+
+    fn make_zip_with_manifest(path: &Path, display_name: &str) {
+        let f = fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file(
+            "manifest.sii",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        zw.write_all(
+            format!(
+                "SiiNunit\n{{\nmod_package : .pkg {{\n display_name: \"{display_name}\"\n}}\n}}\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn unrelated_damaged_journal_warns_without_blocking_while_target_journal_still_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let prof_dir = docs.join("profiles").join("4d61696e");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&prof_dir).unwrap();
+        make_zip_with_manifest(&mod_dir.join("base_mod.scs"), "Base Mod");
+
+        let sii_path = prof_dir.join("profile.sii");
+        let orig_sii = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Main\"\n active_mods: 0\n}\n}\n";
+        fs::write(&sii_path, orig_sii).unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let paths = DiscoveredPaths {
+            active_game: GameId::Ets2,
+            ets2_docs_dir: Some(docs),
+            local_mod_dir: Some(mod_dir),
+            steam_workshop_dir: None,
+            steam_userdata_dir: None,
+            ets2_version: Some("1.62.4.2".into()),
+        };
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        let pack = Modpack {
+            id: "p_unrel".into(),
+            game: GameId::Ets2,
+            name: "ETS2 Pack".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "base_mod".into(),
+                display_name: "Base Mod".into(),
+                enabled: true,
+                source: Some(crate::types::ModSource::Local),
+                workshop_id: None,
+                version: None,
+                note: None,
+            }],
+        };
+
+        // 1. Malformed unrelated journal `pending_applies/other.json` MUST NOT block diff or Apply,
+        //    yet MUST stay visible via `recovery_warnings`.
+        let j_dir = pending_apply_dir(&engine.store.data_dir);
+        fs::create_dir_all(&j_dir).unwrap();
+        let other_journal = j_dir.join("other.json");
+        fs::write(&other_journal, "{").unwrap();
+
+        let diff = engine.diff_profile("ets2:local:4d61696e", &pack).unwrap();
+        assert_eq!(diff.added.len(), 1);
+        assert!(diff.has_changes);
+        assert!(
+            diff.recovery_warnings
+                .iter()
+                .any(|w| w.contains("other.json")),
+            "Unrelated damaged journal must remain visible in recovery_warnings: {:?}",
+            diff.recovery_warnings
+        );
+
+        let res = engine
+            .apply_profile_checked(
+                "ets2:local:4d61696e",
+                &pack,
+                true,
+                Some(&diff.profile_sha256),
+            )
+            .expect("Unrelated damaged journal must not block Apply to a healthy target profile");
+        assert!(res.applied);
+        assert!(res.backup.is_some());
+        assert!(
+            other_journal.is_file(),
+            "Unrelated damaged journal must remain intact for user inspection"
+        );
+
+        // 2. Missing target profile.sii with a valid target journal STILL recovers even while
+        //    `other.json` is corrupt!
+        let bak_path = res.backup.as_ref().unwrap().file_path.clone();
+        let bak_id = res.backup.as_ref().unwrap().id.clone();
+        let target_journal = pending_apply_journal_path(&engine.store.data_dir, &sii_path);
+        fs::remove_file(&sii_path).unwrap();
+        let valid_target_j = PendingApplyJournal {
+            profile_sii_path: sii_path.to_string_lossy().to_string(),
+            backup_id: bak_id,
+            backup_file_path: bak_path,
+            original_sha256: sha256_hex(orig_sii.as_bytes()),
+            target_sha256: sha256_hex(b"target"),
+        };
+        write_bytes_atomic(
+            &target_journal,
+            &serde_json::to_vec_pretty(&valid_target_j).unwrap(),
+        )
+        .unwrap();
+        let recovered_diff = engine.diff_profile("ets2:local:4d61696e", &pack).unwrap();
+        assert_eq!(fs::read_to_string(&sii_path).unwrap(), orig_sii);
+        assert!(!target_journal.is_file());
+        assert!(recovered_diff
+            .recovery_warnings
+            .iter()
+            .any(|w| w.contains("other.json")));
+
+        // 3. A damaged journal belonging to the TARGET profile itself MUST still block diff & Apply!
+        fs::write(&target_journal, "{").unwrap();
+        let err_diff = engine
+            .diff_profile("ets2:local:4d61696e", &pack)
+            .unwrap_err();
+        assert!(
+            err_diff.contains("Corrupt pending Apply recovery journal"),
+            "Target profile's own corrupt journal must block diff_profile, got: {err_diff}"
+        );
+        let err_apply = engine
+            .apply_profile_checked(
+                "ets2:local:4d61696e",
+                &pack,
+                true,
+                Some(&recovered_diff.profile_sha256),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_apply,
+            ApplyProfileError::Failed(ref m) if m.contains("Corrupt pending Apply recovery journal")
+        ));
+    }
+
+    #[test]
+    fn diff_discloses_label_changes_and_zero_change_apply_skips_write_and_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ats_docs");
+        let mod_dir = docs.join("mod");
+        let prof_dir = docs.join("profiles").join("5141");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&prof_dir).unwrap();
+        make_zip_with_manifest(&mod_dir.join("atsmap.scs"), "map ats");
+
+        let sii_path = prof_dir.join("profile.sii");
+        let initial_sii = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"QA ats\"\n company_name: \"Keep This\"\n active_mods: 1\n active_mods[0]: \"atsmap|Map ats\"\n}\n}\n";
+        fs::write(&sii_path, initial_sii).unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let paths = DiscoveredPaths {
+            active_game: GameId::Ats,
+            ets2_docs_dir: Some(docs),
+            local_mod_dir: Some(mod_dir),
+            steam_workshop_dir: None,
+            steam_userdata_dir: None,
+            ets2_version: Some("1.58.0.0".into()),
+        };
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        let pack = Modpack {
+            id: "p_ats".into(),
+            game: GameId::Ats,
+            name: "ATS Pack".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "atsmap".into(),
+                display_name: "map ats".into(),
+                enabled: true,
+                source: Some(crate::types::ModSource::Local),
+                workshop_id: None,
+                version: None,
+                note: None,
+            }],
+        };
+
+        // 1. When display_name differs (`Map ats` -> `map ats`), diff_profile MUST disclose the label change
+        let label_diff = engine.diff_profile("ats:local:5141", &pack).unwrap();
+        assert!(label_diff.added.is_empty());
+        assert!(label_diff.removed.is_empty());
+        assert_eq!(label_diff.reordered_count, 0);
+        assert!(label_diff.has_changes);
+        assert_eq!(
+            label_diff.label_changes,
+            vec![ProfileLabelChange {
+                package_id: "atsmap".into(),
+                from_display_name: "Map ats".into(),
+                to_display_name: "map ats".into(),
+            }]
+        );
+
+        // Confirming applies the disclosed label update and creates a backup
+        let applied = engine
+            .apply_profile_checked(
+                "ats:local:5141",
+                &pack,
+                true,
+                Some(&label_diff.profile_sha256),
+            )
+            .unwrap();
+        assert!(applied.applied);
+        assert!(applied.backup.is_some());
+        let after_label_bytes = fs::read(&sii_path).unwrap();
+        let after_label_sha = sha256_hex(&after_label_bytes);
+        let backups_after_label = engine.list_backups().len();
+
+        // 2. Now that load order AND labels match, diff_profile reports has_changes = false,
+        //    and apply_profile_checked MUST skip both writing profile.sii and creating a backup.
+        let zero_diff = engine.diff_profile("ats:local:5141", &pack).unwrap();
+        assert!(!zero_diff.has_changes);
+        assert!(zero_diff.label_changes.is_empty());
+        let noop = engine
+            .apply_profile_checked(
+                "ats:local:5141",
+                &pack,
+                true,
+                Some(&zero_diff.profile_sha256),
+            )
+            .unwrap();
+        assert!(!noop.applied);
+        assert!(noop.backup.is_none());
+        assert_eq!(noop.active_count, 1);
+        assert_eq!(sha256_hex(&fs::read(&sii_path).unwrap()), after_label_sha);
+        assert_eq!(engine.list_backups().len(), backups_after_label);
+
+        // 3. Even for an encrypted ScsC profile whose decrypted load order & labels already match,
+        //    zero-change Apply MUST skip writing and preserve the exact ScsC bytes with 0 new backups.
+        let matching_scsc = crate::ets2::sii_crypto::encrypt_scsc_for_test(
+            &String::from_utf8(after_label_bytes).unwrap(),
+        );
+        fs::write(&sii_path, &matching_scsc).unwrap();
+        let scsc_sha = sha256_hex(&matching_scsc);
+        let scsc_diff = engine.diff_profile("ats:local:5141", &pack).unwrap();
+        assert!(!scsc_diff.has_changes);
+        let scsc_noop = engine
+            .apply_profile_checked(
+                "ats:local:5141",
+                &pack,
+                true,
+                Some(&scsc_diff.profile_sha256),
+            )
+            .unwrap();
+        assert!(!scsc_noop.applied);
+        assert!(scsc_noop.backup.is_none());
+        assert_eq!(sha256_hex(&fs::read(&sii_path).unwrap()), scsc_sha);
+        assert_eq!(engine.list_backups().len(), backups_after_label);
+
+        // 4. P2-3: Spaced `active_mods[0] : "..."` is parsed consistently so an empty pack
+        //    NEVER produces a false no-op, and removes the mod cleanly.
+        let spaced_sii = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"QA ats\"\n active_mods: 1\n active_mods[0] : \"atsmap|map ats\"\n}\n}\n";
+        fs::write(&sii_path, spaced_sii).unwrap();
+        let empty_pack = Modpack {
+            items: Vec::new(),
+            ..pack.clone()
+        };
+        let spaced_diff = engine.diff_profile("ats:local:5141", &empty_pack).unwrap();
+        assert!(spaced_diff.has_changes);
+        assert_eq!(spaced_diff.removed.len(), 1);
+        assert_eq!(spaced_diff.removed[0].package_id, "atsmap");
+        let removed_res = engine
+            .apply_profile_checked(
+                "ats:local:5141",
+                &empty_pack,
+                true,
+                Some(&spaced_diff.profile_sha256),
+            )
+            .unwrap();
+        assert!(removed_res.applied);
+        assert!(fs::read_to_string(&sii_path)
+            .unwrap()
+            .contains("active_mods: 0"));
+        assert!(!fs::read_to_string(&sii_path).unwrap().contains("atsmap"));
+
+        // 5. P3-1: Duplicate entries already on disk (`[atsmap|map ats, atsmap|map ats]`) reduced
+        //    to `[atsmap|map ats]` must explicitly list the surplus removal in `diff.removed`.
+        let dup_disk_sii = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"QA ats\"\n active_mods: 2\n active_mods[0]: \"atsmap|map ats\"\n active_mods[1]: \"atsmap|map ats\"\n}\n}\n";
+        fs::write(&sii_path, dup_disk_sii).unwrap();
+        let dup_diff = engine.diff_profile("ats:local:5141", &pack).unwrap();
+        assert!(dup_diff.has_changes);
+        assert_eq!(dup_diff.removed.len(), 1);
+        assert_eq!(dup_diff.removed[0].package_id, "atsmap");
+        assert_eq!(dup_diff.unchanged_count, 1);
+
+        // 6. P3-2: Matching profile with a harmless trailing comment after root `}` is a true no-op
+        //    and does NOT loop redundant backups/writes on repeated Apply confirmations.
+        let trailing_comment_sii = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"QA ats\"\n active_mods: 1\n active_mods[0]: \"atsmap|map ats\"\n}\n}\n# user note\n";
+        fs::write(&sii_path, trailing_comment_sii).unwrap();
+        let tc_sha = sha256_hex(trailing_comment_sii.as_bytes());
+        let baks_before_tc = engine.list_backups().len();
+        let tc_diff = engine.diff_profile("ats:local:5141", &pack).unwrap();
+        assert!(!tc_diff.has_changes);
+        let tc_noop = engine
+            .apply_profile_checked("ats:local:5141", &pack, true, Some(&tc_diff.profile_sha256))
+            .unwrap();
+        assert!(!tc_noop.applied);
+        assert!(tc_noop.backup.is_none());
+        assert_eq!(sha256_hex(&fs::read(&sii_path).unwrap()), tc_sha);
+        assert_eq!(engine.list_backups().len(), baks_before_tc);
+
+        // 7. Pipe-less entry `active_mods[0]: "atsmap"` is normalized once, then becomes a no-op
+        let pipeless_sii = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"QA ats\"\n active_mods: 1\n active_mods[0]: \"atsmap\"\n}\n}\n";
+        fs::write(&sii_path, pipeless_sii).unwrap();
+        let mut same_name_pack = pack.clone();
+        same_name_pack.items[0].display_name = "atsmap".into();
+        let pipe_diff = engine
+            .diff_profile("ats:local:5141", &same_name_pack)
+            .unwrap();
+        assert!(pipe_diff.has_changes);
+        let pipe_res = engine
+            .apply_profile_checked(
+                "ats:local:5141",
+                &same_name_pack,
+                true,
+                Some(&pipe_diff.profile_sha256),
+            )
+            .unwrap();
+        assert!(pipe_res.applied);
+        assert!(fs::read_to_string(&sii_path)
+            .unwrap()
+            .contains("\"atsmap|atsmap\""));
+        let pipe_diff2 = engine
+            .diff_profile("ats:local:5141", &same_name_pack)
+            .unwrap();
+        assert!(!pipe_diff2.has_changes);
+
+        // 8. P3-1 (R2): `[A, B, A]` on disk -> desired `[B, A]` removes the surplus `A` with
+        //    ZERO false reorders (order-preserving LCS matching).
+        make_zip_with_manifest(
+            &engine
+                .paths
+                .local_mod_dir
+                .as_ref()
+                .unwrap()
+                .join("mod_b.scs"),
+            "Mod B",
+        );
+        let mut scan_cache2 = HashMap::new();
+        let (mods2, internal_paths2, scan_warnings2) =
+            scan_all_mods(&engine.paths, &HashMap::new(), &mut scan_cache2);
+        let mods_by_id2 = mods2
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let engine2 = Engine {
+            store: PackStore::new(Some(tmp.path().join("data2"))),
+            paths: engine.paths.clone(),
+            mods: mods2,
+            mods_by_id: mods_by_id2,
+            internal_paths_by_pkg: internal_paths2,
+            scan_cache: scan_cache2,
+            verified_identities: HashMap::new(),
+            scan_warnings: scan_warnings2,
+        };
+        let aba_sii = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"QA ats\"\n active_mods: 3\n active_mods[0]: \"atsmap|map ats\"\n active_mods[1]: \"mod_b|Mod B\"\n active_mods[2]: \"atsmap|map ats\"\n}\n}\n";
+        fs::write(&sii_path, aba_sii).unwrap();
+        let ba_pack = Modpack {
+            items: vec![
+                ModpackItem {
+                    package_id: "mod_b".into(),
+                    display_name: "Mod B".into(),
+                    enabled: true,
+                    source: Some(crate::types::ModSource::Local),
+                    workshop_id: None,
+                    version: None,
+                    note: None,
+                },
+                ModpackItem {
+                    package_id: "atsmap".into(),
+                    display_name: "map ats".into(),
+                    enabled: true,
+                    source: Some(crate::types::ModSource::Local),
+                    workshop_id: None,
+                    version: None,
+                    note: None,
+                },
+            ],
+            ..pack.clone()
+        };
+        let aba_diff = engine2.diff_profile("ats:local:5141", &ba_pack).unwrap();
+        assert!(aba_diff.has_changes);
+        assert_eq!(aba_diff.removed.len(), 1);
+        assert_eq!(aba_diff.removed[0].package_id, "atsmap");
+        assert_eq!(
+            aba_diff.reordered_count, 0,
+            "Removing first A from [A, B, A] yields [B, A] with 0 reorders"
+        );
+        assert_eq!(aba_diff.unchanged_count, 2);
+
+        // 9. Duplicate `active_mods:` count inside user_profile is NOT a no-op and normalizes cleanly
+        let dup_cnt_sii = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"QA ats\"\n active_mods: 1\n active_mods[0]: \"atsmap|map ats\"\n active_mods: 1\n}\n}\n";
+        fs::write(&sii_path, dup_cnt_sii).unwrap();
+        let dup_cnt_diff = engine2.diff_profile("ats:local:5141", &pack).unwrap();
+        assert!(
+            dup_cnt_diff.has_changes,
+            "Duplicate active_mods count declaration must never be reported as up to date"
+        );
+        let dup_cnt_res = engine2
+            .apply_profile_checked(
+                "ats:local:5141",
+                &pack,
+                true,
+                Some(&dup_cnt_diff.profile_sha256),
+            )
+            .unwrap();
+        assert!(dup_cnt_res.applied);
+        let normalized_after = engine2.diff_profile("ats:local:5141", &pack).unwrap();
+        assert!(!normalized_after.has_changes);
+    }
+
+    #[test]
+    fn target_journal_rejects_mismatched_destination_uppercase_alias_and_partial_target_corruption()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let prof_a_dir = docs.join("profiles").join("41");
+        let prof_b_dir = docs.join("profiles").join("42");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&prof_a_dir).unwrap();
+        fs::create_dir_all(&prof_b_dir).unwrap();
+        make_zip_with_manifest(&mod_dir.join("base_mod.scs"), "Base Mod");
+
+        let sii_a = prof_a_dir.join("profile.sii");
+        let sii_b = prof_b_dir.join("profile.sii");
+        let valid_a = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"A\"\n active_mods: 0\n}\n}\n";
+        let torn_b = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"B\"";
+        fs::write(&sii_a, valid_a).unwrap();
+        fs::write(&sii_b, torn_b).unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let bak_b = store.data_dir.join("backups").join("bak_b.sii");
+        let orig_b = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"B Orig\"\n active_mods: 0\n}\n}\n";
+        fs::create_dir_all(bak_b.parent().unwrap()).unwrap();
+        fs::write(&bak_b, orig_b).unwrap();
+
+        let paths = DiscoveredPaths {
+            active_game: GameId::Ets2,
+            ets2_docs_dir: Some(docs),
+            local_mod_dir: Some(mod_dir),
+            steam_workshop_dir: None,
+            steam_userdata_dir: None,
+            ets2_version: Some("1.62.4.2".into()),
+        };
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+        let pack = Modpack {
+            id: "p_guard".into(),
+            game: GameId::Ets2,
+            name: "Guard Pack".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "base_mod".into(),
+                display_name: "Base Mod".into(),
+                enabled: true,
+                source: Some(crate::types::ModSource::Local),
+                workshop_id: None,
+                version: None,
+                note: None,
+            }],
+        };
+
+        // P1: Journal saved under profile A's filename pointing at profile B MUST be rejected
+        // without touching B or removing the journal.
+        let j_dir = pending_apply_dir(&engine.store.data_dir);
+        fs::create_dir_all(&j_dir).unwrap();
+        let journal_a = pending_apply_journal_path(&engine.store.data_dir, &sii_a);
+        let spoofed_j = PendingApplyJournal {
+            profile_sii_path: sii_b.to_string_lossy().to_string(),
+            backup_id: "bak_b".into(),
+            backup_file_path: bak_b.to_string_lossy().to_string(),
+            original_sha256: sha256_hex(orig_b.as_bytes()),
+            target_sha256: sha256_hex(b"target_b"),
+        };
+        write_bytes_atomic(&journal_a, &serde_json::to_vec_pretty(&spoofed_j).unwrap()).unwrap();
+        let err_p1 = engine.diff_profile("ets2:local:41", &pack).unwrap_err();
+        assert!(
+            err_p1.contains("instead of expected target"),
+            "Expected mismatched destination error, got: {err_p1}"
+        );
+        assert_eq!(
+            fs::read_to_string(&sii_b).unwrap(),
+            torn_b,
+            "Unrelated profile B must NEVER be modified when previewing profile A"
+        );
+        assert!(journal_a.is_file(), "Spoofed journal must remain untouched");
+        fs::remove_file(&journal_a).unwrap();
+
+        // P2: Corrupt journal with partial `profileSiiPath` for profile A under alternate `.JSON`
+        // filename MUST still block profile A (both valid UTF-8 truncation AND invalid UTF-8 bytes!).
+        let alt_json = j_dir.join("alternate.JSON");
+        let escaped_a = serde_json::to_string(&sii_a.to_string_lossy().to_string()).unwrap();
+        fs::write(
+            &alt_json,
+            format!("{{\"profileSiiPath\": {escaped_a}, \"backupId\":"),
+        )
+        .unwrap();
+        let err_alt = engine.diff_profile("ets2:local:41", &pack).unwrap_err();
+        assert!(
+            err_alt.contains("Corrupt pending Apply recovery journal"),
+            "Incomplete alternate .JSON journal targeting profile A must block, got: {err_alt}"
+        );
+        fs::remove_file(&alt_json).unwrap();
+
+        let alt_bad_utf8 = j_dir.join("alternate_utf8.json");
+        let mut bad_bytes =
+            format!("{{\"profileSiiPath\": {escaped_a}, \"corrupt\": \"").into_bytes();
+        bad_bytes.extend_from_slice(&[0xFF, 0xFE, 0x80]);
+        fs::write(&alt_bad_utf8, &bad_bytes).unwrap();
+        let err_bad_utf8 = engine.diff_profile("ets2:local:41", &pack).unwrap_err();
+        assert!(
+            err_bad_utf8.contains("Corrupt pending Apply recovery journal")
+                && err_bad_utf8.contains("invalid UTF-8"),
+            "Alternate journal with valid target profileSiiPath followed by invalid UTF-8 must block, got: {err_bad_utf8}"
+        );
+        fs::remove_file(&alt_bad_utf8).unwrap();
+
+        // P2: Uppercase hash alias (`.JSON` / uppercased hex) containing garbage MUST block profile A
+        let upper_name = journal_a
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_uppercase();
+        let upper_journal = j_dir.join(upper_name);
+        fs::write(&upper_journal, "{broken").unwrap();
+        let err_upper = engine.diff_profile("ets2:local:41", &pack).unwrap_err();
+        assert!(
+            err_upper.contains("Corrupt pending Apply recovery journal"),
+            "Uppercase target hash alias must block profile A, got: {err_upper}"
+        );
+        fs::remove_file(&upper_journal).unwrap();
+
+        // P2: Unrelated directory named `fake.json` (non-regular file) MUST warn without hanging or blocking
+        let fake_dir = j_dir.join("fake.json");
+        fs::create_dir_all(&fake_dir).unwrap();
+        let ok_diff = engine.diff_profile("ets2:local:41", &pack).unwrap();
+        assert!(ok_diff
+            .recovery_warnings
+            .iter()
+            .any(|w| w.contains("fake.json") && w.contains("not a regular file")));
+
+        #[cfg(unix)]
+        {
+            // Real Linux FIFO named `fifo_other.json` must NEVER be opened or hang diff/refresh
+            let fifo_path = j_dir.join("fifo_other.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("mkfifo should run on unix");
+            assert!(status.success());
+            let fifo_diff = engine.diff_profile("ets2:local:41", &pack).unwrap();
+            assert!(fifo_diff
+                .recovery_warnings
+                .iter()
+                .any(|w| w.contains("fifo_other.json") && w.contains("not a regular file")));
+            let refresh_warns = inspect_pending_apply_warnings(&engine.store.data_dir);
+            assert!(refresh_warns
+                .iter()
+                .any(|w| w.contains("fifo_other.json") && w.contains("not a regular file")));
         }
     }
 }

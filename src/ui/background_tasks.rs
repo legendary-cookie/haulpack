@@ -2651,4 +2651,145 @@ mod tests {
         assert_eq!(final_prev.convoy_readiness, ConvoyReadiness::NotReady);
         assert!(final_prev.items[0].fingerprint_mismatch);
     }
+
+    #[test]
+    fn apply_modal_renders_label_changes_unrelated_journal_warning_and_disables_noop_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = make_engine(tmp.path(), "apply_ui_v133");
+        let docs = engine.paths.ets2_docs_dir.clone().unwrap();
+        let prof_dir = docs.join("profiles").join("4d61696e");
+        fs::create_dir_all(&prof_dir).unwrap();
+        let sii_path = prof_dir.join("profile.sii");
+        fs::write(
+            &sii_path,
+            "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Main\"\n active_mods: 1\n active_mods[0]: \"live_mod|Old Label\"\n}\n}\n",
+        )
+        .unwrap();
+
+        // Plant an unrelated malformed recovery journal in pending_applies/other.json
+        let pending_dir = engine.store.data_dir.join("pending_applies");
+        fs::create_dir_all(&pending_dir).unwrap();
+        fs::write(pending_dir.join("other.json"), "{").unwrap();
+
+        let pack = Modpack {
+            id: "pack_lbl".into(),
+            game: GameId::Ets2,
+            name: "Label Pack".into(),
+            description: String::new(),
+            game_version: Some("1.62.4.2".into()),
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "live_mod".into(),
+                display_name: "New Label".into(),
+                enabled: true,
+                source: Some(ModSource::Local),
+                workshop_id: None,
+                version: Some("1.0".into()),
+                note: None,
+            }],
+        };
+
+        let mut app = HaulPackApp::new_for_test(engine);
+        let diff_lbl = app
+            .engine
+            .diff_profile("ets2:local:4d61696e", &pack)
+            .expect("Unrelated damaged journal must not block Apply modal preview");
+        assert!(diff_lbl.has_changes);
+        assert_eq!(diff_lbl.label_changes.len(), 1);
+        assert!(!diff_lbl.recovery_warnings.is_empty());
+
+        app.apply_modal = crate::ui::modals::ApplyModalState {
+            open: true,
+            profile_id: "ets2:local:4d61696e".into(),
+            pack_id: pack.id.clone(),
+            game: GameId::Ets2,
+            pack_snapshot: Some(pack.clone()),
+            diff: Some(diff_lbl),
+            error: None,
+        };
+
+        fn collect_texts(shape: &egui::epaint::Shape, dst: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => dst.push(t.galley.text().to_string()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            let _ = crate::ui::modals::render_apply_modal(ctx, &mut app.apply_modal, "ETS2");
+        });
+        let out_lbl = ctx.run(raw.clone(), |ctx| {
+            let _ = crate::ui::modals::render_apply_modal(ctx, &mut app.apply_modal, "ETS2");
+        });
+        let mut texts = Vec::new();
+        for cs in &out_lbl.shapes {
+            collect_texts(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Old Label") && t.contains("New Label")),
+            "Apply modal must disclose display-name label updates, got: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("other.json")),
+            "Apply modal must keep unrelated damaged journal warning visible, got: {texts:?}"
+        );
+
+        // Apply disclosed label change via real confirmation handler
+        app.handle_apply_confirmed_inner("ets2:local:4d61696e", &pack.id, true);
+        assert!(!app.apply_modal.open);
+        let after_bytes = fs::read(&sii_path).unwrap();
+        let backups_after = app.engine.list_backups().len();
+
+        // Re-open Apply modal now that load order & labels match: button shows "Already Up to Date" and is disabled
+        let diff_noop = app
+            .engine
+            .diff_profile("ets2:local:4d61696e", &pack)
+            .unwrap();
+        assert!(!diff_noop.has_changes);
+        app.apply_modal = crate::ui::modals::ApplyModalState {
+            open: true,
+            profile_id: "ets2:local:4d61696e".into(),
+            pack_id: pack.id.clone(),
+            game: GameId::Ets2,
+            pack_snapshot: Some(pack.clone()),
+            diff: Some(diff_noop),
+            error: None,
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            let _ = crate::ui::modals::render_apply_modal(ctx, &mut app.apply_modal, "ETS2");
+        });
+        let out_noop = ctx.run(raw.clone(), |ctx| {
+            let _ = crate::ui::modals::render_apply_modal(ctx, &mut app.apply_modal, "ETS2");
+        });
+        let mut noop_texts = Vec::new();
+        for cs in &out_noop.shapes {
+            collect_texts(&cs.shape, &mut noop_texts);
+        }
+        assert!(
+            noop_texts.iter().any(|t| t.contains("Already Up to Date")),
+            "Zero-change Apply modal must show 'Already Up to Date', got: {noop_texts:?}"
+        );
+
+        // Even if invoked programmatically, zero-change Apply writes 0 bytes and creates 0 backups
+        app.handle_apply_confirmed_inner("ets2:local:4d61696e", &pack.id, true);
+        assert_eq!(fs::read(&sii_path).unwrap(), after_bytes);
+        assert_eq!(app.engine.list_backups().len(), backups_after);
+    }
 }

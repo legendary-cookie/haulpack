@@ -199,6 +199,62 @@ pub fn render_apply_modal(
                         });
                 }
 
+                if !diff.recovery_warnings.is_empty() {
+                    egui::Frame::NONE
+                        .fill(p.accent_dim)
+                        .stroke(Stroke::new(1.0_f32, p.accent_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(p.semibold(
+                                "Unrelated recovery journal warning (does not block this profile):",
+                                12.0,
+                                p.accent,
+                            ));
+                            for w in diff.recovery_warnings.iter().take(4) {
+                                ui.label(
+                                    RichText::new(format!("• {w}"))
+                                        .size(11.0)
+                                        .color(p.text_primary),
+                                );
+                            }
+                        });
+                }
+
+                if !diff.ets2_running
+                    && diff.missing_enabled.is_empty()
+                    && diff.duplicate_enabled.is_empty()
+                    && diff.identity_conflicts.is_empty()
+                    && !diff.has_changes
+                {
+                    egui::Frame::NONE
+                        .fill(p.emerald_dim)
+                        .stroke(Stroke::new(1.0_f32, p.emerald_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(9))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(p.semibold(
+                                    "No changes needed — profile already matches this modpack.",
+                                    12.0,
+                                    p.emerald,
+                                ));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(secondary_button(ctx, "Re-check Profile"))
+                                            .clicked()
+                                        {
+                                            action = Some(ModalAction::RecheckApplyStatus);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+
                 ui.add_space(4.0);
                 ui.columns(3, |cols| {
                     kpi_tile(
@@ -221,7 +277,10 @@ pub fn render_apply_modal(
                     );
                 });
 
-                if !diff.added.is_empty() || !diff.removed.is_empty() {
+                if !diff.added.is_empty()
+                    || !diff.removed.is_empty()
+                    || !diff.label_changes.is_empty()
+                {
                     ui.add_space(4.0);
                     egui::Frame::NONE
                         .fill(p.inset)
@@ -231,7 +290,7 @@ pub fn render_apply_modal(
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             egui::ScrollArea::vertical()
-                                .max_height(120.0)
+                                .max_height(140.0)
                                 .show(ui, |ui| {
                                     for m in &diff.added {
                                         ui.label(
@@ -247,18 +306,46 @@ pub fn render_apply_modal(
                                                 .color(p.crimson),
                                         );
                                     }
+                                    for lc in &diff.label_changes {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "~ Label: \"{}\" -> \"{}\" ({})",
+                                                lc.from_display_name,
+                                                lc.to_display_name,
+                                                lc.package_id
+                                            ))
+                                            .size(12.0)
+                                            .color(p.accent),
+                                        );
+                                    }
                                 });
                         });
+                } else if diff.has_changes && diff.reordered_count == 0 {
+                    ui.label(
+                        RichText::new(
+                            "Active mod entries in profile.sii will be normalized to match this modpack.",
+                        )
+                        .size(11.5)
+                        .color(p.accent),
+                    );
                 }
 
-                ui.label(
-                    RichText::new(format!(
+                let footer_msg = if !diff.has_changes {
+                    "Load order and mod labels already match — no file write or backup is needed."
+                        .to_string()
+                } else if !diff.label_changes.is_empty() {
+                    format!(
+                        "ALL TS Mod Manager automatically saves a timestamped backup before writing {} active mods (including {} display-name update(s)).",
+                        diff.total_after,
+                        diff.label_changes.len()
+                    )
+                } else {
+                    format!(
                         "ALL TS Mod Manager automatically saves a timestamped backup before writing {} active mods.",
                         diff.total_after
-                    ))
-                    .size(11.5)
-                    .color(p.text_muted),
-                );
+                    )
+                };
+                ui.label(RichText::new(footer_msg).size(11.5).color(p.text_muted));
             }
 
             ui.separator();
@@ -268,13 +355,30 @@ pub fn render_apply_modal(
                     .as_ref()
                     .map(|d| {
                         !d.ets2_running
+                            && d.has_changes
                             && d.missing_enabled.is_empty()
                             && d.duplicate_enabled.is_empty()
                             && d.identity_conflicts.is_empty()
                     })
                     .unwrap_or(false);
+                let btn_label = if state
+                    .diff
+                    .as_ref()
+                    .map(|d| {
+                        !d.has_changes
+                            && !d.ets2_running
+                            && d.missing_enabled.is_empty()
+                            && d.duplicate_enabled.is_empty()
+                            && d.identity_conflicts.is_empty()
+                    })
+                    .unwrap_or(false)
+                {
+                    "Already Up to Date"
+                } else {
+                    "Backup & Apply to Profile"
+                };
                 if ui
-                    .add_enabled(can_apply, primary_button(ctx, "Backup & Apply to Profile"))
+                    .add_enabled(can_apply, primary_button(ctx, btn_label))
                     .clicked()
                 {
                     // Keep the modal open until confirmation succeeds so stale profile.sii diffs

@@ -120,53 +120,486 @@ pub(crate) fn brace_delta_outside_quotes(line: &str) -> i32 {
     delta
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct ActiveModsSectionAudit {
+    pub is_canonical: bool,
+    pub declared_count: Option<usize>,
+    /// UI order: index 0 = highest priority (#1, mounted last in ETS2)
+    pub parsed_mods: Vec<ProfileActiveMod>,
+    pub all_entries_have_pipe: bool,
+}
+
+/// Parses an `active_mods: <count>` declaration line (with optional whitespace before `:`).
+/// Returns `None` if the line is not an `active_mods:` count declaration.
+fn parse_active_mods_count_line(code: &str) -> Option<Result<usize, ()>> {
+    let rest = code.strip_prefix("active_mods")?.trim_start();
+    let after_colon = rest.strip_prefix(':')?;
+    let trimmed = after_colon.trim();
+    if trimmed.is_empty() {
+        return Some(Err(()));
+    }
+    Some(trimmed.parse::<usize>().map_err(|_| ()))
+}
+
+fn is_single_quoted_sii_string(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return false;
+    }
+    let mut backslashes = 0usize;
+    for &b in &bytes[1..bytes.len() - 1] {
+        if b == b'\\' {
+            backslashes += 1;
+        } else {
+            if b == b'"' && backslashes.is_multiple_of(2) {
+                return false;
+            }
+            backslashes = 0;
+        }
+    }
+    // Closing `"` must not itself be escaped by an odd number of preceding backslashes.
+    backslashes.is_multiple_of(2)
+}
+
+/// Parses an `active_mods[<idx>]: "<pkg>|<display>"` line (allowing optional whitespace before `[`
+/// and `:`). Returns `Some(Ok((idx, entry, has_pipe)))`, `Some(Err(()))` on malformed syntax, or
+/// `None` if the line is not an indexed `active_mods[...` entry.
+fn parse_active_mods_indexed_line(
+    code: &str,
+) -> Option<Result<(usize, ProfileActiveMod, bool), ()>> {
+    let rest = code.strip_prefix("active_mods")?.trim_start();
+    let after_bracket = rest.strip_prefix('[')?;
+    let Some((idx_str, after_close)) = after_bracket.split_once(']') else {
+        return Some(Err(()));
+    };
+    let Ok(idx) = idx_str.trim().parse::<usize>() else {
+        return Some(Err(()));
+    };
+    let Some(val_part) = after_close.trim_start().strip_prefix(':') else {
+        return Some(Err(()));
+    };
+    let val_trim = val_part.trim();
+    if !is_single_quoted_sii_string(val_trim) {
+        return Some(Err(()));
+    }
+    let val = unquote(val_trim);
+    let (entry, has_pipe) = match val.split_once('|') {
+        Some((p, d)) => (
+            ProfileActiveMod {
+                package_id: p.to_string(),
+                display_name: d.to_string(),
+            },
+            true,
+        ),
+        None => (
+            ProfileActiveMod {
+                package_id: val.clone(),
+                display_name: val,
+            },
+            false,
+        ),
+    };
+    Some(Ok((idx, entry, has_pipe)))
+}
+
+struct UserProfileSpan {
+    /// First line index inside `user_profile { ... }` body (line after `{`).
+    body_start: usize,
+    /// Closing `}` line index of `user_profile` (exclusive end of body lines).
+    body_end: usize,
+    /// True when the `SiiNunit` root opened/closed cleanly with balanced braces and no
+    /// non-comment code outside the closing root brace.
+    root_well_formed: bool,
+}
+
+struct BraceLineScan<'a> {
+    opens: usize,
+    closes: usize,
+    end_depth: i32,
+    min_depth: i32,
+    ever_positive: bool,
+    closed_root_on_line: bool,
+    dropped_below_zero: bool,
+    trailing_code_after_root_close: bool,
+    /// Non-empty trimmed slices of `code` occurring at depth 1 (top-level inside `SiiNunit`),
+    /// outside quoted strings, so same-line sibling transitions into `user_profile` are always seen.
+    depth_one_segments: Vec<&'a str>,
+}
+
+fn scan_braces_outside_quotes<'a>(
+    code: &'a str,
+    start_depth: i32,
+    root_already_open: bool,
+) -> BraceLineScan<'a> {
+    let mut in_quotes = false;
+    let mut backslashes = 0usize;
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut depth = start_depth;
+    let mut min_depth = start_depth;
+    let mut ever_positive = start_depth > 0;
+    let mut root_open = root_already_open;
+    let mut closed_root_on_line = false;
+    let mut dropped_below_zero = false;
+    let mut trailing_code_after_root_close = false;
+    let mut depth_one_segments: Vec<&'a str> = Vec::new();
+    let mut seg_start: Option<usize> = if start_depth == 1 { Some(0) } else { None };
+
+    let bytes = code.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_quotes {
+            if b == b'\\' {
+                backslashes += 1;
+            } else {
+                if b == b'"' && backslashes.is_multiple_of(2) {
+                    in_quotes = false;
+                }
+                backslashes = 0;
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_quotes = true;
+                backslashes = 0;
+            }
+            b'{' => {
+                if depth == 1 {
+                    if let Some(s) = seg_start.take() {
+                        let slice = code[s..i].trim();
+                        if !slice.is_empty() {
+                            depth_one_segments.push(slice);
+                        }
+                    }
+                }
+                opens += 1;
+                depth += 1;
+                if depth == 1 {
+                    seg_start = Some(i + 1);
+                }
+                if depth > 0 {
+                    ever_positive = true;
+                    root_open = true;
+                }
+            }
+            b'}' => {
+                if depth == 1 {
+                    if let Some(s) = seg_start.take() {
+                        let slice = code[s..i].trim();
+                        if !slice.is_empty() {
+                            depth_one_segments.push(slice);
+                        }
+                    }
+                }
+                closes += 1;
+                depth -= 1;
+                if depth == 1 {
+                    seg_start = Some(i + 1);
+                }
+                if depth < min_depth {
+                    min_depth = depth;
+                }
+                if depth < 0 {
+                    dropped_below_zero = true;
+                } else if root_open && depth == 0 {
+                    closed_root_on_line = true;
+                    if bytes[i + 1..].iter().any(|c| !c.is_ascii_whitespace()) {
+                        trailing_code_after_root_close = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 1 {
+        if let Some(s) = seg_start.take() {
+            let slice = code[s..].trim();
+            if !slice.is_empty() {
+                depth_one_segments.push(slice);
+            }
+        }
+    }
+
+    BraceLineScan {
+        opens,
+        closes,
+        end_depth: depth,
+        min_depth,
+        ever_positive,
+        closed_root_on_line,
+        dropped_below_zero,
+        trailing_code_after_root_close,
+        depth_one_segments,
+    }
+}
+
+fn is_sii_nunit_header_line(code: &str) -> bool {
+    let Some(rest) = code.strip_prefix("SiiNunit") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.is_empty() || rest == "{"
+}
+
+fn first_non_comment_code_line<'a>(lines: &[&'a str]) -> Option<&'a str> {
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let line = if idx == 0 {
+            raw_line.trim_start_matches('\u{feff}')
+        } else {
+            *raw_line
+        };
+        let code = strip_line_comment(line).trim();
+        if !code.is_empty() {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn has_sii_nunit_document_header(lines: &[&str]) -> bool {
+    first_non_comment_code_line(lines).is_some_and(|line| line.starts_with("SiiNunit"))
+}
+
+fn is_user_profile_unit_segment(seg: &str) -> bool {
+    let Some((unit_type, _)) = seg.trim().split_once(':') else {
+        return false;
+    };
+    unit_type.trim() == "user_profile"
+}
+
+fn is_exact_user_profile_header(code: &str) -> bool {
+    let Some((unit_type, rhs)) = code.split_once(':') else {
+        return false;
+    };
+    if unit_type.trim() != "user_profile" {
+        return false;
+    }
+    let id_part = rhs.split(['{', '}']).next().unwrap_or("").trim();
+    !id_part.is_empty() && !id_part.chars().any(char::is_whitespace)
+}
+
+/// Shared single-source-of-truth locator for the `user_profile` block inside a `SiiNunit` file,
+/// used uniformly by `parse_profile_sii`, `audit_profile_active_mods_section`, and
+/// `rewrite_profile_active_mods`. Rejects missing, unclosed, inline, malformed, or duplicate
+/// `user_profile` blocks so sibling units can never be misidentified as `user_profile`.
+fn locate_user_profile_section(lines: &[&str]) -> Result<UserProfileSpan, String> {
+    let mut saw_sii_header = false;
+    let mut depth: i32 = 0;
+    let mut opened_root = false;
+    let mut closed_root = false;
+    let mut pending_user_profile_open = false;
+    let mut in_user_profile = false;
+    let mut user_profile_count = 0usize;
+    let mut body_start: Option<usize> = None;
+    let mut body_end: Option<usize> = None;
+    let mut root_malformed = false;
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        if raw_line.contains('\0') {
+            return Err("profile.sii contains NUL bytes.".into());
+        }
+        let raw_no_bom = if idx == 0 {
+            raw_line.trim_start_matches('\u{feff}')
+        } else {
+            *raw_line
+        };
+        let code = strip_line_comment(raw_no_bom).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if !saw_sii_header {
+            if is_sii_nunit_header_line(code) {
+                saw_sii_header = true;
+            } else {
+                return Err("profile.sii does not begin with SiiNunit header.".into());
+            }
+        } else if !opened_root && code != "{" {
+            return Err("Expected opening '{' immediately after SiiNunit header.".into());
+        }
+        if closed_root {
+            root_malformed = true;
+            break;
+        }
+
+        let depth_before = depth;
+        let stats = scan_braces_outside_quotes(code, depth_before, opened_root);
+        depth = stats.end_depth;
+        if stats.ever_positive {
+            opened_root = true;
+        }
+        if stats.dropped_below_zero || stats.trailing_code_after_root_close {
+            root_malformed = true;
+            break;
+        }
+        if stats.closed_root_on_line {
+            closed_root = true;
+        }
+
+        if pending_user_profile_open {
+            if code == "{" && stats.opens == 1 && stats.closes == 0 && depth == 2 {
+                in_user_profile = true;
+                pending_user_profile_open = false;
+                body_start = Some(idx + 1);
+                continue;
+            }
+            return Err(
+                "Expected opening '{' immediately after `user_profile` declaration in profile.sii."
+                    .into(),
+            );
+        }
+
+        if in_user_profile && stats.min_depth <= 1 {
+            if stats.opens > 0 || depth > 1 || !code.chars().all(|c| c == '}' || c.is_whitespace())
+            {
+                return Err(
+                    "Malformed closing brace on `user_profile` block in profile.sii.".into(),
+                );
+            }
+            in_user_profile = false;
+            body_end = Some(idx);
+            continue;
+        }
+
+        let has_user_profile_seg = stats
+            .depth_one_segments
+            .iter()
+            .any(|seg| is_user_profile_unit_segment(seg));
+        if !in_user_profile && has_user_profile_seg {
+            if depth_before != 1
+                || stats.closes > 0
+                || stats.opens > 1
+                || stats.depth_one_segments.len() > 1
+            {
+                return Err(
+                    "Unsupported inline or malformed `user_profile` block in profile.sii.".into(),
+                );
+            }
+            if !is_exact_user_profile_header(code) {
+                return Err("Malformed `user_profile` block header in profile.sii.".into());
+            }
+            user_profile_count += 1;
+            if user_profile_count > 1 {
+                return Err("Multiple user_profile blocks found in profile.sii.".into());
+            }
+            if stats.opens == 1 {
+                if !code.ends_with('{') || depth != 2 {
+                    return Err("Malformed `user_profile` block header in profile.sii.".into());
+                }
+                in_user_profile = true;
+                body_start = Some(idx + 1);
+            } else {
+                pending_user_profile_open = true;
+            }
+        }
+    }
+
+    if pending_user_profile_open {
+        return Err("Unopened `user_profile` block in profile.sii.".into());
+    }
+    let (Some(start), Some(end)) = (body_start, body_end) else {
+        return Err("Could not locate a closed `user_profile` block in profile.sii.".into());
+    };
+    let root_well_formed =
+        !root_malformed && saw_sii_header && opened_root && closed_root && depth == 0;
+    Ok(UserProfileSpan {
+        body_start: start,
+        body_end: end,
+        root_well_formed,
+    })
+}
+
+/// Audits the `user_profile` block's `active_mods` section using the exact same section boundaries
+/// and line grammar as `parse_profile_sii` and `rewrite_profile_active_mods`, permitting harmless
+/// trailing comments after the closing root brace (unlike strict torn-write recovery validation).
+pub(crate) fn audit_profile_active_mods_section(text: &str) -> ActiveModsSectionAudit {
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let Ok(span) = locate_user_profile_section(&lines) else {
+        return ActiveModsSectionAudit::default();
+    };
+
+    let mut declared_count: Option<usize> = None;
+    let mut indexed_mods: Vec<(usize, ProfileActiveMod)> = Vec::new();
+    let mut all_entries_have_pipe = true;
+    let mut malformed = !span.root_well_formed;
+    let mut local_depth: i32 = 0;
+
+    for raw_line in &lines[span.body_start..span.body_end] {
+        let code = strip_line_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        let depth_before = local_depth;
+        local_depth += brace_delta_outside_quotes(code);
+        if depth_before == 0 {
+            if let Some(cnt_res) = parse_active_mods_count_line(code) {
+                match cnt_res {
+                    Ok(c) if declared_count.is_none() => declared_count = Some(c),
+                    _ => malformed = true,
+                }
+            } else if let Some(idx_res) = parse_active_mods_indexed_line(code) {
+                match idx_res {
+                    Ok((idx, entry, has_pipe)) => {
+                        if !has_pipe {
+                            all_entries_have_pipe = false;
+                        }
+                        indexed_mods.push((idx, entry));
+                    }
+                    Err(()) => malformed = true,
+                }
+            }
+        }
+    }
+
+    let mut indices_valid = false;
+    if let Some(expected) = declared_count {
+        if !malformed && indexed_mods.len() == expected {
+            let mut seen = vec![false; expected];
+            indices_valid = true;
+            for (idx, _) in &indexed_mods {
+                if *idx >= expected || seen[*idx] {
+                    indices_valid = false;
+                    break;
+                }
+                seen[*idx] = true;
+            }
+        }
+    }
+
+    indexed_mods.sort_by_key(|(idx, _)| *idx);
+    let parsed_mods: Vec<ProfileActiveMod> =
+        indexed_mods.into_iter().rev().map(|(_, m)| m).collect();
+
+    ActiveModsSectionAudit {
+        is_canonical: !malformed && indices_valid,
+        declared_count,
+        parsed_mods,
+        all_entries_have_pipe,
+    }
+}
+
 pub fn parse_profile_sii(text: &str) -> ParsedProfileSii {
     let mut profile_name = String::new();
     let mut company_name = String::new();
     let mut cached_distance = 0u64;
     let mut indexed_mods: Vec<(usize, ProfileActiveMod)> = Vec::new();
-    let mut in_user_profile = false;
-    let mut user_profile_depth: i32 = 0;
 
-    for raw_line in text.lines() {
-        let line = strip_line_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        if !in_user_profile {
-            if line.starts_with("user_profile") && line.contains(':') {
-                let delta = brace_delta_outside_quotes(line);
-                if delta > 0 {
-                    in_user_profile = true;
-                    user_profile_depth = delta;
-                }
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    if let Ok(span) = locate_user_profile_section(&lines) {
+        let mut local_depth: i32 = 0;
+        for raw_line in &lines[span.body_start..span.body_end] {
+            let line = strip_line_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
             }
-        } else {
-            user_profile_depth += brace_delta_outside_quotes(line);
-        }
-
-        if let Some(rest) = line.strip_prefix("active_mods[") {
-            if let Some((idx_str, rhs)) = rest.split_once("]:") {
-                if let Ok(idx) = idx_str.trim().parse::<usize>() {
-                    let val = unquote(rhs);
-                    let (package_id, display_name) = match val.split_once('|') {
-                        Some((p, d)) => (p.to_string(), d.to_string()),
-                        None => (val.clone(), val),
-                    };
-                    indexed_mods.push((
-                        idx,
-                        ProfileActiveMod {
-                            package_id,
-                            display_name,
-                        },
-                    ));
-                    continue;
-                }
+            let depth_before = local_depth;
+            local_depth += brace_delta_outside_quotes(line);
+            if depth_before != 0 {
+                continue;
             }
-        }
-
-        if in_user_profile {
+            if let Some(Ok((idx, entry, _))) = parse_active_mods_indexed_line(line) {
+                indexed_mods.push((idx, entry));
+                continue;
+            }
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim();
                 let val = unquote(v);
@@ -181,9 +614,18 @@ pub fn parse_profile_sii(text: &str) -> ParsedProfileSii {
                     _ => {}
                 }
             }
-            if user_profile_depth <= 0 {
-                in_user_profile = false;
-                user_profile_depth = 0;
+        }
+    } else if !has_sii_nunit_document_header(&lines) {
+        // Lenient fallback ONLY for partial profile.sii snippets pasted without a SiiNunit wrapper.
+        // SiiNunit documents (including ones with leading comments or BOM) that fail strict
+        // user_profile scoping must never fall back to parsing sibling blocks.
+        for raw_line in &lines {
+            let line = strip_line_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(Ok((idx, entry, _))) = parse_active_mods_indexed_line(line) {
+                indexed_mods.push((idx, entry));
             }
         }
     }
@@ -251,34 +693,52 @@ pub fn rewrite_profile_active_mods(
 ) -> Result<String, String> {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let span = locate_user_profile_section(&lines)?;
+    if !span.root_well_formed {
+        return Err("profile.sii has an unbalanced or malformed SiiNunit structure.".into());
+    }
 
-    let count_idx = lines
+    let mut count_idx: Option<usize> = None;
+    let mut local_depth: i32 = 0;
+    for (idx, raw_line) in lines
         .iter()
-        .position(|l| {
-            let t = strip_line_comment(l).trim();
-            t.starts_with("active_mods:")
-                && t["active_mods:".len()..]
-                    .trim()
-                    .chars()
-                    .all(|c| c.is_ascii_digit())
-                && !t["active_mods:".len()..].trim().is_empty()
-        })
-        .ok_or_else(|| "Could not find `active_mods: <count>` line in profile.sii".to_string())?;
+        .enumerate()
+        .take(span.body_end)
+        .skip(span.body_start)
+    {
+        let code = strip_line_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        let depth_before = local_depth;
+        local_depth += brace_delta_outside_quotes(code);
+        if depth_before == 0 {
+            if let Some(cnt_res) = parse_active_mods_count_line(code) {
+                match cnt_res {
+                    Ok(_) => {
+                        if count_idx.is_none() {
+                            count_idx = Some(idx);
+                        }
+                    }
+                    Err(()) => {
+                        return Err(
+                            "Malformed `active_mods:` declaration inside user_profile block."
+                                .into(),
+                        );
+                    }
+                }
+            } else if let Some(Err(())) = parse_active_mods_indexed_line(code) {
+                return Err("Malformed `active_mods[...]` entry inside user_profile block.".into());
+            }
+        }
+    }
+
+    let count_idx = count_idx.ok_or_else(|| {
+        "Could not find `active_mods: <count>` line inside user_profile block.".to_string()
+    })?;
 
     let indent_bytes = lines[count_idx].len() - lines[count_idx].trim_start().len();
     let indent = &lines[count_idx][..indent_bytes];
-
-    let mut end_idx = count_idx + 1;
-    let mut brace_depth: i32 = 1;
-    while end_idx < lines.len() {
-        let t = lines[end_idx].trim();
-        let no_comment = strip_line_comment(t).trim();
-        brace_depth += brace_delta_outside_quotes(no_comment);
-        if brace_depth <= 0 {
-            break;
-        }
-        end_idx += 1;
-    }
 
     let ets2_order: Vec<&ProfileActiveMod> = ui_ordered.iter().rev().collect();
     let mut replacement = Vec::with_capacity(ets2_order.len() + 1);
@@ -293,17 +753,44 @@ pub fn rewrite_profile_active_mods(
     }
 
     let mut out = Vec::with_capacity(lines.len() + replacement.len());
-    out.extend(lines[..count_idx].iter().map(|s| (*s).to_string()));
-    out.extend(replacement);
-    for line in &lines[count_idx + 1..end_idx] {
-        let t = line.trim();
-        if !t.starts_with("active_mods[") {
-            out.push((*line).to_string());
+    // Emit everything before `user_profile` body verbatim, then emit `user_profile` body
+    // replacing all valid direct `active_mods` count and indexed lines cleanly at `count_idx`.
+    out.extend(lines[..span.body_start].iter().map(|s| (*s).to_string()));
+    let mut body_depth: i32 = 0;
+    for (idx, raw_line) in lines
+        .iter()
+        .enumerate()
+        .take(span.body_end)
+        .skip(span.body_start)
+    {
+        if idx == count_idx {
+            out.extend(replacement.iter().cloned());
+            continue;
         }
+        let code = strip_line_comment(raw_line).trim();
+        let depth_before = body_depth;
+        if !code.is_empty() {
+            body_depth += brace_delta_outside_quotes(code);
+        }
+        if depth_before == 0
+            && (matches!(parse_active_mods_count_line(code), Some(Ok(_)))
+                || matches!(parse_active_mods_indexed_line(code), Some(Ok(_))))
+        {
+            continue;
+        }
+        out.push((*raw_line).to_string());
     }
-    out.extend(lines[end_idx..].iter().map(|s| (*s).to_string()));
+    out.extend(lines[span.body_end..].iter().map(|s| (*s).to_string()));
 
-    Ok(out.join(eol))
+    let rewritten = out.join(eol);
+    let post_audit = audit_profile_active_mods_section(&rewritten);
+    if !post_audit.is_canonical
+        || post_audit.declared_count != Some(ui_ordered.len())
+        || post_audit.parsed_mods.len() != ui_ordered.len()
+    {
+        return Err("Rewritten profile.sii failed post-rewrite active_mods validation.".into());
+    }
+    Ok(rewritten)
 }
 
 pub fn parse_manifest_sii(text: &str) -> ParsedManifestSii {
@@ -688,5 +1175,165 @@ mod tests {
         )
         .unwrap();
         assert!(rewritten.contains("\u{3000}active_mods: 1"));
+    }
+
+    #[test]
+    fn scopes_active_mods_parsing_and_rewriting_strictly_to_user_profile_and_normalizes_dup_counts()
+    {
+        let profile = "SiiNunit\n{\nother_block : .x {\n active_mods: 1\n active_mods[0]: \"unrelated|Unrelated\"\n}\nuser_profile : _nameless.1 {\n profile_name: \"Scoped\"\n active_mods: 1\n active_mods[0]: \"real|Real Mod\"\n active_mods: 1\n}\n}\n";
+        let parsed = parse_profile_sii(profile);
+        assert_eq!(parsed.active_mods.len(), 1);
+        assert_eq!(parsed.active_mods[0].package_id, "real");
+
+        let pre_audit = audit_profile_active_mods_section(profile);
+        assert!(
+            !pre_audit.is_canonical,
+            "Duplicate active_mods count inside user_profile must not be considered canonical"
+        );
+
+        let rewritten = rewrite_profile_active_mods(
+            profile,
+            &[ProfileActiveMod {
+                package_id: "real".into(),
+                display_name: "Real Mod".into(),
+            }],
+        )
+        .unwrap();
+        assert!(
+            rewritten.contains("active_mods[0]: \"unrelated|Unrelated\""),
+            "Sibling non-user_profile block must remain untouched"
+        );
+        let post_audit = audit_profile_active_mods_section(&rewritten);
+        assert!(post_audit.is_canonical);
+        assert_eq!(post_audit.declared_count, Some(1));
+        assert_eq!(post_audit.parsed_mods.len(), 1);
+        assert_eq!(post_audit.parsed_mods[0].package_id, "real");
+
+        // Inline empty `user_profile : .p {}` followed by a sibling unit MUST be rejected
+        // rather than misidentifying `other_block` as `user_profile` — including when preceded
+        // by leading comments or a UTF-8 BOM (must NOT activate the lenient snippet fallback).
+        let inline_followed_by_sibling = "SiiNunit\n{\nuser_profile : .p {}\nother_block : .x {\n active_mods: 1\n active_mods[0]: \"unrelated|Unrelated\"\n}\n}\n";
+        assert!(parse_profile_sii(inline_followed_by_sibling)
+            .active_mods
+            .is_empty());
+        assert!(!audit_profile_active_mods_section(inline_followed_by_sibling).is_canonical);
+        assert!(rewrite_profile_active_mods(inline_followed_by_sibling, &[]).is_err());
+
+        for prefixed in [
+            format!("# leading comment\n{inline_followed_by_sibling}"),
+            format!("// leading comment\n{inline_followed_by_sibling}"),
+            format!("\u{feff}# bom + comment\n{inline_followed_by_sibling}"),
+        ] {
+            assert!(
+                parse_profile_sii(&prefixed).active_mods.is_empty(),
+                "Leading comment/BOM before SiiNunit must not activate lenient fallback: {prefixed}"
+            );
+            assert!(!audit_profile_active_mods_section(&prefixed).is_canonical);
+            assert!(rewrite_profile_active_mods(&prefixed, &[]).is_err());
+        }
+
+        // Closing line containing `} other_block : .x {` drops depth to 1 mid-line and reopens
+        // a sibling block on the same line — MUST be rejected across parse, audit, and rewrite.
+        let same_line_close_and_reopen = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Scoped\"\n active_mods: 0\n} other_block : .x {\n active_mods: 1\n active_mods[0]: \"evil|Evil\"\n}\n}\n";
+        assert!(
+            parse_profile_sii(same_line_close_and_reopen)
+                .active_mods
+                .is_empty(),
+            "Same-line close + sibling open must never leak sibling active_mods"
+        );
+        assert!(!audit_profile_active_mods_section(same_line_close_and_reopen).is_canonical);
+        assert!(rewrite_profile_active_mods(same_line_close_and_reopen, &[]).is_err());
+
+        // Closing brace on the same line as an active_mods entry MUST also be rejected
+        let inline_close_with_field = "SiiNunit\n{\nuser_profile : _nameless.1 {\n active_mods: 1\n active_mods[0]: \"a|A\" }\n}\n";
+        assert!(!audit_profile_active_mods_section(inline_close_with_field).is_canonical);
+        assert!(rewrite_profile_active_mods(inline_close_with_field, &[]).is_err());
+
+        // Same-line sibling closure concealing a duplicate `user_profile` MUST be rejected
+        // across parse, audit, and rewrite (both `} user_profile : .first {` and inline sibling).
+        let concealed_dup_from_sibling = "SiiNunit\n{\nother_block : .x {\n} user_profile : .first {\n active_mods: 0\n}\nuser_profile : .second {\n active_mods: 0\n}\n}\n";
+        assert!(parse_profile_sii(concealed_dup_from_sibling)
+            .active_mods
+            .is_empty());
+        assert!(!audit_profile_active_mods_section(concealed_dup_from_sibling).is_canonical);
+        assert!(rewrite_profile_active_mods(concealed_dup_from_sibling, &[]).is_err());
+
+        let inline_sibling_before_user_profile = "SiiNunit\n{\nother_block : .x {} user_profile : .first {\n active_mods: 0\n}\nuser_profile : .second {\n active_mods: 0\n}\n}\n";
+        assert!(
+            !audit_profile_active_mods_section(inline_sibling_before_user_profile).is_canonical
+        );
+        assert!(rewrite_profile_active_mods(inline_sibling_before_user_profile, &[]).is_err());
+
+        // Malformed SiiNunit headers (e.g. `SiiNunit}`, with or without leading comments/BOM)
+        // MUST NOT activate the lenient snippet fallback.
+        for bad_header in [
+            "SiiNunit}\n{\nother_block : .x {\n active_mods: 1\n active_mods[0]: \"evil|Evil\"\n}\n}\n",
+            "# comment\nSiiNunit}\n{\nother_block : .x {\n active_mods: 1\n active_mods[0]: \"evil|Evil\"\n}\n}\n",
+            "\u{feff}// comment\nSiiNunit}\nactive_mods[0]: \"evil|Evil\"\n",
+        ] {
+            assert!(
+                parse_profile_sii(bad_header).active_mods.is_empty(),
+                "Malformed SiiNunit header must not activate lenient fallback: {bad_header}"
+            );
+            assert!(!audit_profile_active_mods_section(bad_header).is_canonical);
+            assert!(rewrite_profile_active_mods(bad_header, &[]).is_err());
+        }
+
+        // Malformed `active_mods` declarations carrying structural braces or multi-quote syntax
+        // MUST be rejected by rewrite rather than stripped wholesale into unbalanced SII output.
+        let malformed_count_with_brace =
+            "SiiNunit\n{\nuser_profile : _nameless.1 {\n active_mods: 0 nested : .x {\n }\n}\n}\n";
+        assert!(!audit_profile_active_mods_section(malformed_count_with_brace).is_canonical);
+        assert!(rewrite_profile_active_mods(malformed_count_with_brace, &[]).is_err());
+
+        let malformed_count_non_numeric =
+            "SiiNunit\n{\nuser_profile : _nameless.1 {\n active_mods: bogus\n}\n}\n";
+        assert!(!audit_profile_active_mods_section(malformed_count_non_numeric).is_canonical);
+        assert!(rewrite_profile_active_mods(malformed_count_non_numeric, &[]).is_err());
+
+        let malformed_indexed_multi_quote = "SiiNunit\n{\nuser_profile : _nameless.1 {\n active_mods: 1\n active_mods[0]: \"a|A\" nested : .x { foo: \"bar\"\n }\n}\n}\n";
+        assert!(parse_profile_sii(malformed_indexed_multi_quote)
+            .active_mods
+            .is_empty());
+        assert!(!audit_profile_active_mods_section(malformed_indexed_multi_quote).is_canonical);
+        assert!(rewrite_profile_active_mods(malformed_indexed_multi_quote, &[]).is_err());
+
+        let malformed_indexed_escaped_close = "SiiNunit\n{\nuser_profile : _nameless.1 {\n active_mods: 1\n active_mods[0]: \"a|A\\\"\n}\n}\n";
+        assert!(parse_profile_sii(malformed_indexed_escaped_close)
+            .active_mods
+            .is_empty());
+        assert!(rewrite_profile_active_mods(malformed_indexed_escaped_close, &[]).is_err());
+
+        // Missing opening `{` after SiiNunit MUST be rejected
+        let missing_root_brace = "SiiNunit\nuser_profile : _nameless.1 {\n active_mods: 0\n}\n}\n";
+        assert!(parse_profile_sii(missing_root_brace).active_mods.is_empty());
+        assert!(rewrite_profile_active_mods(missing_root_brace, &[]).is_err());
+
+        // Bare partial snippet WITHOUT SiiNunit (even with leading comment) STILL parses leniently
+        let partial_snippet =
+            "# pasted from profile.sii\nactive_mods: 1\nactive_mods[0]: \"snip|Snippet\"\n";
+        let parsed_snippet = parse_profile_sii(partial_snippet);
+        assert_eq!(parsed_snippet.active_mods.len(), 1);
+        assert_eq!(parsed_snippet.active_mods[0].package_id, "snip");
+
+        // Pending `user_profile : .p` followed directly by another unit header MUST be rejected
+        let dangling_decl = "SiiNunit\n{\nuser_profile : .p\nother_block : .x {\n active_mods: 1\n active_mods[0]: \"unrelated|Unrelated\"\n}\n}\n";
+        assert!(rewrite_profile_active_mods(dangling_decl, &[]).is_err());
+
+        // Prefix-colliding unit name `user_profile_extra` MUST NOT match `user_profile`
+        let prefix_collision = "SiiNunit\n{\nuser_profile_extra : .p {\n active_mods: 1\n active_mods[0]: \"wrong|Wrong\"\n}\n}\n";
+        assert!(rewrite_profile_active_mods(prefix_collision, &[]).is_err());
+
+        // Valid multiline `user_profile : _nameless.1\n{\n...` MUST continue to work cleanly
+        let multiline_ok = "SiiNunit\n{\nuser_profile : _nameless.1\n{\n profile_name: \"Multi\"\n active_mods: 0\n}\n}\n";
+        let rw_multi = rewrite_profile_active_mods(
+            multiline_ok,
+            &[ProfileActiveMod {
+                package_id: "m1".into(),
+                display_name: "M1".into(),
+            }],
+        )
+        .unwrap();
+        assert!(rw_multi.contains("active_mods[0]: \"m1|M1\""));
     }
 }
