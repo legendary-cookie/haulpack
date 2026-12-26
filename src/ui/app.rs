@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 
-use crate::ets2::downloads::{scan_downloads_dir, DownloadCandidate};
+use crate::ets2::downloads::{scan_downloads_dir_cancellable, DownloadCandidate};
 use crate::ets2::engine::Engine;
 use crate::ets2::game_config::{read_game_config, GameConfigValues};
 use crate::ets2::share_codec::build_normalized_mod_index;
@@ -14,11 +16,13 @@ use crate::types::{
     BackupEntry, ConflictReport, CrashLogReport, GameId, Modpack, ModpackItem, ProfileInfo,
     SystemStatus,
 };
-use crate::ui::background_tasks::AsyncCoordinator;
+use crate::ui::background_tasks::{AsyncCoordinator, DownloadsScanTask};
+use crate::ui::get_mods_view::GetModsState;
 use crate::ui::load_order::LoadOrderState;
 use crate::ui::modals::{
     AddModsModalState, ApplyModalState, ArchiveBrowserState, CompareMergeModalState,
-    ConflictDiffState, PasteModalState, ShareModalState,
+    ConflictDiffState, DeleteModModalState, FolderOverwriteModalState, PasteModalState,
+    ShareModalState,
 };
 use crate::ui::theme::{apply_theme, install_fonts, palette};
 use crate::ui::views::{CrashLogState, LibraryState, ProfilesState, SettingsDraft};
@@ -27,6 +31,7 @@ use crate::ui::views::{CrashLogState, LibraryState, ProfilesState, SettingsDraft
 pub enum ActiveTab {
     Pack,
     Library,
+    GetMods,
     Profiles,
     CrashLog,
     Settings,
@@ -55,6 +60,8 @@ pub struct HaulPackApp {
     pub(crate) paste_modal: PasteModalState,
     pub(crate) apply_modal: ApplyModalState,
     pub(crate) add_mods_modal: AddModsModalState,
+    pub(crate) delete_mod_modal: DeleteModModalState,
+    pub(crate) folder_overwrite_modal: FolderOverwriteModalState,
     pub(crate) compare_merge_modal: CompareMergeModalState,
     pub(crate) archive_browser: ArchiveBrowserState,
     pub(crate) conflict_diff: Option<ConflictDiffState>,
@@ -74,6 +81,7 @@ pub struct HaulPackApp {
     pub(crate) last_title_game: Option<GameId>,
 
     pub(crate) library_state: LibraryState,
+    pub(crate) get_mods_state: GetModsState,
     pub(crate) profiles_state: ProfilesState,
     pub(crate) crash_log_state: CrashLogState,
     pub(crate) settings_draft: SettingsDraft,
@@ -133,16 +141,22 @@ impl HaulPackApp {
         let game_config = read_game_config(engine.paths.ets2_docs_dir.as_deref());
         let incompatible_mod_ids = engine.incompatible_mod_ids();
         let mods_by_norm_key = build_normalized_mod_index(&engine.mods_by_id);
-        let downloads_rx = if screenshot_out.is_none() {
+        let downloads_scan_task = if screenshot_out.is_none() {
             if let Some(dl_dir) = dirs::download_dir() {
                 let mods_snapshot = engine.mods_by_id.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let cancel_bg = Arc::clone(&cancel);
                 let (tx, rx) = mpsc::channel();
                 let ctx_wake = cc.egui_ctx.clone();
                 std::thread::spawn(move || {
-                    let _ = tx.send(scan_downloads_dir(&dl_dir, &mods_snapshot));
+                    let _ = tx.send(scan_downloads_dir_cancellable(
+                        &dl_dir,
+                        &mods_snapshot,
+                        Some(&cancel_bg),
+                    ));
                     ctx_wake.request_repaint();
                 });
-                Some(rx)
+                Some(DownloadsScanTask { rx, cancel, gen: 0 })
             } else {
                 None
             }
@@ -200,6 +214,8 @@ impl HaulPackApp {
             paste_modal: PasteModalState::default(),
             apply_modal: ApplyModalState::default(),
             add_mods_modal: AddModsModalState::default(),
+            delete_mod_modal: DeleteModModalState::default(),
+            folder_overwrite_modal: FolderOverwriteModalState::default(),
             compare_merge_modal: CompareMergeModalState::default(),
             archive_browser: ArchiveBrowserState::default(),
             conflict_diff: None,
@@ -208,9 +224,9 @@ impl HaulPackApp {
             inspect_note_draft: String::new(),
             inspect_note_loaded_for: None,
             downloads: Vec::new(),
-            scanning_downloads: downloads_rx.is_some(),
+            scanning_downloads: downloads_scan_task.is_some(),
             show_downloads: false,
-            tasks: AsyncCoordinator::new(downloads_rx, workshop_rx),
+            tasks: AsyncCoordinator::new(downloads_scan_task, workshop_rx),
             game_config,
             crash_log,
             incompatible_mod_ids,
@@ -218,6 +234,7 @@ impl HaulPackApp {
             confirm_delete_pack_id: None,
             last_title_game: None,
             library_state: LibraryState::default(),
+            get_mods_state: GetModsState::default(),
             profiles_state: ProfilesState::default(),
             crash_log_state: CrashLogState::default(),
             settings_draft: SettingsDraft::default(),
@@ -274,6 +291,8 @@ impl HaulPackApp {
             paste_modal: PasteModalState::default(),
             apply_modal: ApplyModalState::default(),
             add_mods_modal: AddModsModalState::default(),
+            delete_mod_modal: DeleteModModalState::default(),
+            folder_overwrite_modal: FolderOverwriteModalState::default(),
             compare_merge_modal: CompareMergeModalState::default(),
             archive_browser: ArchiveBrowserState::default(),
             conflict_diff: None,
@@ -292,6 +311,7 @@ impl HaulPackApp {
             confirm_delete_pack_id: None,
             last_title_game: None,
             library_state: LibraryState::default(),
+            get_mods_state: GetModsState::default(),
             profiles_state: ProfilesState::default(),
             crash_log_state: CrashLogState::default(),
             settings_draft: SettingsDraft::default(),
@@ -328,6 +348,13 @@ impl HaulPackApp {
             );
             return false;
         }
+        if self.tasks.has_active_mod_mutation() {
+            self.notify(
+                "Wait for or cancel the active mod install/download before switching games.",
+                true,
+            );
+            return false;
+        }
         if let Err(e) = self.engine.switch_game(target_game) {
             self.notify(e, true);
             return false;
@@ -359,6 +386,8 @@ impl HaulPackApp {
         self.share_modal.server_export_dir = None;
         self.share_modal.server_validation = None;
         self.apply_modal.open = false;
+        self.folder_overwrite_modal.open = false;
+        self.folder_overwrite_modal.collisions.clear();
         self.compare_merge_modal.open = false;
         self.conflict_diff = None;
         self.archive_browser = ArchiveBrowserState::default();
@@ -423,10 +452,180 @@ impl HaulPackApp {
             || self.paste_modal.open
             || self.apply_modal.open
             || self.add_mods_modal.open
+            || self.delete_mod_modal.open
+            || self.folder_overwrite_modal.open
             || self.compare_merge_modal.open
             || self.show_conflicts
             || self.inspect_mod_id.is_some()
             || self.show_downloads
+    }
+
+    pub(crate) fn open_delete_mod_modal(&mut self, package_id: &str) {
+        let Some(m) = self.engine.mods_by_id.get(package_id).cloned() else {
+            self.notify("Mod not found in library.", true);
+            return;
+        };
+        if m.source != crate::types::ModSource::Local {
+            self.notify(
+                "Steam Workshop mods are managed by Steam — open the Workshop page to unsubscribe.",
+                true,
+            );
+            return;
+        }
+        let referenced_packs = self.engine.packs_referencing_mod(&m.package_id);
+        let remove_from_packs = !referenced_packs.is_empty();
+        let game_running = self.engine.status().ets2_running;
+        self.status.ets2_running = game_running;
+        self.delete_mod_modal = DeleteModModalState {
+            open: true,
+            package_id: m.package_id,
+            display_name: m.display_name,
+            file_path: m.file_path,
+            size_bytes: m.size_bytes,
+            is_dir: m.archive_type == crate::types::ArchiveType::Directory,
+            referenced_packs,
+            remove_from_packs,
+            game_running,
+            error: None,
+        };
+    }
+
+    pub(crate) fn add_mods_to_pack_by_id(
+        &mut self,
+        pack_id: &str,
+        mods: Vec<crate::types::ModInfo>,
+    ) {
+        if mods.is_empty() {
+            return;
+        }
+        let Some(mut pack) = self
+            .packs
+            .iter()
+            .find(|p| p.id == pack_id)
+            .cloned()
+            .or_else(|| {
+                self.engine
+                    .store
+                    .get_pack(pack_id)
+                    .filter(|p| p.game == self.engine.paths.active_game)
+            })
+        else {
+            return;
+        };
+        let prev_items = pack.items.clone();
+        let mut changed = false;
+        for m in mods {
+            if !pack.items.iter().any(|i| i.package_id == m.package_id) {
+                pack.items.insert(
+                    0,
+                    ModpackItem {
+                        package_id: m.package_id,
+                        display_name: m.display_name,
+                        enabled: true,
+                        source: Some(m.source),
+                        workshop_id: m.workshop_id,
+                        version: Some(m.version),
+                        note: None,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if self.save_pack_update(pack, false) {
+            let h = self.history_by_pack.entry(pack_id.to_string()).or_default();
+            h.push(prev_items);
+            if h.len() > 20 {
+                h.remove(0);
+            }
+            self.future_by_pack
+                .entry(pack_id.to_string())
+                .or_default()
+                .clear();
+        }
+    }
+
+    pub(crate) fn reconcile_history_after_mod_delete(
+        &mut self,
+        affected_pack_ids: &[String],
+        removed_pkg_id: &str,
+    ) {
+        let should_strip = |item: &ModpackItem| -> bool {
+            if item.package_id == removed_pkg_id {
+                return true;
+            }
+            if item.workshop_id.is_some()
+                || item
+                    .package_id
+                    .to_ascii_lowercase()
+                    .starts_with("mod_workshop_package.")
+            {
+                return false;
+            }
+            item.package_id.eq_ignore_ascii_case(removed_pkg_id)
+                && !self.engine.mods_by_id.contains_key(&item.package_id)
+        };
+        for pack_id in affected_pack_ids {
+            let current_ids: Option<Vec<String>> = self
+                .packs
+                .iter()
+                .find(|p| p.id == *pack_id)
+                .map(|p| p.items.iter().map(|i| i.package_id.clone()).collect());
+            for stack in [
+                self.history_by_pack.get_mut(pack_id),
+                self.future_by_pack.get_mut(pack_id),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for snap in stack.iter_mut() {
+                    snap.retain(|item| !should_strip(item));
+                }
+                // Drop consecutive identical snapshots and any top snapshot equal to current pack
+                let mut deduped: Vec<Vec<ModpackItem>> = Vec::with_capacity(stack.len());
+                for snap in stack.drain(..) {
+                    let same_as_prev = deduped.last().is_some_and(|prev| {
+                        prev.len() == snap.len()
+                            && prev.iter().zip(snap.iter()).all(|(a, b)| {
+                                a.package_id == b.package_id && a.enabled == b.enabled
+                            })
+                    });
+                    if !same_as_prev {
+                        deduped.push(snap);
+                    }
+                }
+                if let Some(ref cur) = current_ids {
+                    while deduped.last().is_some_and(|last| {
+                        last.len() == cur.len()
+                            && last.iter().zip(cur.iter()).all(|(a, b)| a.package_id == *b)
+                    }) {
+                        deduped.pop();
+                    }
+                }
+                *stack = deduped;
+            }
+        }
+    }
+
+    pub(crate) fn handle_install_local_mods(&mut self, ctx: &egui::Context) {
+        let game_short = self.engine.paths.active_game.short_name();
+        if let Some(files) = rfd::FileDialog::new()
+            .add_filter(
+                format!("{game_short} Mod Archives"),
+                &["scs", "zip", "7z", "rar"],
+            )
+            .pick_files()
+        {
+            self.start_dropped_paths_install(ctx, files, self.add_mods_modal.open, false);
+        }
+    }
+
+    pub(crate) fn handle_install_mod_folder(&mut self, ctx: &egui::Context) {
+        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            self.start_dropped_paths_install(ctx, vec![folder], self.add_mods_modal.open, false);
+        }
     }
 
     pub(crate) fn select_pack(&mut self, pack_id: Option<String>, open_tab: bool) {
@@ -597,44 +796,6 @@ impl HaulPackApp {
             loaded_this_frame += 1;
         }
     }
-
-    pub(crate) fn handle_install_local_mods(&mut self) {
-        let game_short = self.engine.paths.active_game.short_name();
-        if let Some(files) = rfd::FileDialog::new()
-            .add_filter(format!("{game_short} Mod Archives"), &["scs", "zip"])
-            .pick_files()
-        {
-            match self.engine.install_local_mods(files) {
-                Ok(installed) => {
-                    let count = installed.len();
-                    if let Some(mut pack) = self.active_pack().cloned() {
-                        if self.add_mods_modal.open {
-                            for m in installed {
-                                if !pack.items.iter().any(|i| i.package_id == m.package_id) {
-                                    pack.items.insert(
-                                        0,
-                                        ModpackItem {
-                                            package_id: m.package_id,
-                                            display_name: m.display_name,
-                                            enabled: true,
-                                            source: Some(m.source),
-                                            workshop_id: m.workshop_id,
-                                            version: Some(m.version),
-                                            note: None,
-                                        },
-                                    );
-                                }
-                            }
-                            self.save_pack_update(pack, true);
-                        }
-                    }
-                    self.sync_ui_from_engine(None, false);
-                    self.notify(format!("Installed {count} mod(s)"), false);
-                }
-                Err(e) => self.notify(e, true),
-            }
-        }
-    }
 }
 
 impl eframe::App for HaulPackApp {
@@ -652,6 +813,7 @@ impl eframe::App for HaulPackApp {
         }
 
         self.poll_background_tasks(ctx);
+        self.check_downloads_folder_watch(ctx);
         self.check_open_modal_freshness(ctx);
 
         // Automated screenshot capture support for verification

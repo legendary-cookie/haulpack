@@ -5,7 +5,8 @@ use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use crate::ets2::engine::{open_external_url, UpdateCheckResult};
 use crate::ets2::game_config::GameConfigValues;
 use crate::types::{
-    AppSettings, BackupEntry, CrashLogReport, ModInfo, ModSource, ProfileInfo, SystemStatus,
+    evaluate_mod_compatibility, format_compat_tooltip, AppSettings, BackupEntry, CrashLogReport,
+    ModCompatStatus, ModInfo, ModSource, ProfileInfo, SystemStatus,
 };
 use crate::ui::icons::{icon_button, Icon};
 use crate::ui::load_order::render_mod_thumb;
@@ -22,10 +23,21 @@ pub enum SourceFilterTab {
     Local,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum CompatFilterTab {
+    #[default]
+    All,
+    Compatible,
+    Outdated,
+    Universal,
+    Unknown,
+}
+
 #[derive(Default)]
 pub struct LibraryState {
     pub query: String,
     pub source_filter: SourceFilterTab,
+    pub compat_filter: CompatFilterTab,
 }
 
 #[derive(Default)]
@@ -65,13 +77,16 @@ pub struct CrashLogState {
 
 pub enum ViewAction {
     InstallLocalMods,
+    InstallModFolder,
     RescanMods,
     OpenModsFolder,
+    OpenTrashFolder,
     OpenBackupsFolder,
     OpenDownloads,
     AddModToActivePack(ModInfo),
     RemoveModFromActivePack(String),
     InspectMod(String),
+    RequestDeleteMod(String),
     ImportProfile(String),
     CloneProfile {
         profile_id: String,
@@ -98,6 +113,7 @@ pub fn render_library_view(
     incompatible_ids: &HashSet<String>,
     downloads_count: usize,
     game_short_name: &str,
+    game_version: Option<&str>,
 ) -> Option<ViewAction> {
     let p = palette(ui.ctx());
     let mut action = None;
@@ -105,15 +121,22 @@ pub fn render_library_view(
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(p.display("Mod Library", 24.0, p.text_primary));
-            ui.label(
-                RichText::new(format!(
-                    "{} installed mods across Steam Workshop and local {} mod folder",
+            let compat_summary = match game_version {
+                Some(gv) if !incompatible_ids.is_empty() => format!(
+                    "{} installed mods · {} outdated for {game_short_name} {gv}",
                     mods.len(),
-                    game_short_name
-                ))
-                .size(12.0)
-                .color(p.text_muted),
-            );
+                    incompatible_ids.len()
+                ),
+                Some(gv) => format!(
+                    "{} installed mods · all declared manifests compatible with {game_short_name} {gv}",
+                    mods.len()
+                ),
+                None => format!(
+                    "{} installed mods · launch {game_short_name} once to detect game version compatibility",
+                    mods.len()
+                ),
+            };
+            ui.label(RichText::new(compat_summary).size(12.0).color(p.text_muted));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_action_button(ui, Icon::Refresh, "Rescan", ActionVariant::Primary, true)
@@ -135,6 +158,18 @@ pub fn render_library_view(
             }
             if icon_action_button(
                 ui,
+                Icon::Trash,
+                "Mod Trash",
+                ActionVariant::Secondary,
+                true,
+            )
+            .on_hover_text("Open recoverable Mod Trash folder (.haulpack_trash)")
+            .clicked()
+            {
+                action = Some(ViewAction::OpenTrashFolder);
+            }
+            if icon_action_button(
+                ui,
                 Icon::Folder,
                 "Mod Folder",
                 ActionVariant::Secondary,
@@ -146,8 +181,20 @@ pub fn render_library_view(
             }
             if icon_action_button(
                 ui,
+                Icon::Folder,
+                "Install Folder",
+                ActionVariant::Secondary,
+                true,
+            )
+            .on_hover_text("Pick an unpacked SCS mod folder to install")
+            .clicked()
+            {
+                action = Some(ViewAction::InstallModFolder);
+            }
+            if icon_action_button(
+                ui,
                 Icon::Plus,
-                "Install .scs / .zip",
+                "Install Files",
                 ActionVariant::Secondary,
                 true,
             )
@@ -177,6 +224,37 @@ pub fn render_library_view(
                     }
                 }
             }
+            match state.compat_filter {
+                CompatFilterTab::All => {}
+                CompatFilterTab::Compatible => {
+                    if evaluate_mod_compatibility(&m.compatible_versions, game_version)
+                        != ModCompatStatus::Compatible
+                    {
+                        return false;
+                    }
+                }
+                CompatFilterTab::Outdated => {
+                    if evaluate_mod_compatibility(&m.compatible_versions, game_version)
+                        != ModCompatStatus::Outdated
+                    {
+                        return false;
+                    }
+                }
+                CompatFilterTab::Universal => {
+                    if evaluate_mod_compatibility(&m.compatible_versions, game_version)
+                        != ModCompatStatus::Universal
+                    {
+                        return false;
+                    }
+                }
+                CompatFilterTab::Unknown => {
+                    if evaluate_mod_compatibility(&m.compatible_versions, game_version)
+                        != ModCompatStatus::GameVersionUnknown
+                    {
+                        return false;
+                    }
+                }
+            }
             if q.is_empty() {
                 return true;
             }
@@ -186,11 +264,11 @@ pub fn render_library_view(
         })
         .collect();
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.query)
                 .hint_text("Search by mod name, author, or category...")
-                .desired_width(340.0),
+                .desired_width(280.0),
         );
         if !state.query.is_empty()
             && icon_button(
@@ -212,6 +290,18 @@ pub fn render_library_view(
                 (SourceFilterTab::All, "All"),
                 (SourceFilterTab::Workshop, "Workshop"),
                 (SourceFilterTab::Local, "Local"),
+            ],
+            false,
+        );
+        segmented_control(
+            ui,
+            &mut state.compat_filter,
+            &[
+                (CompatFilterTab::All, "Any Status"),
+                (CompatFilterTab::Compatible, "Compatible"),
+                (CompatFilterTab::Outdated, "Outdated"),
+                (CompatFilterTab::Universal, "Any Ver"),
+                (CompatFilterTab::Unknown, "Ver ?"),
             ],
             false,
         );
@@ -284,14 +374,43 @@ pub fn render_library_view(
                                         if !ver_trimmed.is_empty() {
                                             quiet_badge(ui, &format!("v{ver_trimmed}"));
                                         }
-                                        if incompatible_ids.contains(&m.package_id) {
-                                            pill_badge(
-                                                ui,
-                                                "Outdated",
-                                                p.accent,
-                                                p.accent_dim,
-                                                p.accent_border,
-                                            );
+                                        let compat_status = evaluate_mod_compatibility(
+                                            &m.compatible_versions,
+                                            game_version,
+                                        );
+                                        let compat_tip = format_compat_tooltip(
+                                            &m.compatible_versions,
+                                            game_version,
+                                            game_short_name,
+                                        );
+                                        match compat_status {
+                                            ModCompatStatus::Outdated => {
+                                                pill_badge(
+                                                    ui,
+                                                    "Outdated",
+                                                    p.accent,
+                                                    p.accent_dim,
+                                                    p.accent_border,
+                                                )
+                                                .on_hover_text(compat_tip);
+                                            }
+                                            ModCompatStatus::Compatible => {
+                                                pill_badge(
+                                                    ui,
+                                                    "Compatible",
+                                                    p.emerald,
+                                                    p.emerald_dim,
+                                                    p.emerald_border,
+                                                )
+                                                .on_hover_text(compat_tip);
+                                            }
+                                            ModCompatStatus::GameVersionUnknown => {
+                                                quiet_badge(ui, "Ver ?").on_hover_text(compat_tip);
+                                            }
+                                            ModCompatStatus::Universal => {
+                                                quiet_badge(ui, "Any Ver")
+                                                    .on_hover_text(compat_tip);
+                                            }
                                         }
                                         if m.has_pending_workshop_update() {
                                             pill_badge(
@@ -362,11 +481,26 @@ pub fn render_library_view(
                                                 ));
                                             }
                                         }
-                                        if let Some(ref url) = m.workshop_url {
+                                        if m.source == ModSource::Local {
+                                            if icon_button(
+                                                ui,
+                                                Icon::Trash,
+                                                "Move mod to recoverable Mod Trash...",
+                                                p.text_muted,
+                                                p.crimson,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                action = Some(ViewAction::RequestDeleteMod(
+                                                    m.package_id.clone(),
+                                                ));
+                                            }
+                                        } else if let Some(ref url) = m.workshop_url {
                                             if icon_button(
                                                 ui,
                                                 Icon::ExternalLink,
-                                                "Open on Steam Workshop",
+                                                "Open / Unsubscribe on Steam Workshop",
                                                 p.text_muted,
                                                 p.text_primary,
                                                 true,

@@ -199,6 +199,50 @@ pub fn render_apply_modal(
                         });
                 }
 
+                if !diff.outdated_enabled.is_empty() {
+                    egui::Frame::NONE
+                        .fill(p.accent_dim)
+                        .stroke(Stroke::new(1.0_f32, p.accent_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let gv = diff
+                                .detected_game_version
+                                .as_deref()
+                                .unwrap_or("detected version");
+                            ui.label(p.semibold(
+                                format!(
+                                    "Version warning (non-blocking): {} enabled mod(s) do not list {game_short_name} {gv} as compatible:",
+                                    diff.outdated_enabled.len()
+                                ),
+                                12.0,
+                                p.accent,
+                            ));
+                            for m in diff.outdated_enabled.iter().take(6) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "• {} (declares: {})",
+                                        m.display_name,
+                                        m.compatible_versions.join(", ")
+                                    ))
+                                    .size(11.0)
+                                    .color(p.text_primary),
+                                );
+                            }
+                            if diff.outdated_enabled.len() > 6 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "...and {} more outdated mod(s)",
+                                        diff.outdated_enabled.len() - 6
+                                    ))
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                                );
+                            }
+                        });
+                }
+
                 if !diff.recovery_warnings.is_empty() {
                     egui::Frame::NONE
                         .fill(p.accent_dim)

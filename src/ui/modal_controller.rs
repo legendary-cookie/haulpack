@@ -13,10 +13,10 @@ use crate::types::ModpackItem;
 use crate::ui::app::HaulPackApp;
 use crate::ui::modals::{
     render_add_mods_modal, render_apply_modal, render_compare_merge_modal, render_conflict_modal,
-    render_downloads_modal, render_mod_details_modal, render_paste_modal, render_share_modal,
-    ModalAction,
+    render_delete_mod_modal, render_downloads_modal, render_folder_overwrite_modal,
+    render_mod_details_modal, render_paste_modal, render_share_modal, ModalAction,
 };
-use crate::ui::theme::palette;
+use crate::ui::theme::{danger_button, palette};
 
 impl HaulPackApp {
     pub(crate) fn render_modals(&mut self, ctx: &egui::Context) {
@@ -488,8 +488,76 @@ impl HaulPackApp {
                         }
                     }
                 }
+                ModalAction::RequestDeleteMod(pkg_id) => {
+                    self.inspect_mod_id = None;
+                    self.open_delete_mod_modal(&pkg_id);
+                }
                 _ => {}
             }
+        }
+
+        if let Some(act) = render_delete_mod_modal(
+            ctx,
+            &mut self.delete_mod_modal,
+            self.engine.paths.active_game.short_name(),
+        ) {
+            match act {
+                ModalAction::RecheckDeleteModStatus => {
+                    let running = self.engine.status().ets2_running;
+                    self.status.ets2_running = running;
+                    self.delete_mod_modal.game_running = running;
+                    if !running {
+                        self.delete_mod_modal.error = None;
+                    }
+                }
+                ModalAction::OpenTrashFolder => {
+                    if let Err(e) = self.engine.open_folder("trash") {
+                        self.notify(e, true);
+                    }
+                }
+                ModalAction::ConfirmDeleteMod {
+                    package_id,
+                    remove_from_packs,
+                } => match self.engine.delete_local_mod(&package_id, remove_from_packs) {
+                    Ok(res) => {
+                        self.delete_mod_modal.open = false;
+                        self.delete_mod_modal.error = None;
+                        self.sync_ui_from_engine(Some(ctx), true);
+                        if !res.affected_pack_ids.is_empty() {
+                            self.reconcile_history_after_mod_delete(
+                                &res.affected_pack_ids,
+                                &res.package_id,
+                            );
+                        }
+                        let pack_note = if res.removed_from_packs > 0 {
+                            format!(" and removed from {} pack(s)", res.removed_from_packs)
+                        } else {
+                            String::new()
+                        };
+                        self.notify(
+                            format!(
+                                "Moved \"{}\" to Mod Trash (.haulpack_trash){pack_note}",
+                                res.display_name
+                            ),
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        self.delete_mod_modal.game_running = self.engine.status().ets2_running;
+                        self.delete_mod_modal.error = Some(e);
+                        self.sync_ui_from_engine(None, false);
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        if let Some(ModalAction::ConfirmFolderOverwrite {
+            paths,
+            add_to_active_pack,
+        }) = render_folder_overwrite_modal(ctx, &mut self.folder_overwrite_modal)
+        {
+            self.start_dropped_paths_install(ctx, paths, add_to_active_pack, true);
         }
 
         if let Some(act) = render_downloads_modal(
@@ -501,45 +569,12 @@ impl HaulPackApp {
             match act {
                 ModalAction::InstallDownload(idx) => {
                     if let Some(cand) = self.downloads.get(idx).cloned() {
-                        match self.engine.install_download(&cand) {
-                            Ok(installed) => {
-                                let count = installed.len();
-                                self.sync_ui_from_engine(Some(ctx), false);
-                                self.notify(
-                                    format!("Installed/updated {count} mod(s) from Downloads"),
-                                    false,
-                                );
-                            }
-                            Err(e) => self.notify(e, true),
-                        }
+                        self.start_downloads_batch_install(ctx, vec![cand], true);
                     }
                 }
                 ModalAction::InstallAllDownloads => {
                     let cands = self.downloads.clone();
-                    let mut total = 0usize;
-                    let mut errors = Vec::new();
-                    for cand in &cands {
-                        match self.engine.install_download(cand) {
-                            Ok(installed) => total += installed.len(),
-                            Err(e) => errors.push(format!("{}: {e}", cand.file_name)),
-                        }
-                    }
-                    self.sync_ui_from_engine(Some(ctx), false);
-                    if errors.is_empty() {
-                        self.notify(
-                            format!("Installed/updated {total} mod(s) from Downloads"),
-                            false,
-                        );
-                    } else {
-                        self.notify(
-                            format!(
-                                "Installed {total} mod(s); {} failed ({})",
-                                errors.len(),
-                                errors[0]
-                            ),
-                            true,
-                        );
-                    }
+                    self.start_downloads_batch_install(ctx, cands, true);
                 }
                 _ => {}
             }
@@ -580,7 +615,7 @@ impl HaulPackApp {
                         self.save_pack_update(pack, true);
                     }
                 }
-                ModalAction::InstallLocalMods => self.handle_install_local_mods(),
+                ModalAction::InstallLocalMods => self.handle_install_local_mods(ctx),
                 _ => {}
             }
         }
@@ -602,11 +637,21 @@ impl HaulPackApp {
                                 .corner_radius(CornerRadius::same(14))
                                 .inner_margin(Margin::same(28))
                                 .show(ui, |ui| {
-                                    ui.label(p.display(
-                                        "Drop .scs or .zip files to install",
-                                        19.0,
-                                        p.accent,
-                                    ));
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(p.display(
+                                            "Drop .scs, .zip, .7z, .rar, or mod folders to install",
+                                            18.5,
+                                            p.accent,
+                                        ));
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Nested bundles are unpacked automatically and added to your active modpack.",
+                                            )
+                                            .size(12.0)
+                                            .color(p.text_muted),
+                                        );
+                                    });
                                 });
                         });
                     });
@@ -618,43 +663,59 @@ impl HaulPackApp {
                 .dropped_files
                 .iter()
                 .filter_map(|f| f.path.clone())
-                .filter(|path| {
-                    path.extension()
-                        .map(|e| {
-                            let s = e.to_string_lossy().to_lowercase();
-                            s == "scs" || s == "zip"
-                        })
-                        .unwrap_or(false)
-                })
                 .collect()
         });
         if !dropped_paths.is_empty() {
-            match self.engine.install_local_mods(dropped_paths) {
-                Ok(installed) => {
-                    let count = installed.len();
-                    if let Some(mut pack) = self.active_pack().cloned() {
-                        for m in installed {
-                            if !pack.items.iter().any(|i| i.package_id == m.package_id) {
-                                pack.items.insert(
-                                    0,
-                                    ModpackItem {
-                                        package_id: m.package_id,
-                                        display_name: m.display_name,
-                                        enabled: true,
-                                        source: Some(m.source),
-                                        workshop_id: m.workshop_id,
-                                        version: Some(m.version),
-                                        note: None,
-                                    },
-                                );
-                            }
-                        }
-                        self.save_pack_update(pack, true);
-                    }
-                    self.sync_ui_from_engine(None, false);
-                    self.notify(format!("Installed {count} dropped mod(s)"), false);
-                }
-                Err(e) => self.notify(e, true),
+            self.start_dropped_paths_install(ctx, dropped_paths, true, false);
+        }
+
+        // Non-blocking background local installation banner
+        if let Some(ref task) = self.tasks.local_install_task {
+            let committing = task.committing.load(std::sync::atomic::Ordering::SeqCst);
+            let cancelling = task.cancel.load(std::sync::atomic::Ordering::SeqCst);
+            let label = task.label.clone();
+            let mut cancel_clicked = false;
+            egui::Area::new(egui::Id::new("bg_local_install_banner"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -56.0])
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.5_f32, p.accent))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(14, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let status_txt = if committing {
+                                    format!("Finalizing {label}...")
+                                } else if cancelling {
+                                    format!("Cancelling {label}...")
+                                } else {
+                                    format!("Installing {label}...")
+                                };
+                                ui.label(p.semibold(status_txt, 12.5, p.text_primary));
+                                ui.add_space(10.0);
+                                let btn_lbl = if committing {
+                                    "Finishing..."
+                                } else if cancelling {
+                                    "Cancelling..."
+                                } else {
+                                    "Cancel"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !committing && !cancelling,
+                                        danger_button(ctx, btn_lbl),
+                                    )
+                                    .clicked()
+                                {
+                                    cancel_clicked = true;
+                                }
+                            });
+                        });
+                });
+            if cancel_clicked {
+                self.cancel_local_install();
             }
         }
     }

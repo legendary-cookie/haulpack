@@ -1,5 +1,6 @@
 pub mod app;
 mod background_tasks;
+pub mod get_mods_view;
 pub mod icons;
 pub mod load_order;
 mod modal_controller;

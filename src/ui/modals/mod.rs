@@ -9,8 +9,8 @@ pub use apply_modal::render_apply_modal;
 pub use conflict_modal::compute_line_diff_detailed;
 pub use conflict_modal::render_conflict_modal;
 pub use library_modals::{
-    render_add_mods_modal, render_compare_merge_modal, render_downloads_modal,
-    render_mod_details_modal,
+    render_add_mods_modal, render_compare_merge_modal, render_delete_mod_modal,
+    render_downloads_modal, render_folder_overwrite_modal, render_mod_details_modal,
 };
 pub use paste_modal::render_paste_modal;
 pub use share_modal::render_share_modal;
@@ -145,6 +145,27 @@ pub struct AddModsModalState {
     pub source_filter: SourceFilterTab,
 }
 
+#[derive(Default)]
+pub struct DeleteModModalState {
+    pub open: bool,
+    pub package_id: String,
+    pub display_name: String,
+    pub file_path: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub referenced_packs: Vec<(String, String)>,
+    pub remove_from_packs: bool,
+    pub game_running: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct FolderOverwriteModalState {
+    pub open: bool,
+    pub collisions: Vec<(PathBuf, String)>,
+    pub add_to_active_pack: bool,
+}
+
 pub enum ModalAction {
     Notify(String, bool),
     ImportNewPack {
@@ -182,6 +203,17 @@ pub enum ModalAction {
         overridden_package_id: String,
     },
     RecheckApplyStatus,
+    RequestDeleteMod(String),
+    ConfirmDeleteMod {
+        package_id: String,
+        remove_from_packs: bool,
+    },
+    RecheckDeleteModStatus,
+    OpenTrashFolder,
+    ConfirmFolderOverwrite {
+        paths: Vec<PathBuf>,
+        add_to_active_pack: bool,
+    },
     MergeMissingBottom(Vec<ModpackItem>),
     PrependAsTopLayer(Vec<ModpackItem>),
 }

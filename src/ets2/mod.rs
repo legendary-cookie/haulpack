@@ -7,6 +7,7 @@ pub mod engine;
 pub mod game_config;
 pub mod hashfs;
 pub mod mod_scanner;
+pub mod mod_sources;
 pub mod profile_clone;
 pub mod server_packages;
 pub mod share_codec;

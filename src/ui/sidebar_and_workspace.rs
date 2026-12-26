@@ -3,10 +3,11 @@ use std::sync::mpsc;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 
-use crate::ets2::engine::check_for_updates;
+use crate::ets2::engine::{check_for_updates, open_external_url};
 use crate::ets2::game_config::apply_recommended_game_config_for_game;
 use crate::types::{GameId, ModpackItem};
 use crate::ui::app::{ActiveTab, HaulPackApp};
+use crate::ui::get_mods_view::{render_get_mods_view, GetModsAction};
 use crate::ui::icons::{icon_button, paint_icon, Icon};
 use crate::ui::load_order::{render_load_order, LoadOrderAction};
 use crate::ui::modals::ApplyModalState;
@@ -199,6 +200,18 @@ impl HaulPackApp {
                     Icon::Library,
                     "Mod Library",
                     Some(self.status.mod_count),
+                    false,
+                );
+                let dl_badge = if self.downloads.is_empty() {
+                    None
+                } else {
+                    Some(self.downloads.len())
+                };
+                nav_btn(
+                    ActiveTab::GetMods,
+                    Icon::Download,
+                    "Get Mods",
+                    dl_badge,
                     false,
                 );
                 nav_btn(
@@ -541,6 +554,7 @@ impl HaulPackApp {
                             .map(|pk| pk.items.iter().map(|i| i.package_id.clone()).collect())
                             .unwrap_or_default();
                         let incompat_ids = &self.incompatible_mod_ids;
+                        let game_ver = self.status.ets2_version.as_deref();
                         if let Some(act) = render_library_view(
                             ui,
                             &mut self.library_state,
@@ -551,9 +565,15 @@ impl HaulPackApp {
                             incompat_ids,
                             self.downloads.len(),
                             self.engine.paths.active_game.short_name(),
+                            game_ver,
                         ) {
                             match act {
-                                ViewAction::InstallLocalMods => self.handle_install_local_mods(),
+                                ViewAction::InstallLocalMods => {
+                                    self.handle_install_local_mods(ctx);
+                                }
+                                ViewAction::InstallModFolder => {
+                                    self.handle_install_mod_folder(ctx);
+                                }
                                 ViewAction::OpenDownloads => {
                                     self.spawn_downloads_scan(ctx);
                                     self.show_downloads = true;
@@ -568,8 +588,16 @@ impl HaulPackApp {
                                         self.notify(e, true);
                                     }
                                 }
+                                ViewAction::OpenTrashFolder => {
+                                    if let Err(e) = self.engine.open_folder("trash") {
+                                        self.notify(e, true);
+                                    }
+                                }
                                 ViewAction::InspectMod(pkg_id) => {
                                     self.inspect_mod_id = Some(pkg_id);
+                                }
+                                ViewAction::RequestDeleteMod(pkg_id) => {
+                                    self.open_delete_mod_modal(&pkg_id);
                                 }
                                 ViewAction::AddModToActivePack(m) => {
                                     if let Some(mut pack) = active_pack_snap {
@@ -599,6 +627,62 @@ impl HaulPackApp {
                                 }
                                 ViewAction::Notify(m, err) => self.notify(m, err),
                                 _ => {}
+                            }
+                        }
+                    }
+                    ActiveTab::GetMods => {
+                        let local_installing = self.tasks.local_install_task.is_some();
+                        if let Some(act) = render_get_mods_view(
+                            ui,
+                            &mut self.get_mods_state,
+                            self.engine.paths.active_game,
+                            &self.downloads,
+                            self.scanning_downloads,
+                            local_installing,
+                        ) {
+                            match act {
+                                GetModsAction::OpenExternalUrl(url) => {
+                                    if let Err(e) = open_external_url(&url) {
+                                        self.notify(e, true);
+                                    }
+                                }
+                                GetModsAction::DownloadDirectUrl {
+                                    url,
+                                    allow_overwrite,
+                                } => {
+                                    self.start_direct_url_download(ctx, url, allow_overwrite);
+                                }
+                                GetModsAction::CancelDirectDownload => {
+                                    self.cancel_direct_url_download();
+                                }
+                                GetModsAction::InstallDownload(idx) => {
+                                    if let Some(cand) = self.downloads.get(idx).cloned() {
+                                        self.start_downloads_batch_install(ctx, vec![cand], true);
+                                    }
+                                }
+                                GetModsAction::InstallAllDownloads => {
+                                    let cands = self.downloads.clone();
+                                    self.start_downloads_batch_install(ctx, cands, true);
+                                }
+                                GetModsAction::RescanDownloads => {
+                                    self.spawn_downloads_scan(ctx);
+                                }
+                                GetModsAction::InstallLocalFiles => {
+                                    self.handle_install_local_mods(ctx);
+                                }
+                                GetModsAction::InstallModFolder => {
+                                    self.handle_install_mod_folder(ctx);
+                                }
+                                GetModsAction::OpenModsFolder => {
+                                    if let Err(e) = self.engine.open_folder("mods") {
+                                        self.notify(e, true);
+                                    }
+                                }
+                                GetModsAction::OpenTrashFolder => {
+                                    if let Err(e) = self.engine.open_folder("trash") {
+                                        self.notify(e, true);
+                                    }
+                                }
                             }
                         }
                     }
@@ -697,14 +781,29 @@ impl HaulPackApp {
                                     self.set_theme(ctx, light);
                                 }
                                 ViewAction::SaveSettings(next) => {
-                                    match self.engine.save_settings(next) {
-                                        Ok(_) => {
-                                            self.downloads.clear();
-                                            self.sync_ui_from_engine(Some(ctx), true);
-                                            self.spawn_workshop_fetch(ctx);
-                                            self.notify("Settings saved & rescanned", false);
+                                    let next_paths =
+                                        crate::ets2::discovery::discover_ets2_paths(&next);
+                                    let mod_dir_changed = next_paths.local_mod_dir
+                                        != self.engine.paths.local_mod_dir
+                                        || next.active_game != self.engine.paths.active_game;
+                                    if mod_dir_changed && self.tasks.has_active_mod_mutation() {
+                                        self.notify(
+                                            "Wait for or cancel the active mod download/install before changing mod directories.",
+                                            true,
+                                        );
+                                    } else {
+                                        match self.engine.save_settings(next) {
+                                            Ok(_) => {
+                                                if mod_dir_changed {
+                                                    self.tasks.bump_settings();
+                                                }
+                                                self.downloads.clear();
+                                                self.sync_ui_from_engine(Some(ctx), true);
+                                                self.spawn_workshop_fetch(ctx);
+                                                self.notify("Settings saved & rescanned", false);
+                                            }
+                                            Err(e) => self.notify(e, true),
                                         }
-                                        Err(e) => self.notify(e, true),
                                     }
                                 }
                                 ViewAction::ApplyRecommendedConfig => {
@@ -1215,6 +1314,7 @@ impl HaulPackApp {
                             &self.textures,
                             &self.pack_filter,
                             self.engine.paths.active_game.short_name(),
+                            self.status.ets2_version.as_deref(),
                         ) {
                             match act {
                                 LoadOrderAction::UpdateItems(next_items) => {

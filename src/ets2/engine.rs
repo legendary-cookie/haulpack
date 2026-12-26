@@ -23,9 +23,12 @@ use crate::ets2::discovery::{
     collect_known_workshop_titles, discover_ets2_paths, discover_profiles, is_ets2_running,
     DiscoveredPaths,
 };
+#[cfg(test)]
+use crate::ets2::downloads::{classify_download_path, install_download_candidate};
 use crate::ets2::downloads::{
-    check_duplicate_destinations, commit_staged_files, install_download_candidate,
-    DownloadCandidate,
+    classify_download_path_cancellable, cleanup_orphan_mod_staging,
+    install_download_candidate_cancellable, planned_destination_names, with_mod_dir_lock,
+    DownloadCandidate, DownloadKind,
 };
 use crate::ets2::game_config::validate_launch_args;
 #[cfg(windows)]
@@ -34,6 +37,10 @@ use crate::ets2::hashfs::{
     is_symlink_or_reparse_meta, is_valid_sha256_fingerprint, DiskProbe, FileIdentity,
 };
 use crate::ets2::mod_scanner::{get_mod_icon_bytes, scan_all_mods, CachedMod};
+use crate::ets2::mod_sources::{
+    is_symlink_or_reparse_point, move_mod_to_quarantine, quarantine_dir_for_local_mod_dir,
+    rollback_quarantined_mod, validate_curated_external_url, QuarantinedMod,
+};
 use crate::ets2::profile_clone::{cleanup_orphan_clone_staging, hex_encode_lower};
 use crate::ets2::server_packages::{
     package_validated_server_bundle, validate_server_packages_dir, ServerExportValidation,
@@ -55,9 +62,12 @@ pub use crate::ets2::verification::{
     run_hash_jobs, EphemeralHash, HashJob, HashJobResult,
 };
 use crate::store::PackStore;
+#[cfg(test)]
+use crate::types::DroppedInstallReport;
 use crate::types::{
-    AppSettings, ApplyDiffResult, ApplyProfileResult, BackupEntry, ConflictReport, CrashLogReport,
-    GameId, ModInfo, Modpack, ModpackItem, ProfileActiveMod, ProfileInfo, ProfileLabelChange,
+    evaluate_mod_compatibility, AppSettings, ApplyDiffResult, ApplyProfileResult, BackupEntry,
+    ConflictReport, CrashLogReport, DeleteModResult, GameId, ModCompatStatus, ModInfo, ModSource,
+    Modpack, ModpackItem, OutdatedApplyMod, ProfileActiveMod, ProfileInfo, ProfileLabelChange,
     ShareExportResult, ShareImportPreview, SystemStatus,
 };
 
@@ -1076,6 +1086,206 @@ pub fn profile_id_matches(profile_id: &str, query_id: &str, game: GameId) -> boo
     false
 }
 
+pub(crate) struct RawBatchInstallReport {
+    pub installed_stems: Vec<String>,
+    pub already_stems: Vec<String>,
+    pub folder_collisions: Vec<(PathBuf, String)>,
+    pub errors: Vec<String>,
+    pub cancelled: bool,
+    pub any_committed: bool,
+}
+
+/// Inspects planned destination filenames across an entire candidate batch.
+/// Any destination basename produced by two or more candidates (case-insensitively) marks ALL
+/// colliding candidates as skipped with an explicit error so batch installs never silently
+/// overwrite or downgrade mods.
+fn partition_batch_destination_collisions(
+    cands: &[DownloadCandidate],
+) -> (Vec<usize>, Vec<String>) {
+    let mut dest_sources: HashMap<String, Vec<(usize, String, String)>> = HashMap::new();
+    let mut plan_failed: HashSet<usize> = HashSet::new();
+    let mut errors = Vec::new();
+
+    for (idx, cand) in cands.iter().enumerate() {
+        match planned_destination_names(cand) {
+            Ok(names) => {
+                for name in names {
+                    dest_sources
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .push((idx, name, cand.file_name.clone()));
+                }
+            }
+            Err(e) => {
+                plan_failed.insert(idx);
+                errors.push(format!("{}: {e}", cand.file_name));
+            }
+        }
+    }
+
+    let mut colliding_indices: HashSet<usize> = plan_failed;
+    let mut collision_keys: Vec<String> = dest_sources
+        .iter()
+        .filter(|(_, entries)| entries.len() > 1)
+        .map(|(k, _)| k.clone())
+        .collect();
+    collision_keys.sort();
+    for key in collision_keys {
+        if let Some(entries) = dest_sources.get(&key) {
+            let dest_label = &entries[0].1;
+            let mut src_names = Vec::new();
+            for (idx, _, src) in entries {
+                colliding_indices.insert(*idx);
+                if !src_names.contains(src) {
+                    src_names.push(src.clone());
+                }
+            }
+            errors.push(format!(
+                "Skipped ambiguous duplicate destination '{dest_label}' produced by multiple items ({}). Install the desired version individually.",
+                src_names.join(", ")
+            ));
+        }
+    }
+
+    let allowed: Vec<usize> = (0..cands.len())
+        .filter(|idx| !colliding_indices.contains(idx))
+        .collect();
+    (allowed, errors)
+}
+
+pub(crate) fn install_downloads_batch_into_dir(
+    local_dir: &Path,
+    cands: &[DownloadCandidate],
+    allow_folder_overwrite: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    committing: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<RawBatchInstallReport, String> {
+    fs::create_dir_all(local_dir).map_err(|e| e.to_string())?;
+    let (allowed, mut errors) = partition_batch_destination_collisions(cands);
+    let mut installed_stems = Vec::new();
+    let mut folder_collisions = Vec::new();
+    let mut cancelled = false;
+    let mut any_committed = false;
+
+    for idx in allowed {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+            cancelled = true;
+            break;
+        }
+        let cand = &cands[idx];
+        let allow_ov = match cand.kind {
+            DownloadKind::ModFolder => allow_folder_overwrite,
+            _ => true,
+        };
+        match install_download_candidate_cancellable(cand, local_dir, allow_ov, cancel, committing)
+        {
+            Ok(stems) => {
+                if !stems.is_empty() {
+                    any_committed = true;
+                }
+                installed_stems.extend(stems);
+            }
+            Err(e) if e.starts_with("OVERWRITE_COLLISION:") => {
+                folder_collisions.push((cand.file_path.clone(), cand.file_name.clone()));
+            }
+            Err(e) if e.contains("cancelled") || e.contains("Cancelled") => {
+                cancelled = true;
+                break;
+            }
+            Err(e) => errors.push(format!("{}: {e}", cand.file_name)),
+        }
+    }
+
+    Ok(RawBatchInstallReport {
+        installed_stems,
+        already_stems: Vec::new(),
+        folder_collisions,
+        errors,
+        cancelled,
+        any_committed,
+    })
+}
+
+pub(crate) fn install_dropped_paths_into_dir(
+    local_dir: &Path,
+    existing_mods: &HashMap<String, ModInfo>,
+    paths: Vec<PathBuf>,
+    allow_folder_overwrite: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    committing: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<RawBatchInstallReport, String> {
+    fs::create_dir_all(local_dir).map_err(|e| e.to_string())?;
+    let local_dir_canon = fs::canonicalize(local_dir).ok();
+
+    let mut to_install: Vec<DownloadCandidate> = Vec::new();
+    let mut already_stems: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut cancelled = false;
+
+    for path in paths {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+            cancelled = true;
+            break;
+        }
+        match classify_download_path_cancellable(&path, existing_mods, cancel, false) {
+            Err(e) if e.contains("cancelled") || e.contains("Cancelled") => {
+                cancelled = true;
+                break;
+            }
+            Err(e) => errors.push(e),
+            Ok(cand) => {
+                let is_already_in_mod_dir = matches!(
+                    cand.kind,
+                    DownloadKind::ScsMod | DownloadKind::ZipMod | DownloadKind::ModFolder
+                ) && local_dir_canon.as_ref().is_some_and(|ld| {
+                    let dest = local_dir.join(&cand.file_name);
+                    match (fs::canonicalize(&cand.file_path), fs::canonicalize(&dest)) {
+                        (Ok(a), Ok(b)) => a == b && a.parent() == Some(ld.as_path()),
+                        _ => false,
+                    }
+                });
+                if is_already_in_mod_dir {
+                    let stem = if matches!(cand.kind, DownloadKind::ModFolder) {
+                        cand.file_name.clone()
+                    } else {
+                        Path::new(&cand.file_name)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| cand.file_name.clone())
+                    };
+                    already_stems.push(stem);
+                } else {
+                    to_install.push(cand);
+                }
+            }
+        }
+    }
+
+    if cancelled {
+        return Ok(RawBatchInstallReport {
+            installed_stems: Vec::new(),
+            already_stems,
+            folder_collisions: Vec::new(),
+            errors,
+            cancelled: true,
+            any_committed: false,
+        });
+    }
+
+    let mut batch_res = install_downloads_batch_into_dir(
+        local_dir,
+        &to_install,
+        allow_folder_overwrite,
+        cancel,
+        committing,
+    )?;
+    batch_res.already_stems = already_stems;
+    let mut combined_errors = errors;
+    combined_errors.extend(batch_res.errors);
+    batch_res.errors = combined_errors;
+    Ok(batch_res)
+}
+
 pub struct Engine {
     pub store: PackStore,
     pub paths: DiscoveredPaths,
@@ -1123,6 +1333,9 @@ impl Engine {
         if run_orphan_cleanup {
             if let Some(ref docs) = paths.ets2_docs_dir {
                 cleanup_orphan_clone_staging(docs);
+            }
+            if let Some(ref local_mods) = paths.local_mod_dir {
+                cleanup_orphan_mod_staging(local_mods);
             }
             recovery_warnings = recover_all_pending_applies(&store.data_dir);
         }
@@ -1277,6 +1490,7 @@ impl Engine {
             .collect();
     }
 
+    #[cfg(test)]
     pub fn install_download(&mut self, cand: &DownloadCandidate) -> Result<Vec<ModInfo>, String> {
         let local_dir = self
             .paths
@@ -1289,6 +1503,20 @@ impl Engine {
             .into_iter()
             .filter_map(|id| self.mods_by_id.get(&id).cloned())
             .collect())
+    }
+
+    #[cfg(test)]
+    pub fn install_downloads_batch(
+        &mut self,
+        cands: &[DownloadCandidate],
+    ) -> Result<DroppedInstallReport, String> {
+        let local_dir = self
+            .paths
+            .local_mod_dir
+            .clone()
+            .ok_or_else(|| "Local mod directory is not configured.".to_string())?;
+        let raw = install_downloads_batch_into_dir(&local_dir, cands, false, None, None)?;
+        Ok(self.finalize_raw_batch_install(raw))
     }
 
     pub fn status(&self) -> SystemStatus {
@@ -1339,62 +1567,271 @@ impl Engine {
         get_mod_icon_bytes(mod_info, icon_rel)
     }
 
-    pub fn install_local_mods(&mut self, paths: Vec<PathBuf>) -> Result<Vec<ModInfo>, String> {
+    #[cfg(test)]
+    fn finalize_raw_batch_install(&mut self, raw: RawBatchInstallReport) -> DroppedInstallReport {
+        if !raw.installed_stems.is_empty() {
+            self.refresh();
+        }
+        let mut seen_inst = HashSet::new();
+        let installed: Vec<ModInfo> = raw
+            .installed_stems
+            .into_iter()
+            .filter(|id| seen_inst.insert(id.clone()))
+            .filter_map(|id| self.mods_by_id.get(&id).cloned())
+            .collect();
+        let mut seen_already = HashSet::new();
+        let already_in_mod_dir: Vec<ModInfo> = raw
+            .already_stems
+            .into_iter()
+            .filter(|id| !seen_inst.contains(id) && seen_already.insert(id.clone()))
+            .filter_map(|id| self.mods_by_id.get(&id).cloned())
+            .collect();
+        DroppedInstallReport {
+            installed,
+            already_in_mod_dir,
+            folder_collisions: raw.folder_collisions,
+            errors: raw.errors,
+        }
+    }
+
+    /// Installs any combination of dropped/picked `.scs`, `.zip`, nested `.zip` bundles,
+    /// `.7z`, `.rar` archives, and unpacked SCS mod folders into the active game's `mod/` folder.
+    /// Rejects ambiguous batch-wide destination collisions and refuses to silently replace
+    /// existing non-empty mod folders unless `allow_folder_overwrite` is true.
+    #[cfg(test)]
+    pub fn install_dropped_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+    ) -> Result<DroppedInstallReport, String> {
+        self.install_dropped_paths_with_overwrite(paths, false)
+    }
+
+    #[cfg(test)]
+    pub fn install_dropped_paths_with_overwrite(
+        &mut self,
+        paths: Vec<PathBuf>,
+        allow_folder_overwrite: bool,
+    ) -> Result<DroppedInstallReport, String> {
         let local_dir = self
             .paths
             .local_mod_dir
             .clone()
             .ok_or_else(|| "Local mod directory is not configured.".to_string())?;
-        fs::create_dir_all(&local_dir).map_err(|e| e.to_string())?;
+        let raw = install_dropped_paths_into_dir(
+            &local_dir,
+            &self.mods_by_id,
+            paths,
+            allow_folder_overwrite,
+            None,
+            None,
+        )?;
+        Ok(self.finalize_raw_batch_install(raw))
+    }
 
-        let valid_paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
-        let entry_names: Vec<String> = valid_paths
-            .iter()
-            .filter_map(|p| p.to_str().map(str::to_string))
-            .collect();
-        check_duplicate_destinations(&entry_names)?;
+    /// Matches a modpack item against a local mod `target_pkg_id` without falsely matching
+    /// Steam Workshop entries or distinct case-sensitive sibling local mods on Linux.
+    fn local_mod_item_matches(&self, item: &ModpackItem, target_pkg_id: &str) -> bool {
+        if item.package_id == target_pkg_id {
+            return true;
+        }
+        if item.workshop_id.is_some()
+            || item
+                .package_id
+                .to_ascii_lowercase()
+                .starts_with("mod_workshop_package.")
+        {
+            return false;
+        }
+        // Only apply case-insensitive fallback when `item.package_id` does not resolve to its
+        // own distinct scanned mod entry (e.g., Linux `Truck.scs` vs `truck.scs`).
+        item.package_id.eq_ignore_ascii_case(target_pkg_id)
+            && !self.mods_by_id.contains_key(&item.package_id)
+    }
 
-        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for src in valid_paths {
-            let Some(file_name) = src.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let lower = file_name.to_lowercase();
-            if !lower.ends_with(".scs") && !lower.ends_with(".zip") {
-                for (tmp, _) in &staged {
-                    let _ = fs::remove_file(tmp);
-                }
-                return Err(format!(
-                    "Unsupported file type: {file_name}. Only .scs and .zip are supported."
-                ));
-            }
-            let dest = local_dir.join(file_name);
-            let tmp = local_dir.join(format!("{file_name}.{}.tmp", Uuid::new_v4()));
-            if let Err(e) = fs::copy(&src, &tmp) {
-                let _ = fs::remove_file(&tmp);
-                for (t, _) in &staged {
-                    let _ = fs::remove_file(t);
-                }
-                return Err(e.to_string());
-            }
-            staged.push((tmp, dest));
+    /// Lists saved modpacks for the active game that reference local mod `package_id`.
+    pub fn packs_referencing_mod(&self, package_id: &str) -> Vec<(String, String)> {
+        if package_id.trim().is_empty() {
+            return Vec::new();
+        }
+        self.store
+            .list_packs()
+            .into_iter()
+            .filter(|pack| pack.game == self.paths.active_game)
+            .filter(|pack| {
+                pack.items
+                    .iter()
+                    .any(|item| self.local_mod_item_matches(item, package_id))
+            })
+            .map(|pack| (pack.id, pack.name))
+            .collect()
+    }
+
+    /// Atomically moves a local mod file or unpacked mod folder inside `local_mod_dir` to
+    /// same-volume recoverable Mod Trash (`.haulpack_trash/`), optionally removing references
+    /// from saved modpacks for the active game in a single atomic write with automatic
+    /// compensating rollback if pack persistence fails.
+    pub fn delete_local_mod(
+        &mut self,
+        package_id: &str,
+        remove_from_packs: bool,
+    ) -> Result<DeleteModResult, String> {
+        self.delete_local_mod_with_hooks(
+            package_id,
+            remove_from_packs,
+            is_ets2_running(self.paths.active_game),
+            move_mod_to_quarantine,
+            |store, packs| store.save_all_packs_atomic(packs),
+        )
+    }
+
+    pub(crate) fn delete_local_mod_with_hooks<Q, S>(
+        &mut self,
+        package_id: &str,
+        remove_from_packs: bool,
+        game_running: bool,
+        quarantine_fn: Q,
+        save_packs_fn: S,
+    ) -> Result<DeleteModResult, String>
+    where
+        Q: FnOnce(&Path, &Path, &str, &str, GameId) -> Result<QuarantinedMod, String>,
+        S: FnOnce(&PackStore, &[Modpack]) -> Result<(), String>,
+    {
+        if game_running {
+            return Err(format!(
+                "Cannot delete mod while {} is running. Close the game first.",
+                self.paths.active_game.short_name()
+            ));
+        }
+        let mod_info =
+            self.mods_by_id.get(package_id).cloned().ok_or_else(|| {
+                format!("Mod '{package_id}' was not found in the current library.")
+            })?;
+        if mod_info.source != ModSource::Local {
+            return Err(
+                "Steam Workshop mods are managed by Steam. Open the mod on Steam Workshop and click Unsubscribe instead."
+                    .into(),
+            );
         }
 
-        commit_staged_files(&staged)?;
-        let installed_ids: Vec<String> = staged
-            .into_iter()
-            .filter_map(|(_, dest)| {
-                dest.file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_string)
-            })
-            .collect();
+        let local_dir = self
+            .paths
+            .local_mod_dir
+            .clone()
+            .ok_or_else(|| "Local mod directory is not configured.".to_string())?;
+        let quarantine_dir = quarantine_dir_for_local_mod_dir(&local_dir)?;
 
-        self.refresh();
-        Ok(installed_ids
-            .into_iter()
-            .filter_map(|id| self.mods_by_id.get(&id).cloned())
-            .collect())
+        let active_game = self.paths.active_game;
+        let mod_pkg_id = mod_info.package_id.clone();
+        let mod_display_name = mod_info.display_name.clone();
+        let mod_path = PathBuf::from(&mod_info.file_path);
+
+        let file_name = mod_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "Mod path has an invalid filename.".to_string())?;
+        if file_name.is_empty()
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains("..")
+            || file_name.contains('/')
+            || file_name.contains('\\')
+        {
+            return Err(format!("Blocked unsafe mod filename: {file_name}"));
+        }
+
+        // Read & validate modpacks BEFORE mutating disk so corrupt/unreadable storage fails closed.
+        let prepared_packs: Option<(Vec<Modpack>, Vec<String>)> = if remove_from_packs {
+            let mut all_packs = self.store.list_packs_checked()?;
+            let mut affected_ids = Vec::new();
+            let now = chrono::Utc::now().to_rfc3339();
+            for pack in &mut all_packs {
+                if pack.game != active_game {
+                    continue;
+                }
+                let before_len = pack.items.len();
+                pack.items
+                    .retain(|item| !self.local_mod_item_matches(item, &mod_pkg_id));
+                if pack.items.len() != before_len {
+                    pack.updated_at = now.clone();
+                    affected_ids.push(pack.id.clone());
+                }
+            }
+            Some((all_packs, affected_ids))
+        } else {
+            None
+        };
+
+        let store_ref = &self.store;
+        let op_res: Result<Vec<String>, (bool, String)> = with_mod_dir_lock(&local_dir, |local_canon| {
+            let meta = fs::symlink_metadata(&mod_path)
+                .map_err(|e| format!("Mod file is missing or unreadable on disk: {e}"))?;
+            if is_symlink_or_reparse_point(&meta) {
+                return Err("Refused to delete symlink or NTFS junction inside the mod folder.".into());
+            }
+            let parent = mod_path
+                .parent()
+                .ok_or_else(|| "Mod path has no parent directory.".to_string())?;
+            let parent_canon = fs::canonicalize(parent)
+                .map_err(|e| format!("Cannot resolve mod parent directory: {e}"))?;
+            if parent_canon != *local_canon {
+                return Err(
+                    "Refused to delete path outside the configured local mod directory.".into(),
+                );
+            }
+
+            let quarantined =
+                quarantine_fn(&mod_path, local_canon, &mod_pkg_id, &mod_display_name, active_game)?;
+
+            let affected_ids = if let Some((updated_packs, affected_ids)) = prepared_packs {
+                if !affected_ids.is_empty() {
+                    if let Err(save_err) = save_packs_fn(store_ref, &updated_packs) {
+                        return match rollback_quarantined_mod(&quarantined) {
+                            Ok(()) => Err(format!(
+                                "ROLLBACK_OK:Failed updating modpacks ({save_err}). Restored '{mod_display_name}' back to your mod folder."
+                            )),
+                            Err(rb_err) => Err(format!(
+                                "ROLLBACK_FAILED:Failed updating modpacks ({save_err}) AND failed automatic restore ({rb_err}). Recover the mod from {}.",
+                                quarantined.quarantined_path.display()
+                            )),
+                        };
+                    }
+                }
+                affected_ids
+            } else {
+                Vec::new()
+            };
+
+            Ok(affected_ids)
+        })
+        .map_err(|e| {
+            if let Some(msg) = e.strip_prefix("ROLLBACK_OK:") {
+                (true, msg.to_string())
+            } else if let Some(msg) = e.strip_prefix("ROLLBACK_FAILED:") {
+                (true, msg.to_string())
+            } else {
+                (false, e)
+            }
+        });
+
+        match op_res {
+            Ok(affected_pack_ids) => {
+                self.invalidate_all_fingerprints_for_ids(std::slice::from_ref(&mod_pkg_id));
+                self.refresh();
+                Ok(DeleteModResult {
+                    package_id: mod_pkg_id,
+                    display_name: mod_display_name,
+                    removed_from_packs: affected_pack_ids.len(),
+                    affected_pack_ids,
+                    quarantine_dir: quarantine_dir.to_string_lossy().into_owned(),
+                })
+            }
+            Err((disk_touched, msg)) => {
+                if disk_touched {
+                    self.refresh();
+                }
+                Err(msg)
+            }
+        }
     }
 
     pub fn snapshot_profile(
@@ -1553,6 +1990,26 @@ impl Engine {
             .cloned()
             .collect();
 
+        let outdated_enabled: Vec<OutdatedApplyMod> = desired
+            .iter()
+            .filter_map(|m| {
+                let info = self.mods_by_id.get(&m.package_id)?;
+                if evaluate_mod_compatibility(
+                    &info.compatible_versions,
+                    self.paths.ets2_version.as_deref(),
+                ) == ModCompatStatus::Outdated
+                {
+                    Some(OutdatedApplyMod {
+                        package_id: info.package_id.clone(),
+                        display_name: info.display_name.clone(),
+                        compatible_versions: info.compatible_versions.clone(),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         // Multiset-aware diff so surplus duplicate entries already on disk (e.g. two `a|A` rows
         // reduced to one `a|A`) are explicitly surfaced under `removed` instead of being hidden.
         let mut current_counts: HashMap<&str, usize> = HashMap::new();
@@ -1652,6 +2109,8 @@ impl Engine {
             missing_enabled,
             duplicate_enabled,
             identity_conflicts,
+            outdated_enabled,
+            detected_game_version: self.paths.ets2_version.clone(),
             label_changes,
             has_changes,
             recovery_warnings,
@@ -2394,6 +2853,23 @@ impl Engine {
             "mods" => self.paths.local_mod_dir.clone(),
             "docs" => self.paths.ets2_docs_dir.clone(),
             "backups" => Some(self.store.backups_dir.clone()),
+            "trash" => {
+                let local = self
+                    .paths
+                    .local_mod_dir
+                    .as_deref()
+                    .ok_or_else(|| "Local mod directory is not configured.".to_string())?;
+                fs::create_dir_all(local).map_err(|e| e.to_string())?;
+                let q = quarantine_dir_for_local_mod_dir(local)?;
+                if let Ok(m) = fs::symlink_metadata(&q) {
+                    if is_symlink_or_reparse_point(&m) || !m.is_dir() {
+                        return Err(
+                            "Recoverable Mod Trash path is a symlink or non-directory.".into()
+                        );
+                    }
+                }
+                Some(q)
+            }
             _ => return Err("Invalid folder target.".into()),
         }
         .ok_or_else(|| "Directory is not configured.".to_string())?;
@@ -2584,10 +3060,18 @@ fn validate_external_url(url: &str) -> Result<(), String> {
                 || c.is_whitespace()
                 || matches!(
                     c,
-                    '"' | '\'' | '\\' | '&' | '|' | '^' | '<' | '>' | ';' | '`' | '$'
+                    '"' | '\'' | '\\' | '|' | '^' | '<' | '>' | ';' | '`' | '$'
                 )
         })
     {
+        return Err("Blocked external URL: contains disallowed characters.".into());
+    }
+
+    if validate_curated_external_url(url) {
+        return Ok(());
+    }
+
+    if url.contains('&') {
         return Err("Blocked external URL: contains disallowed characters.".into());
     }
 
@@ -2628,7 +3112,7 @@ fn validate_external_url(url: &str) -> Result<(), String> {
 
     if !is_valid_workshop && !is_valid_launch && !is_valid_release {
         return Err(
-            "Blocked external URL: only Steam Workshop item IDs, ALL TS Mod Manager releases, or ETS2/ATS launch URLs are allowed."
+            "Blocked external URL: only curated mod hubs, Steam Workshop items, ALL TS Mod Manager releases, or ETS2/ATS launch URLs are allowed."
                 .into(),
         );
     }
@@ -5294,5 +5778,752 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("fifo_other.json") && w.contains("not a regular file")));
         }
+    }
+
+    #[test]
+    fn install_dropped_paths_handles_scs_nested_zip_unpacked_folder_and_unsupported_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        let drop_src = tmp.path().join("drop_src");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&drop_src).unwrap();
+        fs::write(
+            docs.join("game.log.txt"),
+            "00:00:01.000 : Euro Truck Simulator 2 init ver.1.62.4.2\n",
+        )
+        .unwrap();
+
+        let existing_scs = mod_dir.join("already_here.scs");
+        make_zip_with_manifest(&existing_scs, "Already Here");
+
+        // 1. Direct .scs drop
+        let direct_scs = drop_src.join("direct_truck.scs");
+        make_zip_with_manifest(&direct_scs, "Direct Truck");
+
+        // 2. Nested .zip bundle containing an inner .scs
+        let inner_scs_tmp = drop_src.join("inner_map_tmp.scs");
+        make_zip_with_manifest(&inner_scs_tmp, "Inner Map");
+        let inner_bytes = fs::read(&inner_scs_tmp).unwrap();
+        fs::remove_file(&inner_scs_tmp).unwrap();
+        let nested_zip = drop_src.join("map_bundle.zip");
+        {
+            let f = File::create(&nested_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(
+                "release/inner_map.scs",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zw.write_all(&inner_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // 3. Unpacked mod folder
+        let folder_mod = drop_src.join("unpacked_skin");
+        fs::create_dir_all(&folder_mod).unwrap();
+        fs::write(
+            folder_mod.join("manifest.sii"),
+            "SiiNunit\n{\nmod_package : .m {\n display_name: \"Unpacked Skin\"\n}\n}\n",
+        )
+        .unwrap();
+
+        // 4. Unsupported file
+        let bad_txt = drop_src.join("notes.txt");
+        fs::write(&bad_txt, "not a mod").unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let mut engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        let report = engine
+            .install_dropped_paths(vec![
+                direct_scs,
+                nested_zip,
+                folder_mod,
+                existing_scs.clone(),
+                bad_txt,
+            ])
+            .unwrap();
+
+        let installed_ids: HashSet<String> = report
+            .installed
+            .iter()
+            .map(|m| m.package_id.clone())
+            .collect();
+        assert!(installed_ids.contains("direct_truck"));
+        assert!(installed_ids.contains("inner_map"));
+        assert!(installed_ids.contains("unpacked_skin"));
+        assert_eq!(report.already_in_mod_dir.len(), 1);
+        assert_eq!(report.already_in_mod_dir[0].package_id, "already_here");
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].contains("Unsupported file"));
+        assert!(existing_scs.is_file());
+        assert!(mod_dir.join("direct_truck.scs").is_file());
+        assert!(mod_dir.join("inner_map.scs").is_file());
+        assert!(mod_dir.join("unpacked_skin/manifest.sii").is_file());
+    }
+
+    #[test]
+    fn delete_local_mod_enforces_safety_guards_moves_to_trash_and_cleans_packs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        let ws_item = ws_dir.join("2950904973");
+        let outside_dir = tmp.path().join("outside");
+        let trash_dir = tmp.path().join("fake_trash");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_item).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(
+            docs.join("game.log.txt"),
+            "00:00:01.000 : Euro Truck Simulator 2 init ver.1.62.4.2\n",
+        )
+        .unwrap();
+
+        let local_scs = mod_dir.join("removable_truck.scs");
+        make_zip_with_manifest(&local_scs, "Removable Truck");
+        fs::write(
+            ws_item.join("manifest.sii"),
+            "SiiNunit\n{\nmod_package : .m {\n display_name: \"Steam Workshop Mod\"\n}\n}\n",
+        )
+        .unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let ets2_pack = store
+            .create_pack(
+                GameId::Ets2,
+                "ETS2 Pack".into(),
+                String::new(),
+                None,
+                None,
+                vec![ModpackItem {
+                    package_id: "removable_truck".into(),
+                    display_name: "Removable Truck".into(),
+                    enabled: true,
+                    source: Some(ModSource::Local),
+                    workshop_id: None,
+                    version: Some("1.0".into()),
+                    note: None,
+                }],
+            )
+            .unwrap();
+        let ats_pack = store
+            .create_pack(
+                GameId::Ats,
+                "ATS Pack".into(),
+                String::new(),
+                None,
+                None,
+                vec![ModpackItem {
+                    package_id: "removable_truck".into(),
+                    display_name: "Removable Truck".into(),
+                    enabled: true,
+                    source: Some(ModSource::Local),
+                    workshop_id: None,
+                    version: Some("1.0".into()),
+                    note: None,
+                }],
+            )
+            .unwrap();
+
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let mut engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        // 1. Running game blocks deletion without touching file
+        let err_run = engine
+            .delete_local_mod_with_hooks(
+                "removable_truck",
+                true,
+                true,
+                move_mod_to_quarantine,
+                |s, p| s.save_all_packs_atomic(p),
+            )
+            .unwrap_err();
+        assert!(err_run.contains("running"));
+        assert!(local_scs.is_file());
+
+        // 2. Steam Workshop mod is refused with guidance
+        let ws_pkg = engine
+            .mods
+            .iter()
+            .find(|m| m.source == ModSource::Workshop)
+            .expect("workshop mod should be scanned")
+            .package_id
+            .clone();
+        let err_ws = engine
+            .delete_local_mod_with_hooks(&ws_pkg, true, false, move_mod_to_quarantine, |s, p| {
+                s.save_all_packs_atomic(p)
+            })
+            .unwrap_err();
+        assert!(err_ws.contains("Steam Workshop"));
+
+        // 3. Forged path outside local_mod_dir is refused
+        let outside_file = outside_dir.join("precious.scs");
+        fs::write(&outside_file, b"keep").unwrap();
+        let mut forged = engine.mods_by_id.get("removable_truck").unwrap().clone();
+        forged.package_id = "forged_outside".into();
+        forged.file_path = outside_file.to_string_lossy().into_owned();
+        engine.mods_by_id.insert("forged_outside".into(), forged);
+        let err_outside = engine
+            .delete_local_mod_with_hooks(
+                "forged_outside",
+                false,
+                false,
+                move_mod_to_quarantine,
+                |s, p| s.save_all_packs_atomic(p),
+            )
+            .unwrap_err();
+        assert!(err_outside.contains("outside"));
+        assert!(outside_file.is_file());
+        engine.mods_by_id.remove("forged_outside");
+
+        // 4. Pack reference discovery lists ETS2 pack only
+        let refs = engine.packs_referencing_mod("removable_truck");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].0, ets2_pack.id);
+
+        // 5. P1-03: Injected pack-save failure rolls back quarantined mod losslessly
+        let err_save = engine
+            .delete_local_mod_with_hooks(
+                "removable_truck",
+                true,
+                false,
+                move_mod_to_quarantine,
+                |_, _| Err("simulated disk full".into()),
+            )
+            .unwrap_err();
+        assert!(err_save.contains("Restored"));
+        assert!(
+            local_scs.is_file(),
+            "mod must be restored after pack save failure"
+        );
+        assert!(engine.mods_by_id.contains_key("removable_truck"));
+        assert_eq!(engine.store.get_pack(&ets2_pack.id).unwrap().items.len(), 1);
+
+        // 6. Valid local mod deletion moves file to recoverable Mod Trash, removes from ETS2 pack, preserves ATS pack
+        let _ = trash_dir;
+        let res = engine
+            .delete_local_mod_with_hooks(
+                "removable_truck",
+                true,
+                false,
+                move_mod_to_quarantine,
+                |s, p| s.save_all_packs_atomic(p),
+            )
+            .unwrap();
+        assert_eq!(res.package_id, "removable_truck");
+        assert_eq!(res.removed_from_packs, 1);
+        assert_eq!(res.affected_pack_ids, vec![ets2_pack.id.clone()]);
+        assert!(!local_scs.exists());
+        let q_root = PathBuf::from(&res.quarantine_dir);
+        assert!(q_root.is_dir(), "quarantine root must exist");
+        let q_entries: Vec<_> = fs::read_dir(&q_root).unwrap().flatten().collect();
+        assert_eq!(q_entries.len(), 1);
+        assert!(q_entries[0].path().join("removable_truck.scs").is_file());
+        assert!(q_entries[0].path().join("trash_meta.json").is_file());
+        assert!(!engine.mods_by_id.contains_key("removable_truck"));
+        assert!(engine
+            .store
+            .get_pack(&ets2_pack.id)
+            .unwrap()
+            .items
+            .is_empty());
+        assert_eq!(engine.store.get_pack(&ats_pack.id).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn delete_local_mod_blocks_on_corrupt_pack_store_before_touching_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        let local_scs = mod_dir.join("safe_truck.scs");
+        make_zip_with_manifest(&local_scs, "Safe Truck");
+
+        let data_dir = tmp.path().join("data");
+        let store = PackStore::new(Some(data_dir.clone()));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        // Corrupt modpacks.json AFTER store initialization (so is_any_file_corrupt() was false!)
+        fs::write(data_dir.join("modpacks.json"), "{corrupt json").unwrap();
+
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let mut engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        let err = engine
+            .delete_local_mod_with_hooks(
+                "safe_truck",
+                true,
+                false,
+                move_mod_to_quarantine,
+                |s, p| s.save_all_packs_atomic(p),
+            )
+            .unwrap_err();
+        assert!(err.contains("corrupt") || err.contains("unreadable") || err.contains("parse"));
+        assert!(local_scs.is_file(), "mod must remain untouched on disk");
+    }
+
+    #[test]
+    fn batch_install_rejects_ambiguous_duplicate_destinations_and_folder_overwrite_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        let dl_dir = tmp.path().join("downloads");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        // Pre-existing installed truck.scs (v0)
+        let existing = mod_dir.join("truck.scs");
+        make_zip_with_manifest(&existing, "Original Truck");
+        let orig_bytes = fs::read(&existing).unwrap();
+
+        // Two bundles producing the SAME destination `truck.scs` (v2 and v1)
+        let v2_tmp = dl_dir.join("t_v2.scs");
+        make_zip_with_manifest(&v2_tmp, "Truck V2");
+        let v2_bytes = fs::read(&v2_tmp).unwrap();
+        fs::remove_file(&v2_tmp).unwrap();
+        let bundle_v2 = dl_dir.join("Truck_v2.zip");
+        {
+            let f = File::create(&bundle_v2).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("v2/truck.scs", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&v2_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let v1_tmp = dl_dir.join("t_v1.scs");
+        make_zip_with_manifest(&v1_tmp, "Truck V1");
+        let v1_bytes = fs::read(&v1_tmp).unwrap();
+        fs::remove_file(&v1_tmp).unwrap();
+        let bundle_v1 = dl_dir.join("Truck_v1.zip");
+        {
+            let f = File::create(&bundle_v1).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("v1/truck.scs", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&v1_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        // Plus one non-colliding clean mod
+        let clean_scs = dl_dir.join("clean_trailer.scs");
+        make_zip_with_manifest(&clean_scs, "Clean Trailer");
+
+        // Plus existing non-empty folder collision
+        let existing_folder = mod_dir.join("my_skin");
+        fs::create_dir_all(&existing_folder).unwrap();
+        fs::write(existing_folder.join("keep.txt"), "do_not_delete").unwrap();
+        let incoming_folder = dl_dir.join("my_skin");
+        fs::create_dir_all(&incoming_folder).unwrap();
+        fs::write(incoming_folder.join("manifest.sii"), "SiiNunit {}").unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let mut engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        let report = engine
+            .install_dropped_paths(vec![
+                bundle_v2.clone(),
+                bundle_v1.clone(),
+                clean_scs,
+                incoming_folder.clone(),
+            ])
+            .unwrap();
+        // Clean mod installs; colliding truck.scs pair is rejected without overwriting original;
+        // existing non-empty folder is reported in folder_collisions without overwriting!
+        assert_eq!(report.installed.len(), 1);
+        assert_eq!(report.installed[0].package_id, "clean_trailer");
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.contains("duplicate destination") && e.contains("truck.scs")));
+        assert_eq!(fs::read(&existing).unwrap(), orig_bytes);
+        assert_eq!(report.folder_collisions.len(), 1);
+        assert_eq!(report.folder_collisions[0].1, "my_skin");
+        assert_eq!(
+            fs::read_to_string(existing_folder.join("keep.txt")).unwrap(),
+            "do_not_delete"
+        );
+
+        // Downloads Install All batch (`install_downloads_batch`) also blocks v2/v1 downgrade!
+        let c_v2 = classify_download_path(&bundle_v2, &engine.mods_by_id).unwrap();
+        let c_v1 = classify_download_path(&bundle_v1, &engine.mods_by_id).unwrap();
+        let dl_batch = engine.install_downloads_batch(&[c_v2, c_v1]).unwrap();
+        assert!(dl_batch.installed.is_empty());
+        assert!(dl_batch
+            .errors
+            .iter()
+            .any(|e| e.contains("duplicate destination") && e.contains("truck.scs")));
+        assert_eq!(fs::read(&existing).unwrap(), orig_bytes);
+
+        // Single-item install succeeds cleanly when the user picks a specific version
+        let c_v2_only = classify_download_path(&bundle_v2, &engine.mods_by_id).unwrap();
+        let single = engine.install_download(&c_v2_only).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(fs::read(&existing).unwrap(), v2_bytes);
+
+        // Explicit overwrite confirmation installs the folder
+        let ov_report = engine
+            .install_dropped_paths_with_overwrite(vec![incoming_folder], true)
+            .unwrap();
+        assert_eq!(ov_report.installed.len(), 1);
+        assert!(existing_folder.join("manifest.sii").is_file());
+    }
+
+    #[test]
+    fn mod_scanner_ignores_internal_staging_directories_and_case_distinct_cleanup_is_exact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        // P2-05: Staging directories inside mod/ MUST be ignored by scanner
+        let staging_dir = mod_dir.join(".hp_url_dl_12345");
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::write(staging_dir.join("manifest.sii"), "SiiNunit {}").unwrap();
+        let hp_trash = mod_dir.join(".haulpack_staging");
+        fs::create_dir_all(&hp_trash).unwrap();
+        fs::write(hp_trash.join("manifest.sii"), "SiiNunit {}").unwrap();
+
+        let real_mod = mod_dir.join("Truck.scs");
+        make_zip_with_manifest(&real_mod, "Upper Truck");
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mut mods_by_id: HashMap<String, ModInfo> = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        assert_eq!(
+            mods.len(),
+            1,
+            "staging dirs must not appear as installed mods"
+        );
+        assert!(mods_by_id.contains_key("Truck"));
+
+        // P2-07: Simulate two case-distinct local mods (`Truck` and `truck`) in mods_by_id
+        let mut lower_mod = mods_by_id.get("Truck").unwrap().clone();
+        lower_mod.package_id = "truck".into();
+        lower_mod.display_name = "Lower truck".into();
+        mods_by_id.insert("truck".into(), lower_mod);
+
+        let pack = store
+            .create_pack(
+                GameId::Ets2,
+                "Case Pack".into(),
+                String::new(),
+                None,
+                None,
+                vec![
+                    ModpackItem {
+                        package_id: "Truck".into(),
+                        display_name: "Upper Truck".into(),
+                        enabled: true,
+                        source: Some(ModSource::Local),
+                        workshop_id: None,
+                        version: None,
+                        note: None,
+                    },
+                    ModpackItem {
+                        package_id: "truck".into(),
+                        display_name: "Lower truck".into(),
+                        enabled: true,
+                        source: Some(ModSource::Local),
+                        workshop_id: None,
+                        version: None,
+                        note: None,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let mut engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        let res = engine
+            .delete_local_mod_with_hooks("Truck", true, false, move_mod_to_quarantine, |s, p| {
+                s.save_all_packs_atomic(p)
+            })
+            .unwrap();
+        assert_eq!(res.removed_from_packs, 1);
+        let saved = engine.store.get_pack(&pack.id).unwrap();
+        assert_eq!(saved.items.len(), 1);
+        assert_eq!(
+            saved.items[0].package_id, "truck",
+            "case-distinct sibling local mod 'truck' must NOT be removed when deleting 'Truck'"
+        );
+    }
+
+    #[test]
+    fn diff_profile_reports_outdated_enabled_mods_and_curated_urls_validate() {
+        use crate::types::{evaluate_mod_compatibility, format_compat_tooltip, ModCompatStatus};
+
+        assert_eq!(
+            evaluate_mod_compatibility(&["1.62.*".into()], Some("1.62.4.2")),
+            ModCompatStatus::Compatible
+        );
+        assert_eq!(
+            evaluate_mod_compatibility(&["1.50.*".into()], Some("1.62.4.2")),
+            ModCompatStatus::Outdated
+        );
+        assert_eq!(
+            evaluate_mod_compatibility(&[], Some("1.62.4.2")),
+            ModCompatStatus::Universal
+        );
+        assert_eq!(
+            evaluate_mod_compatibility(&["1.62.*".into()], None),
+            ModCompatStatus::GameVersionUnknown
+        );
+        assert!(
+            format_compat_tooltip(&["1.50.*".into()], Some("1.62.4.2"), "ETS2").contains("1.50.*")
+        );
+
+        // Curated URLs pass validate_external_url while shell-injection negative tests stay rejected
+        assert!(validate_external_url("https://truckymods.io/euro-truck-simulator-2").is_ok());
+        assert!(validate_external_url(
+            "https://steamcommunity.com/workshop/browse/?appid=227300&searchtext=ProMods%20Europe"
+        )
+        .is_ok());
+        assert!(validate_external_url(
+            "https://steamcommunity.com/workshop/browse/?appid=227300&searchtext=a&evil=1"
+        )
+        .is_err());
+
+        // End-to-end Apply diff_profile detects outdated enabled mods
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        let prof_dir = docs.join("profiles").join("4d61696e");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&prof_dir).unwrap();
+        fs::write(
+            docs.join("game.log.txt"),
+            "00:00:01.000 : Euro Truck Simulator 2 init ver.1.62.4.2\n",
+        )
+        .unwrap();
+        fs::write(
+            prof_dir.join("profile.sii"),
+            "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Main\"\n active_mods: 0\n}\n}\n",
+        )
+        .unwrap();
+
+        let old_dir = mod_dir.join("old_map");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(
+            old_dir.join("manifest.sii"),
+            "SiiNunit\n{\nmod_package : .m {\n display_name: \"Old Map\"\n compatible_versions[]: \"1.50.*\"\n}\n}\n",
+        )
+        .unwrap();
+        let cur_dir = mod_dir.join("cur_map");
+        fs::create_dir_all(&cur_dir).unwrap();
+        fs::write(
+            cur_dir.join("manifest.sii"),
+            "SiiNunit\n{\nmod_package : .m {\n display_name: \"Current Map\"\n compatible_versions[]: \"1.62.*\"\n}\n}\n",
+        )
+        .unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        let pack = engine
+            .store
+            .create_pack(
+                GameId::Ets2,
+                "Compat Pack".into(),
+                String::new(),
+                None,
+                None,
+                vec![
+                    ModpackItem {
+                        package_id: "old_map".into(),
+                        display_name: "Old Map".into(),
+                        enabled: true,
+                        source: Some(ModSource::Local),
+                        workshop_id: None,
+                        version: None,
+                        note: None,
+                    },
+                    ModpackItem {
+                        package_id: "cur_map".into(),
+                        display_name: "Current Map".into(),
+                        enabled: true,
+                        source: Some(ModSource::Local),
+                        workshop_id: None,
+                        version: None,
+                        note: None,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let diff = engine.diff_profile("ets2:local:4d61696e", &pack).unwrap();
+        assert_eq!(diff.detected_game_version.as_deref(), Some("1.62.4.2"));
+        assert_eq!(diff.outdated_enabled.len(), 1);
+        assert_eq!(diff.outdated_enabled[0].package_id, "old_map");
+        assert_eq!(
+            diff.outdated_enabled[0].compatible_versions,
+            vec!["1.50.*".to_string()]
+        );
     }
 }

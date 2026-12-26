@@ -3,10 +3,14 @@ use std::collections::{HashMap, HashSet};
 use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 
 use crate::ets2::engine::open_external_url;
-use crate::types::{ConflictReport, ModInfo, ModSource, ModpackItem};
+use crate::types::{
+    evaluate_mod_compatibility, format_compat_tooltip, ConflictReport, ModCompatStatus, ModInfo,
+    ModSource, ModpackItem,
+};
 use crate::ui::icons::{icon_button, paint_icon, Icon};
 use crate::ui::theme::{
-    clickable_badge, danger_button, palette, pill_badge, secondary_button, toggle_switch,
+    clickable_badge, danger_button, palette, pill_badge, quiet_badge, secondary_button,
+    toggle_switch,
 };
 
 #[derive(Default)]
@@ -33,6 +37,7 @@ pub fn render_load_order(
     textures: &HashMap<String, Option<egui::TextureHandle>>,
     filter_query: &str,
     game_short_name: &str,
+    game_version: Option<&str>,
 ) -> Option<LoadOrderAction> {
     let p = palette(ui.ctx());
     let mut action: Option<LoadOrderAction> = None;
@@ -512,14 +517,57 @@ pub fn render_load_order(
                                                     p.crimson_border,
                                                 );
                                             }
-                                            if is_incompatible {
+                                            if let Some(m) = mod_info {
+                                                let compat_status = evaluate_mod_compatibility(
+                                                    &m.compatible_versions,
+                                                    game_version,
+                                                );
+                                                let tip = format_compat_tooltip(
+                                                    &m.compatible_versions,
+                                                    game_version,
+                                                    game_short_name,
+                                                );
+                                                match compat_status {
+                                                    ModCompatStatus::Outdated => {
+                                                        pill_badge(
+                                                            ui,
+                                                            "Outdated",
+                                                            p.accent,
+                                                            p.accent_dim,
+                                                            p.accent_border,
+                                                        )
+                                                        .on_hover_text(tip);
+                                                    }
+                                                    ModCompatStatus::Compatible => {
+                                                        pill_badge(
+                                                            ui,
+                                                            "Compatible",
+                                                            p.emerald,
+                                                            p.emerald_dim,
+                                                            p.emerald_border,
+                                                        )
+                                                        .on_hover_text(tip);
+                                                    }
+                                                    ModCompatStatus::GameVersionUnknown => {
+                                                        quiet_badge(ui, "Ver ?")
+                                                            .on_hover_text(tip);
+                                                    }
+                                                    ModCompatStatus::Universal => {
+                                                        quiet_badge(ui, "Any Ver")
+                                                            .on_hover_text(tip);
+                                                    }
+                                                }
+                                            } else if is_incompatible {
                                                 pill_badge(
                                                     ui,
                                                     "Outdated",
                                                     p.accent,
                                                     p.accent_dim,
                                                     p.accent_border,
-                                                );
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Mod version does not match {game_short_name}"
+                                                ));
                                             }
                                             if mod_info
                                                 .map(|m| m.has_pending_workshop_update())
@@ -969,6 +1017,7 @@ mod tests {
                     &HashMap::new(),
                     "",
                     "ETS2",
+                    None,
                 );
             });
         });

@@ -227,6 +227,23 @@ impl PackStore {
         packs
     }
 
+    pub fn list_packs_checked(&self) -> Result<Vec<Modpack>, String> {
+        let mut packs: Vec<Modpack> = self.read_json_checked(&self.packs_file)?;
+        for p in &mut packs {
+            if let Some(ref pid) = p.target_profile_id {
+                if pid.starts_with("ats:") {
+                    p.game = GameId::Ats;
+                }
+            }
+        }
+        Ok(packs)
+    }
+
+    pub fn save_all_packs_atomic(&self, packs: &[Modpack]) -> Result<(), String> {
+        let _: Vec<Modpack> = self.read_json_checked(&self.packs_file)?;
+        self.write_json_atomic(&self.packs_file, &packs)
+    }
+
     pub fn get_pack(&self, id: &str) -> Option<Modpack> {
         self.list_packs().into_iter().find(|p| p.id == id)
     }

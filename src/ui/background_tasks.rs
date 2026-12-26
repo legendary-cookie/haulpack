@@ -1,16 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 
-use crate::ets2::downloads::{scan_downloads_dir, DownloadCandidate};
-use crate::ets2::engine::{run_hash_jobs, HashJobResult, UpdateCheckResult};
+use crate::ets2::downloads::{scan_downloads_dir_cancellable, DownloadCandidate};
+use crate::ets2::engine::{
+    install_downloads_batch_into_dir, install_dropped_paths_into_dir, run_hash_jobs, HashJobResult,
+    RawBatchInstallReport, UpdateCheckResult,
+};
 use crate::ets2::hashfs::{DiskProbe, FileIdentity};
 use crate::ets2::mod_scanner::probe_mod_disk_state;
+use crate::ets2::mod_sources::{
+    download_mod_from_url_cancellable, DirectDownloadError, DirectDownloadOutcome,
+};
 use crate::ets2::profile_clone::clone_profile_from_paths_cancellable;
 use crate::ets2::server_packages::{package_validated_server_bundle, ServerExportValidation};
 use crate::ets2::steam_api::{fetch_workshop_metadata, WorkshopMeta};
@@ -52,6 +58,39 @@ pub(crate) struct CloneTask {
     pub target_name: String,
 }
 
+pub(crate) struct DownloadsScanTask {
+    pub rx: Receiver<Option<Vec<DownloadCandidate>>>,
+    pub cancel: Arc<AtomicBool>,
+    pub gen: u64,
+}
+
+pub(crate) struct DownloadUrlTask {
+    pub rx: Receiver<Result<DirectDownloadOutcome, DirectDownloadError>>,
+    pub downloaded_bytes: Arc<AtomicU64>,
+    pub total_bytes: Arc<AtomicU64>,
+    pub cancel: Arc<AtomicBool>,
+    pub committing: Arc<AtomicBool>,
+    pub game: GameId,
+    pub settings_gen: u64,
+    pub canonical_mod_dir: PathBuf,
+    pub target_pack_id: Option<String>,
+    pub url: String,
+    pub gen: u64,
+}
+
+pub(crate) struct LocalInstallTask {
+    pub rx: Receiver<Result<RawBatchInstallReport, String>>,
+    pub cancel: Arc<AtomicBool>,
+    pub committing: Arc<AtomicBool>,
+    pub game: GameId,
+    pub settings_gen: u64,
+    pub canonical_mod_dir: PathBuf,
+    pub target_pack_id: Option<String>,
+    pub add_to_pack: bool,
+    pub label: String,
+    pub gen: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PasteEphemeralEntry {
     pub identity: FileIdentity,
@@ -65,7 +104,7 @@ pub(crate) struct PasteEphemeralEntry {
 /// Centralized coordinator owning all background task handles, generation counters,
 /// modal focus tracking, and Paste verification lifecycle state.
 pub(crate) struct AsyncCoordinator {
-    pub downloads_rx: Option<Receiver<Vec<DownloadCandidate>>>,
+    pub downloads_scan_task: Option<DownloadsScanTask>,
     pub workshop_rx: Option<Receiver<HashMap<String, WorkshopMeta>>>,
     pub collection_rx: Option<Receiver<CollectionResult>>,
     pub update_check_rx: Option<Receiver<Result<UpdateCheckResult, String>>>,
@@ -73,17 +112,28 @@ pub(crate) struct AsyncCoordinator {
     pub paste_hash_task: Option<BackgroundHashTask>,
     pub server_bundle_task: Option<ServerBundleTask>,
     pub clone_task: Option<CloneTask>,
+    pub download_url_task: Option<DownloadUrlTask>,
+    pub local_install_task: Option<LocalInstallTask>,
+    pub downloads_scan_gen: u64,
     pub share_export_gen: u64,
     pub server_export_gen: u64,
     pub paste_verify_gen: u64,
     pub clone_gen: u64,
+    pub url_download_gen: u64,
+    pub local_install_gen: u64,
+    pub settings_gen: u64,
     pub paste_phase: VerifyPhase,
     pub paste_dismissed_input: String,
     pub paste_checked_input: String,
     pub paste_reverify_pending: bool,
     pub share_reverify_pending: bool,
     pub was_focused: bool,
+    pub was_focused_downloads: bool,
     pub last_modal_disk_check: Instant,
+    pub last_downloads_watch_check: Instant,
+    pub last_downloads_dir_mtime: Option<SystemTime>,
+    pub seen_download_paths: HashSet<PathBuf>,
+    pub downloads_baseline_ready: bool,
     /// Ephemeral file identities for the active Paste verification generation ONLY (kept strictly
     /// separate from the persistent SHA-256 cache).
     pub paste_ephemeral_identities: HashMap<String, PasteEphemeralEntry>,
@@ -94,11 +144,11 @@ pub(crate) struct AsyncCoordinator {
 
 impl AsyncCoordinator {
     pub(crate) fn new(
-        downloads_rx: Option<Receiver<Vec<DownloadCandidate>>>,
+        downloads_scan_task: Option<DownloadsScanTask>,
         workshop_rx: Option<Receiver<HashMap<String, WorkshopMeta>>>,
     ) -> Self {
         Self {
-            downloads_rx,
+            downloads_scan_task,
             workshop_rx,
             collection_rx: None,
             update_check_rx: None,
@@ -106,17 +156,30 @@ impl AsyncCoordinator {
             paste_hash_task: None,
             server_bundle_task: None,
             clone_task: None,
+            download_url_task: None,
+            local_install_task: None,
+            downloads_scan_gen: 0,
             share_export_gen: 0,
             server_export_gen: 0,
             paste_verify_gen: 0,
             clone_gen: 0,
+            url_download_gen: 0,
+            local_install_gen: 0,
+            settings_gen: 0,
             paste_phase: VerifyPhase::Idle,
             paste_dismissed_input: String::new(),
             paste_checked_input: String::new(),
             paste_reverify_pending: false,
             share_reverify_pending: false,
             was_focused: true,
+            was_focused_downloads: true,
             last_modal_disk_check: Instant::now(),
+            last_downloads_watch_check: Instant::now(),
+            last_downloads_dir_mtime: dirs::download_dir()
+                .and_then(|d| std::fs::metadata(d).ok())
+                .and_then(|m| m.modified().ok()),
+            seen_download_paths: HashSet::new(),
+            downloads_baseline_ready: false,
             paste_ephemeral_identities: HashMap::new(),
             paste_ephemeral_retried: HashMap::new(),
         }
@@ -124,7 +187,9 @@ impl AsyncCoordinator {
 
     #[cfg(test)]
     pub(crate) fn default_idle() -> Self {
-        Self::new(None, None)
+        let mut s = Self::new(None, None);
+        s.downloads_baseline_ready = true;
+        s
     }
 
     pub(crate) fn cancel_share(&mut self) -> Option<BackgroundHashTask> {
@@ -180,6 +245,25 @@ impl AsyncCoordinator {
         self.clone_gen
     }
 
+    pub(crate) fn bump_url_download(&mut self) -> u64 {
+        self.url_download_gen = self.url_download_gen.wrapping_add(1);
+        self.url_download_gen
+    }
+
+    pub(crate) fn bump_local_install(&mut self) -> u64 {
+        self.local_install_gen = self.local_install_gen.wrapping_add(1);
+        self.local_install_gen
+    }
+
+    pub(crate) fn bump_settings(&mut self) -> u64 {
+        self.settings_gen = self.settings_gen.wrapping_add(1);
+        self.settings_gen
+    }
+
+    pub(crate) fn has_active_mod_mutation(&self) -> bool {
+        self.download_url_task.is_some() || self.local_install_task.is_some()
+    }
+
     pub(crate) fn is_cloning(&self) -> Option<&str> {
         self.clone_task.as_ref().map(|t| t.target_name.as_str())
     }
@@ -189,11 +273,22 @@ impl AsyncCoordinator {
         self.cancel_paste(None);
         self.bump_server();
         self.bump_clone();
+        self.bump_url_download();
+        self.bump_local_install();
         self.server_bundle_task = None;
         if let Some(task) = self.clone_task.take() {
-            task.cancel.store(true, Ordering::Relaxed);
+            task.cancel.store(true, Ordering::SeqCst);
         }
-        self.downloads_rx = None;
+        if let Some(task) = self.download_url_task.take() {
+            task.cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(task) = self.local_install_task.take() {
+            task.cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(task) = self.downloads_scan_task.take() {
+            task.cancel.store(true, Ordering::SeqCst);
+        }
+        self.downloads_scan_gen = self.downloads_scan_gen.wrapping_add(1);
         self.workshop_rx = None;
         self.collection_rx = None;
     }
@@ -202,17 +297,344 @@ impl AsyncCoordinator {
 impl HaulPackApp {
     pub(crate) fn spawn_downloads_scan(&mut self, ctx: &egui::Context) {
         if let Some(dl_dir) = dirs::download_dir() {
-            let mods_snapshot = self.engine.mods_by_id.clone();
-            let (tx, rx) = mpsc::channel();
-            let ctx_wake = ctx.clone();
-            self.scanning_downloads = true;
-            std::thread::spawn(move || {
-                let _ = tx.send(scan_downloads_dir(&dl_dir, &mods_snapshot));
-                ctx_wake.request_repaint();
-            });
-            self.tasks.downloads_rx = Some(rx);
+            self.spawn_downloads_scan_in_dir(ctx, dl_dir);
         } else {
             self.scanning_downloads = false;
+        }
+    }
+
+    pub(crate) fn spawn_downloads_scan_in_dir(&mut self, ctx: &egui::Context, dl_dir: PathBuf) {
+        if let Some(prev) = self.tasks.downloads_scan_task.take() {
+            prev.cancel.store(true, Ordering::SeqCst);
+        }
+        self.tasks.downloads_scan_gen = self.tasks.downloads_scan_gen.wrapping_add(1);
+        let gen = self.tasks.downloads_scan_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        self.tasks.last_downloads_dir_mtime = std::fs::metadata(&dl_dir)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let mods_snapshot = self.engine.mods_by_id.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx_wake = ctx.clone();
+        self.scanning_downloads = true;
+        std::thread::spawn(move || {
+            let _ = tx.send(scan_downloads_dir_cancellable(
+                &dl_dir,
+                &mods_snapshot,
+                Some(&cancel_bg),
+            ));
+            ctx_wake.request_repaint();
+        });
+        self.tasks.downloads_scan_task = Some(DownloadsScanTask { rx, cancel, gen });
+    }
+
+    /// Independent automatic Downloads folder watcher running across ALL tabs (including Get Mods
+    /// and Mod Library when zero modals are open), triggered on window focus return or every 3s
+    /// while focused.
+    pub(crate) fn check_downloads_folder_watch(&mut self, ctx: &egui::Context) {
+        if self.screenshot_out.is_some() {
+            return;
+        }
+        let Some(dl_dir) = dirs::download_dir() else {
+            return;
+        };
+        self.check_downloads_folder_watch_dir(ctx, &dl_dir);
+    }
+
+    pub(crate) fn check_downloads_folder_watch_dir(&mut self, ctx: &egui::Context, dl_dir: &Path) {
+        let focused = ctx.input(|i| i.focused);
+        let regained_focus = focused && !self.tasks.was_focused_downloads;
+        self.tasks.was_focused_downloads = focused;
+
+        if focused && self.tasks.downloads_scan_task.is_none() {
+            ctx.request_repaint_after(Duration::from_secs(3));
+        }
+
+        if self.tasks.downloads_scan_task.is_some() {
+            return;
+        }
+        let periodic_due =
+            focused && self.tasks.last_downloads_watch_check.elapsed() >= Duration::from_secs(3);
+        if !regained_focus && !periodic_due {
+            return;
+        }
+        self.tasks.last_downloads_watch_check = Instant::now();
+        let cur_mtime = std::fs::metadata(dl_dir)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if cur_mtime.is_some() && cur_mtime != self.tasks.last_downloads_dir_mtime {
+            self.tasks.last_downloads_dir_mtime = cur_mtime;
+            self.spawn_downloads_scan_in_dir(ctx, dl_dir.to_path_buf());
+        }
+    }
+
+    pub(crate) fn start_direct_url_download(
+        &mut self,
+        ctx: &egui::Context,
+        url: String,
+        allow_overwrite: bool,
+    ) {
+        if self.tasks.has_active_mod_mutation() {
+            self.notify(
+                "Wait for the current mod download or installation to finish first.",
+                true,
+            );
+            return;
+        }
+        let Some(local_dir) = self.engine.paths.local_mod_dir.clone() else {
+            self.get_mods_state.direct_error =
+                Some("Local mod directory is not configured. Check Settings.".into());
+            return;
+        };
+        if let Err(e) = std::fs::create_dir_all(&local_dir) {
+            self.get_mods_state.direct_error =
+                Some(format!("Cannot access local mod directory: {e}"));
+            return;
+        }
+        let canonical_mod_dir = match std::fs::canonicalize(&local_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                self.get_mods_state.direct_error =
+                    Some(format!("Cannot resolve local mod directory: {e}"));
+                return;
+            }
+        };
+
+        let existing_mods = self.engine.mods_by_id.clone();
+        let game = self.engine.paths.active_game;
+        let settings_gen = self.tasks.settings_gen;
+        let target_pack_id = self.selected_pack_id.clone();
+        let gen = self.tasks.bump_url_download();
+        let downloaded_bytes = Arc::new(AtomicU64::new(0));
+        let total_bytes = Arc::new(AtomicU64::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let committing = Arc::new(AtomicBool::new(false));
+        let dl_bg = Arc::clone(&downloaded_bytes);
+        let tot_bg = Arc::clone(&total_bytes);
+        let cancel_bg = Arc::clone(&cancel);
+        let commit_bg = Arc::clone(&committing);
+        let url_bg = url.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx_wake = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = download_mod_from_url_cancellable(
+                &url_bg,
+                &local_dir,
+                &existing_mods,
+                allow_overwrite,
+                &dl_bg,
+                &tot_bg,
+                &cancel_bg,
+                &commit_bg,
+            );
+            let _ = tx.send(res);
+            ctx_wake.request_repaint();
+        });
+
+        self.get_mods_state.direct_error = None;
+        self.get_mods_state.collision_url = None;
+        self.get_mods_state.collision_files.clear();
+        self.get_mods_state.downloading_url = true;
+        self.get_mods_state.cancelling = false;
+        self.get_mods_state.committing = false;
+        self.get_mods_state.download_bytes = 0;
+        self.get_mods_state.download_total = 0;
+        self.tasks.download_url_task = Some(DownloadUrlTask {
+            rx,
+            downloaded_bytes,
+            total_bytes,
+            cancel,
+            committing,
+            game,
+            settings_gen,
+            canonical_mod_dir,
+            target_pack_id,
+            url,
+            gen,
+        });
+    }
+
+    pub(crate) fn cancel_direct_url_download(&mut self) {
+        if let Some(ref task) = self.tasks.download_url_task {
+            if task.committing.load(Ordering::SeqCst) {
+                self.get_mods_state.committing = true;
+                self.notify(
+                    "Mod installation is finalizing and can no longer be cancelled.",
+                    false,
+                );
+                return;
+            }
+            task.cancel.store(true, Ordering::SeqCst);
+            self.get_mods_state.cancelling = true;
+        }
+    }
+
+    pub(crate) fn start_dropped_paths_install(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        add_to_pack: bool,
+        allow_folder_overwrite: bool,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.tasks.has_active_mod_mutation() {
+            self.notify(
+                "Wait for the current mod download or installation to finish first.",
+                true,
+            );
+            return;
+        }
+        let Some(local_dir) = self.engine.paths.local_mod_dir.clone() else {
+            self.notify("Local mod directory is not configured.", true);
+            return;
+        };
+        if let Err(e) = std::fs::create_dir_all(&local_dir) {
+            self.notify(format!("Cannot access local mod directory: {e}"), true);
+            return;
+        }
+        let canonical_mod_dir = match std::fs::canonicalize(&local_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                self.notify(format!("Cannot resolve local mod directory: {e}"), true);
+                return;
+            }
+        };
+
+        let label = if paths.len() == 1 {
+            paths[0]
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "1 mod item".into())
+        } else {
+            format!("{} mod item(s)", paths.len())
+        };
+        let existing_mods = self.engine.mods_by_id.clone();
+        let game = self.engine.paths.active_game;
+        let settings_gen = self.tasks.settings_gen;
+        let target_pack_id = self.selected_pack_id.clone();
+        let gen = self.tasks.bump_local_install();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let committing = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let commit_bg = Arc::clone(&committing);
+        let (tx, rx) = mpsc::channel();
+        let ctx_wake = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = install_dropped_paths_into_dir(
+                &local_dir,
+                &existing_mods,
+                paths,
+                allow_folder_overwrite,
+                Some(&cancel_bg),
+                Some(&commit_bg),
+            );
+            let _ = tx.send(res);
+            ctx_wake.request_repaint();
+        });
+
+        self.tasks.local_install_task = Some(LocalInstallTask {
+            rx,
+            cancel,
+            committing,
+            game,
+            settings_gen,
+            canonical_mod_dir,
+            target_pack_id,
+            add_to_pack,
+            label,
+            gen,
+        });
+    }
+
+    pub(crate) fn start_downloads_batch_install(
+        &mut self,
+        ctx: &egui::Context,
+        cands: Vec<DownloadCandidate>,
+        add_to_pack: bool,
+    ) {
+        if cands.is_empty() {
+            return;
+        }
+        if self.tasks.has_active_mod_mutation() {
+            self.notify(
+                "Wait for the current mod download or installation to finish first.",
+                true,
+            );
+            return;
+        }
+        let Some(local_dir) = self.engine.paths.local_mod_dir.clone() else {
+            self.notify("Local mod directory is not configured.", true);
+            return;
+        };
+        if let Err(e) = std::fs::create_dir_all(&local_dir) {
+            self.notify(format!("Cannot access local mod directory: {e}"), true);
+            return;
+        }
+        let canonical_mod_dir = match std::fs::canonicalize(&local_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                self.notify(format!("Cannot resolve local mod directory: {e}"), true);
+                return;
+            }
+        };
+
+        let label = if cands.len() == 1 {
+            cands[0].file_name.clone()
+        } else {
+            format!("{} Downloads archive(s)", cands.len())
+        };
+        let game = self.engine.paths.active_game;
+        let settings_gen = self.tasks.settings_gen;
+        let target_pack_id = self.selected_pack_id.clone();
+        let gen = self.tasks.bump_local_install();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let committing = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let commit_bg = Arc::clone(&committing);
+        let (tx, rx) = mpsc::channel();
+        let ctx_wake = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = install_downloads_batch_into_dir(
+                &local_dir,
+                &cands,
+                false,
+                Some(&cancel_bg),
+                Some(&commit_bg),
+            );
+            let _ = tx.send(res);
+            ctx_wake.request_repaint();
+        });
+
+        self.tasks.local_install_task = Some(LocalInstallTask {
+            rx,
+            cancel,
+            committing,
+            game,
+            settings_gen,
+            canonical_mod_dir,
+            target_pack_id,
+            add_to_pack,
+            label,
+            gen,
+        });
+    }
+
+    pub(crate) fn cancel_local_install(&mut self) {
+        if let Some(ref task) = self.tasks.local_install_task {
+            if task.committing.load(Ordering::SeqCst) {
+                self.notify(
+                    "Mod installation is finalizing and can no longer be cancelled.",
+                    false,
+                );
+                return;
+            }
+            task.cancel.store(true, Ordering::SeqCst);
         }
     }
 
@@ -696,20 +1118,265 @@ impl HaulPackApp {
     }
 
     pub(crate) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
-        if let Some(ref rx) = self.tasks.downloads_rx {
-            match rx.try_recv() {
-                Ok(cands) => {
-                    self.tasks.downloads_rx = None;
+        if let Some(ref scan) = self.tasks.downloads_scan_task {
+            match scan.rx.try_recv() {
+                Ok(maybe_cands) => {
+                    let finished = self.tasks.downloads_scan_task.take();
                     self.scanning_downloads = false;
-                    self.downloads = cands;
+                    if let (Some(t), Some(cands)) = (finished, maybe_cands) {
+                        if t.gen == self.tasks.downloads_scan_gen {
+                            if !self.tasks.downloads_baseline_ready {
+                                for d in &cands {
+                                    self.tasks.seen_download_paths.insert(d.file_path.clone());
+                                }
+                                self.tasks.downloads_baseline_ready = true;
+                            } else {
+                                let mut new_count = 0usize;
+                                for d in &cands {
+                                    if self.tasks.seen_download_paths.insert(d.file_path.clone()) {
+                                        new_count += 1;
+                                    }
+                                }
+                                if new_count > 0 {
+                                    self.notify(
+                                        format!(
+                                            "Detected {new_count} new mod archive(s) in Downloads — open Get Mods or Downloads to install."
+                                        ),
+                                        false,
+                                    );
+                                }
+                            }
+                            self.downloads = cands;
+                        }
+                    }
                     ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.tasks.downloads_rx = None;
+                    self.tasks.downloads_scan_task = None;
                     self.scanning_downloads = false;
                     ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(ref task) = self.tasks.download_url_task {
+            self.get_mods_state.download_bytes = task.downloaded_bytes.load(Ordering::Relaxed);
+            self.get_mods_state.download_total = task.total_bytes.load(Ordering::Relaxed);
+            self.get_mods_state.committing = task.committing.load(Ordering::SeqCst);
+            match task.rx.try_recv() {
+                Ok(res) => {
+                    let finished = self.tasks.download_url_task.take();
+                    let was_cancelling = self.get_mods_state.cancelling;
+                    self.get_mods_state.downloading_url = false;
+                    self.get_mods_state.cancelling = false;
+                    self.get_mods_state.committing = false;
+                    self.get_mods_state.download_bytes = 0;
+                    self.get_mods_state.download_total = 0;
+                    if let Some(t) = finished {
+                        let cur_canon = self
+                            .engine
+                            .paths
+                            .local_mod_dir
+                            .as_deref()
+                            .and_then(|d| std::fs::canonicalize(d).ok());
+                        let same_game_and_dir = t.gen == self.tasks.url_download_gen
+                            && t.game == self.engine.paths.active_game
+                            && cur_canon.as_ref() == Some(&t.canonical_mod_dir);
+                        let same_settings = t.settings_gen == self.tasks.settings_gen;
+                        match res {
+                            Ok(outcome) => {
+                                if same_game_and_dir {
+                                    self.engine.refresh();
+                                    let installed_mods: Vec<crate::types::ModInfo> = outcome
+                                        .installed_stems
+                                        .iter()
+                                        .filter_map(|id| self.engine.mods_by_id.get(id).cloned())
+                                        .collect();
+                                    let count = installed_mods.len();
+                                    if same_settings {
+                                        if let Some(ref pid) = t.target_pack_id {
+                                            self.add_mods_to_pack_by_id(pid, installed_mods);
+                                        }
+                                    }
+                                    self.sync_ui_from_engine(Some(ctx), false);
+                                    self.get_mods_state.direct_url.clear();
+                                    self.get_mods_state.direct_error = None;
+                                    self.get_mods_state.collision_url = None;
+                                    self.get_mods_state.collision_files.clear();
+                                    let mb = outcome.bytes_downloaded as f64 / (1024.0 * 1024.0);
+                                    let suffix = if was_cancelling {
+                                        " (final commit finished before cancel took effect)"
+                                    } else {
+                                        ""
+                                    };
+                                    self.notify(
+                                        format!(
+                                            "Downloaded & installed {} ({mb:.1} MB · {count} mod(s)){suffix}",
+                                            outcome.file_name
+                                        ),
+                                        false,
+                                    );
+                                }
+                            }
+                            Err(DirectDownloadError::Cancelled) => {
+                                self.get_mods_state.direct_error = None;
+                                self.notify("Mod download cancelled.", false);
+                            }
+                            Err(DirectDownloadError::Collision {
+                                existing_files,
+                                file_name,
+                            }) => {
+                                if same_game_and_dir {
+                                    self.get_mods_state.collision_url = Some(t.url);
+                                    self.get_mods_state.collision_files = existing_files.clone();
+                                    self.get_mods_state.direct_error = Some(format!(
+                                        "Blocked silent overwrite: '{file_name}' matches existing installed mod(s): {}. Confirm overwrite below if intended.",
+                                        existing_files.join(", ")
+                                    ));
+                                }
+                            }
+                            Err(DirectDownloadError::Failed(e)) => {
+                                if same_game_and_dir {
+                                    self.get_mods_state.direct_error = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let _ = self.tasks.download_url_task.take();
+                    self.get_mods_state.downloading_url = false;
+                    self.get_mods_state.cancelling = false;
+                    self.get_mods_state.committing = false;
+                    self.get_mods_state.direct_error =
+                        Some("Download worker exited unexpectedly.".into());
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+            }
+        }
+
+        if let Some(ref task) = self.tasks.local_install_task {
+            match task.rx.try_recv() {
+                Ok(res) => {
+                    let finished = self.tasks.local_install_task.take();
+                    if let Some(t) = finished {
+                        let cur_canon = self
+                            .engine
+                            .paths
+                            .local_mod_dir
+                            .as_deref()
+                            .and_then(|d| std::fs::canonicalize(d).ok());
+                        let same_game_and_dir = t.gen == self.tasks.local_install_gen
+                            && t.game == self.engine.paths.active_game
+                            && cur_canon.as_ref() == Some(&t.canonical_mod_dir);
+                        let same_settings = t.settings_gen == self.tasks.settings_gen;
+                        if same_game_and_dir {
+                            match res {
+                                Ok(raw) => {
+                                    let installed_stems = raw.installed_stems;
+                                    let already_stems = raw.already_stems;
+                                    let folder_collisions = raw.folder_collisions;
+                                    let errors = raw.errors;
+                                    let was_cancelled = raw.cancelled;
+                                    let any_committed = raw.any_committed;
+                                    if !installed_stems.is_empty() {
+                                        self.engine.refresh();
+                                    }
+                                    let mut seen_inst = HashSet::new();
+                                    let installed: Vec<crate::types::ModInfo> = installed_stems
+                                        .into_iter()
+                                        .filter(|id| seen_inst.insert(id.clone()))
+                                        .filter_map(|id| self.engine.mods_by_id.get(&id).cloned())
+                                        .collect();
+                                    let mut seen_already = HashSet::new();
+                                    let already_in_mod_dir: Vec<crate::types::ModInfo> =
+                                        already_stems
+                                            .into_iter()
+                                            .filter(|id| {
+                                                !seen_inst.contains(id)
+                                                    && seen_already.insert(id.clone())
+                                            })
+                                            .filter_map(|id| {
+                                                self.engine.mods_by_id.get(&id).cloned()
+                                            })
+                                            .collect();
+                                    let installed_count = installed.len();
+                                    let already_count = already_in_mod_dir.len();
+                                    let err_count = errors.len();
+
+                                    if t.add_to_pack && same_settings {
+                                        if let Some(ref pid) = t.target_pack_id {
+                                            let mut to_add = installed;
+                                            to_add.extend(already_in_mod_dir);
+                                            self.add_mods_to_pack_by_id(pid, to_add);
+                                        }
+                                    }
+                                    self.sync_ui_from_engine(Some(ctx), false);
+
+                                    if !folder_collisions.is_empty() {
+                                        self.folder_overwrite_modal.open = true;
+                                        self.folder_overwrite_modal.collisions = folder_collisions;
+                                        self.folder_overwrite_modal.add_to_active_pack =
+                                            t.add_to_pack;
+                                    }
+
+                                    if was_cancelled && any_committed {
+                                        self.notify(
+                                            format!(
+                                                "Installed {installed_count} mod(s); remaining items cancelled."
+                                            ),
+                                            false,
+                                        );
+                                    } else if was_cancelled {
+                                        self.notify("Mod installation cancelled.", false);
+                                    } else if installed_count > 0 && err_count == 0 {
+                                        self.notify(
+                                            format!("Installed {installed_count} mod(s)"),
+                                            false,
+                                        );
+                                    } else if installed_count > 0 && err_count > 0 {
+                                        self.notify(
+                                            format!(
+                                                "Installed {installed_count} mod(s); {err_count} skipped ({})",
+                                                errors[0]
+                                            ),
+                                            true,
+                                        );
+                                    } else if already_count > 0 && err_count == 0 {
+                                        self.notify(
+                                            format!(
+                                                "{already_count} mod(s) already in mod folder{}",
+                                                if t.add_to_pack {
+                                                    " and added to pack"
+                                                } else {
+                                                    ""
+                                                }
+                                            ),
+                                            false,
+                                        );
+                                    } else if let Some(first_err) = errors.first() {
+                                        self.notify(first_err.clone(), true);
+                                    }
+                                }
+                                Err(e) => self.notify(e, true),
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let _ = self.tasks.local_install_task.take();
+                    self.notify("Mod installation worker exited unexpectedly.", true);
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
             }
         }
 
@@ -2791,5 +3458,592 @@ mod tests {
         app.handle_apply_confirmed_inner("ets2:local:4d61696e", &pack.id, true);
         assert_eq!(fs::read(&sii_path).unwrap(), after_bytes);
         assert_eq!(app.engine.list_backups().len(), backups_after);
+    }
+
+    #[test]
+    fn v140_ui_drag_drop_delete_modal_compat_filter_get_mods_and_apply_outdated_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        let prof_dir = docs.join("profiles").join("4d61696e");
+        let drop_dir = tmp.path().join("drop");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&prof_dir).unwrap();
+        fs::create_dir_all(&drop_dir).unwrap();
+        fs::write(
+            docs.join("game.log.txt"),
+            "00:00:01.000 : Euro Truck Simulator 2 init ver.1.62.4.2\n",
+        )
+        .unwrap();
+        fs::write(
+            prof_dir.join("profile.sii"),
+            "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Main\"\n active_mods: 0\n}\n}\n",
+        )
+        .unwrap();
+
+        let old_dir = mod_dir.join("legacy_truck");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(
+            old_dir.join("manifest.sii"),
+            "SiiNunit\n{\nmod_package : .m {\n display_name: \"Legacy Truck\"\n compatible_versions[]: \"1.50.*\"\n}\n}\n",
+        )
+        .unwrap();
+
+        let ok_dir = mod_dir.join("fresh_truck");
+        fs::create_dir_all(&ok_dir).unwrap();
+        fs::write(
+            ok_dir.join("manifest.sii"),
+            "SiiNunit\n{\nmod_package : .m {\n display_name: \"Fresh Truck\"\n compatible_versions[]: \"1.62.*\"\n}\n}\n",
+        )
+        .unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let pack = store
+            .create_pack(
+                GameId::Ets2,
+                "Test Pack".into(),
+                String::new(),
+                None,
+                None,
+                vec![ModpackItem {
+                    package_id: "legacy_truck".into(),
+                    display_name: "Legacy Truck".into(),
+                    enabled: true,
+                    source: Some(ModSource::Local),
+                    workshop_id: None,
+                    version: None,
+                    note: None,
+                }],
+            )
+            .unwrap();
+
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        let mut app = HaulPackApp::new_for_test(engine);
+        app.packs = vec![pack.clone()];
+        app.selected_pack_id = Some(pack.id.clone());
+
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 860.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. OS drag-and-drop nested .zip bundle installs inner .scs and adds it to active pack
+        let inner_scs = drop_dir.join("dropped_inner.scs");
+        make_zip_mod(&inner_scs, "data.sii", b"hello");
+        let inner_bytes = fs::read(&inner_scs).unwrap();
+        let bundle_zip = drop_dir.join("bundle_drop.zip");
+        {
+            let f = fs::File::create(&bundle_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("pkg/dropped_inner.scs", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&inner_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut raw_drop = raw.clone();
+        raw_drop.dropped_files = vec![egui::DroppedFile {
+            path: Some(bundle_zip),
+            ..Default::default()
+        }];
+        let _ = ctx.run(raw_drop, |ctx| {
+            app.render_modals(ctx);
+        });
+        assert!(app.tasks.local_install_task.is_some());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.tasks.local_install_task.is_some() && Instant::now() < deadline {
+            app.poll_background_tasks(&ctx);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(app.tasks.local_install_task.is_none());
+        assert!(app.engine.mods_by_id.contains_key("dropped_inner"));
+        assert!(app
+            .active_pack()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.package_id == "dropped_inner"));
+
+        // 2. Library view compatibility filter distinguishes Outdated, Universal, and Unknown (P3-02)
+        app.library_state.compat_filter = crate::ui::views::CompatFilterTab::Outdated;
+        let out_lib = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::ui::views::render_library_view(
+                    ui,
+                    &mut app.library_state,
+                    &app.engine.mods,
+                    &app.textures,
+                    true,
+                    &HashSet::new(),
+                    &app.incompatible_mod_ids,
+                    0,
+                    "ETS2",
+                    Some("1.62.4.2"),
+                );
+            });
+        });
+        let mut lib_texts = Vec::new();
+        for cs in &out_lib.shapes {
+            collect_texts(&cs.shape, &mut lib_texts);
+        }
+        assert!(lib_texts.iter().any(|t| t.contains("Legacy Truck")));
+        assert!(!lib_texts.iter().any(|t| t.contains("Fresh Truck")));
+
+        // P3-02: When game_version is None, a version-restricted mod MUST appear under Unknown, NOT Universal
+        app.library_state.compat_filter = crate::ui::views::CompatFilterTab::Universal;
+        let out_univ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::ui::views::render_library_view(
+                    ui,
+                    &mut app.library_state,
+                    &app.engine.mods,
+                    &app.textures,
+                    true,
+                    &HashSet::new(),
+                    &app.incompatible_mod_ids,
+                    0,
+                    "ETS2",
+                    None,
+                );
+            });
+        });
+        let mut univ_texts = Vec::new();
+        for cs in &out_univ.shapes {
+            collect_texts(&cs.shape, &mut univ_texts);
+        }
+        assert!(
+            !univ_texts.iter().any(|t| t.contains("Legacy Truck")),
+            "version-restricted mod must not appear under Universal when game version is unknown"
+        );
+        app.library_state.compat_filter = crate::ui::views::CompatFilterTab::Unknown;
+        let out_unk = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::ui::views::render_library_view(
+                    ui,
+                    &mut app.library_state,
+                    &app.engine.mods,
+                    &app.textures,
+                    true,
+                    &HashSet::new(),
+                    &app.incompatible_mod_ids,
+                    0,
+                    "ETS2",
+                    None,
+                );
+            });
+        });
+        let mut unk_texts = Vec::new();
+        for cs in &out_unk.shapes {
+            collect_texts(&cs.shape, &mut unk_texts);
+        }
+        assert!(unk_texts.iter().any(|t| t.contains("Legacy Truck")));
+
+        // 3. Delete modal opens with pack references and honest recoverable Mod Trash text
+        app.open_delete_mod_modal("legacy_truck");
+        assert!(app.delete_mod_modal.open);
+        assert_eq!(app.delete_mod_modal.referenced_packs.len(), 1);
+        let _ = ctx.run(raw.clone(), |ctx| {
+            let _ =
+                crate::ui::modals::render_delete_mod_modal(ctx, &mut app.delete_mod_modal, "ETS2");
+        });
+        let out_del = ctx.run(raw.clone(), |ctx| {
+            let _ =
+                crate::ui::modals::render_delete_mod_modal(ctx, &mut app.delete_mod_modal, "ETS2");
+        });
+        let mut del_texts = Vec::new();
+        for cs in &out_del.shapes {
+            collect_texts(&cs.shape, &mut del_texts);
+        }
+        assert!(del_texts.iter().any(|t| t.contains("Legacy Truck")));
+        assert!(del_texts.iter().any(|t| t.contains("Test Pack")));
+        assert!(del_texts.iter().any(|t| t.contains("Mod Trash")));
+
+        // 4. Get Mods tab renders all 6 curated ETS2 sources & direct download section
+        let out_gm = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::ui::get_mods_view::render_get_mods_view(
+                    ui,
+                    &mut app.get_mods_state,
+                    GameId::Ets2,
+                    &app.downloads,
+                    false,
+                    false,
+                );
+            });
+        });
+        let mut gm_texts = Vec::new();
+        for cs in &out_gm.shapes {
+            collect_texts(&cs.shape, &mut gm_texts);
+        }
+        assert!(gm_texts.iter().any(|t| t.contains("Steam Workshop (ETS2)")));
+        assert!(gm_texts.iter().any(|t| t.contains("TruckyMods (ETS2)")));
+        assert!(gm_texts.iter().any(|t| t.contains("ProMods")));
+        assert!(gm_texts.iter().any(|t| t.contains("Grimes Weather Mods")));
+        assert!(gm_texts
+            .iter()
+            .any(|t| t.contains("Direct Download from HTTPS Archive URL")));
+
+        // 5. Apply modal renders non-blocking outdated mod warning
+        let diff = app
+            .engine
+            .diff_profile("ets2:local:4d61696e", app.active_pack().unwrap())
+            .unwrap();
+        assert_eq!(diff.outdated_enabled.len(), 1);
+        app.apply_modal = crate::ui::modals::ApplyModalState {
+            open: true,
+            profile_id: "ets2:local:4d61696e".into(),
+            pack_id: pack.id.clone(),
+            game: GameId::Ets2,
+            pack_snapshot: app.active_pack().cloned(),
+            diff: Some(diff),
+            error: None,
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            let _ = crate::ui::modals::render_apply_modal(ctx, &mut app.apply_modal, "ETS2");
+        });
+        let out_apply = ctx.run(raw, |ctx| {
+            let _ = crate::ui::modals::render_apply_modal(ctx, &mut app.apply_modal, "ETS2");
+        });
+        let mut apply_texts = Vec::new();
+        for cs in &out_apply.shapes {
+            collect_texts(&cs.shape, &mut apply_texts);
+        }
+        assert!(
+            apply_texts
+                .iter()
+                .any(|t| t.contains("Version warning (non-blocking)") && t.contains("1.62.4.2")),
+            "Apply modal must display outdated version warning, got: {apply_texts:?}"
+        );
+    }
+
+    #[test]
+    fn round1_ui_regressions_downloads_watch_game_switch_undo_cancel_and_pack_binding() {
+        use crate::ets2::discovery::discover_ets2_paths;
+        use crate::ets2::mod_scanner::scan_all_mods;
+        use crate::store::PackStore;
+        use crate::types::{AppSettings, GamePathOverrides, ModSource, ModpackItem};
+        use crate::ui::app::ActiveTab;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        let dl_dir = tmp.path().join("downloads");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::write(
+            docs.join("game.log.txt"),
+            "00:00:01.000 : Euro Truck Simulator 2 init ver.1.62.4.2\n",
+        )
+        .unwrap();
+
+        let mod_a = mod_dir.join("alpha_truck.scs");
+        make_zip_mod(&mod_a, "data_a.sii", b"alpha");
+        let mod_b = mod_dir.join("beta_truck.scs");
+        make_zip_mod(&mod_b, "data_b.sii", b"beta");
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+
+        let pack_a = store
+            .create_pack(
+                GameId::Ets2,
+                "Pack A".into(),
+                String::new(),
+                None,
+                None,
+                vec![ModpackItem {
+                    package_id: "alpha_truck".into(),
+                    display_name: "Alpha".into(),
+                    enabled: true,
+                    source: Some(ModSource::Local),
+                    workshop_id: None,
+                    version: None,
+                    note: None,
+                }],
+            )
+            .unwrap();
+        let pack_b = store
+            .create_pack(
+                GameId::Ets2,
+                "Pack B".into(),
+                String::new(),
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        let mut app = HaulPackApp::new_for_test(engine);
+        app.packs = vec![pack_a.clone(), pack_b.clone()];
+        app.selected_pack_id = Some(pack_a.id.clone());
+        app.active_tab = ActiveTab::GetMods;
+        assert!(!app.paste_modal.open && !app.share_modal.open);
+
+        let ctx = egui::Context::default();
+        let raw_focused = egui::RawInput {
+            focused: true,
+            ..Default::default()
+        };
+
+        // 1. P2-01: Downloads watcher fires on ActiveTab::GetMods with NO modal open
+        app.tasks.downloads_baseline_ready = false;
+        app.tasks.last_downloads_dir_mtime = None;
+        app.tasks.was_focused_downloads = false;
+        let dl_mod1 = dl_dir.join("browser_dl.scs");
+        make_zip_mod(&dl_mod1, "data_dl.sii", b"dl");
+        let _ = ctx.run(raw_focused.clone(), |ctx| {
+            app.check_downloads_folder_watch_dir(ctx, &dl_dir);
+        });
+        assert!(
+            app.tasks.downloads_scan_task.is_some(),
+            "Downloads watcher must trigger scan on GetMods with no modal open"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.tasks.downloads_scan_task.is_some() && Instant::now() < deadline {
+            app.poll_background_tasks(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.downloads.len(), 1);
+        assert!(app.toast.is_none(), "initial baseline scan must not toast");
+
+        // 2. P3-01: Switching games and rescanning the same Downloads must NOT falsely toast
+        assert!(app.switch_active_game(&ctx, GameId::Ats, false));
+        app.toast = None;
+        app.spawn_downloads_scan_in_dir(&ctx, dl_dir.clone());
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while app.tasks.downloads_scan_task.is_some() && Instant::now() < deadline2 {
+            app.poll_background_tasks(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.toast.is_none(),
+            "game switch must NOT falsely re-announce previously seen downloads, got: {:?}",
+            app.toast
+        );
+        assert!(app.switch_active_game(&ctx, GameId::Ets2, false));
+        app.select_pack(Some(pack_a.id.clone()), false);
+
+        // 3. P2-02: Direct download completion adds to initiating Pack A even after switching to Pack B
+        let canon_mod_dir = fs::canonicalize(&mod_dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let dl_gen = app.tasks.bump_url_download();
+        app.tasks.download_url_task = Some(DownloadUrlTask {
+            rx,
+            downloaded_bytes: Arc::new(AtomicU64::new(100)),
+            total_bytes: Arc::new(AtomicU64::new(100)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            committing: Arc::new(AtomicBool::new(false)),
+            game: GameId::Ets2,
+            settings_gen: app.tasks.settings_gen,
+            canonical_mod_dir: canon_mod_dir.clone(),
+            target_pack_id: Some(pack_a.id.clone()),
+            url: "https://example.com/beta_truck.scs".into(),
+            gen: dl_gen,
+        });
+        app.get_mods_state.downloading_url = true;
+        // User switches active pack to Pack B while download is in flight
+        app.select_pack(Some(pack_b.id.clone()), false);
+        tx.send(Ok(DirectDownloadOutcome {
+            installed_stems: vec!["beta_truck".into()],
+            file_name: "beta_truck.scs".into(),
+            bytes_downloaded: 100,
+        }))
+        .unwrap();
+        app.poll_background_tasks(&ctx);
+        assert!(app
+            .engine
+            .store
+            .get_pack(&pack_a.id)
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.package_id == "beta_truck"));
+        assert!(
+            !app.engine
+                .store
+                .get_pack(&pack_b.id)
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.package_id == "beta_truck"),
+            "Pack B must NOT receive a download initiated from Pack A"
+        );
+
+        // 4. P1-02: Cancel retains DownloadUrlTask until worker acknowledges and blocks game switch
+        let (tx_c, rx_c) = mpsc::channel();
+        let dl_gen2 = app.tasks.bump_url_download();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        app.tasks.download_url_task = Some(DownloadUrlTask {
+            rx: rx_c,
+            downloaded_bytes: Arc::new(AtomicU64::new(50)),
+            total_bytes: Arc::new(AtomicU64::new(100)),
+            cancel: Arc::clone(&cancel_flag),
+            committing: Arc::new(AtomicBool::new(false)),
+            game: GameId::Ets2,
+            settings_gen: app.tasks.settings_gen,
+            canonical_mod_dir: canon_mod_dir,
+            target_pack_id: Some(pack_a.id.clone()),
+            url: "https://example.com/slow.scs".into(),
+            gen: dl_gen2,
+        });
+        app.get_mods_state.downloading_url = true;
+        app.cancel_direct_url_download();
+        assert!(cancel_flag.load(Ordering::SeqCst));
+        assert!(app.get_mods_state.cancelling);
+        assert!(
+            app.tasks.download_url_task.is_some(),
+            "task must remain tracked until worker finishes cleanup"
+        );
+        assert!(
+            !app.switch_active_game(&ctx, GameId::Ats, false),
+            "game switch must stay blocked while cancel is pending"
+        );
+        tx_c.send(Err(DirectDownloadError::Cancelled)).unwrap();
+        app.poll_background_tasks(&ctx);
+        assert!(app.tasks.download_url_task.is_none());
+        assert!(!app.get_mods_state.downloading_url);
+        assert!(!app.get_mods_state.cancelling);
+
+        // 5. P2-06: Undo/redo after uninstall + cleanup NEVER resurrects deleted mod
+        app.select_pack(Some(pack_a.id.clone()), false);
+        // Push an edit so Pack A has both undo and redo history containing alpha_truck
+        let mut edited = app.active_pack().unwrap().clone();
+        edited.items.reverse();
+        assert!(app.save_pack_update(edited, true));
+        assert!(app.can_undo());
+        let del_res = app.engine.delete_local_mod("alpha_truck", true).unwrap();
+        app.sync_ui_from_engine(None, false);
+        app.reconcile_history_after_mod_delete(&del_res.affected_pack_ids, &del_res.package_id);
+        app.perform_undo();
+        assert!(
+            !app.active_pack()
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.package_id == "alpha_truck"),
+            "Ctrl+Z after uninstall cleanup must NEVER resurrect deleted mod"
+        );
+        app.perform_redo();
+        assert!(
+            !app.active_pack()
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.package_id == "alpha_truck"),
+            "Ctrl+Y after uninstall cleanup must NEVER resurrect deleted mod"
+        );
+
+        // 6. N-1: Spawning a new Downloads scan cancels the previous scan's cancel token
+        let (_tx_old, rx_old) = mpsc::channel();
+        let old_cancel = Arc::new(AtomicBool::new(false));
+        app.tasks.downloads_scan_task = Some(DownloadsScanTask {
+            rx: rx_old,
+            cancel: Arc::clone(&old_cancel),
+            gen: app.tasks.downloads_scan_gen,
+        });
+        app.spawn_downloads_scan_in_dir(&ctx, dl_dir.clone());
+        assert!(
+            old_cancel.load(Ordering::SeqCst),
+            "spawning a replacement Downloads scan must cancel the prior in-flight scan"
+        );
+        let deadline3 = Instant::now() + Duration::from_secs(3);
+        while app.tasks.downloads_scan_task.is_some() && Instant::now() < deadline3 {
+            app.poll_background_tasks(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 7. N-3: Committing flag resets to false after each item in a batch so subsequent items stay cancellable
+        let batch_commit_flag = Arc::new(AtomicBool::new(false));
+        let item_scs = dl_dir.join("batch_one.scs");
+        make_zip_mod(&item_scs, "b1.sii", b"one");
+        let batch_report = crate::ets2::engine::install_dropped_paths_into_dir(
+            &mod_dir,
+            &app.engine.mods_by_id,
+            vec![item_scs],
+            false,
+            None,
+            Some(&batch_commit_flag),
+        )
+        .unwrap();
+        assert!(batch_report.any_committed);
+        assert!(
+            !batch_commit_flag.load(Ordering::SeqCst),
+            "committing flag must reset to false after item commit completes"
+        );
     }
 }

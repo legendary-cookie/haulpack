@@ -678,17 +678,23 @@ pub fn segmented_control<T: Copy + PartialEq>(
     changed
 }
 
-pub fn quiet_badge(ui: &mut egui::Ui, text: &str) {
+pub fn quiet_badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let p = palette(ui.ctx());
-    pill_badge(ui, text, p.text_secondary, p.inset, p.border_subtle);
+    pill_badge(ui, text, p.text_secondary, p.inset, p.border_subtle)
 }
 
-pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
+pub fn pill_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+) -> egui::Response {
     let p = palette(ui.ctx());
     let font_id = FontId::new(10.5, p.semibold_family());
     let galley = ui.painter().layout_no_wrap(text.to_string(), font_id, fg);
     let size = Vec2::new(galley.size().x + 14.0, 20.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, 6.0, bg);
         ui.painter().rect_stroke(
@@ -700,6 +706,7 @@ pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, borde
         ui.painter()
             .galley(rect.center() - galley.size() * 0.5, galley, fg);
     }
+    resp
 }
 
 pub fn clickable_badge(

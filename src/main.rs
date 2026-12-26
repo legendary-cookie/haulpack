@@ -187,6 +187,7 @@ fn main() -> eframe::Result<()> {
             if let Some(t) = args.get(i + 1) {
                 initial_tab = match t.as_str() {
                     "library" => crate::ui::app::ActiveTab::Library,
+                    "getmods" => crate::ui::app::ActiveTab::GetMods,
                     "profiles" => crate::ui::app::ActiveTab::Profiles,
                     "crashlog" => crate::ui::app::ActiveTab::CrashLog,
                     "settings" => crate::ui::app::ActiveTab::Settings,

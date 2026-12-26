@@ -858,6 +858,21 @@ fn insert_dedup_mod(
     }
 }
 
+fn has_rollback_uuid_suffix(lower: &str) -> bool {
+    let Some((_, tail)) = lower.rsplit_once(".rollback.") else {
+        return false;
+    };
+    tail.len() == 36 && tail.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+pub(crate) fn is_internal_staging_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(".hp_")
+        || lower.starts_with(".haulpack_")
+        || (lower.starts_with('.') && lower.ends_with(".tmp"))
+        || has_rollback_uuid_suffix(&lower)
+}
+
 pub fn scan_all_mods(
     paths: &DiscoveredPaths,
     known_titles: &HashMap<String, String>,
@@ -871,6 +886,13 @@ pub fn scan_all_mods(
             let mut sorted_paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             sorted_paths.sort();
             for full_path in sorted_paths {
+                let entry_name = full_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if is_internal_staging_name(&entry_name) {
+                    continue;
+                }
                 let key = full_path.to_string_lossy().into_owned();
                 if full_path.is_dir() {
                     let pkg_id = full_path

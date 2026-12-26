@@ -370,12 +370,98 @@ pub struct SystemStatus {
     pub profile_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModCompatStatus {
+    /// `manifest.sii` declares `compatible_versions[]` and at least one matches the detected game version.
+    Compatible,
+    /// `manifest.sii` declares `compatible_versions[]` and NONE match the detected game version.
+    Outdated,
+    /// `manifest.sii` omits `compatible_versions[]` (universal / not version-locked).
+    Universal,
+    /// `manifest.sii` declares `compatible_versions[]`, but `game.log.txt` has not reported a game version yet.
+    GameVersionUnknown,
+}
+
+pub fn evaluate_mod_compatibility(
+    compatible_versions: &[String],
+    game_version: Option<&str>,
+) -> ModCompatStatus {
+    if compatible_versions.is_empty() {
+        return ModCompatStatus::Universal;
+    }
+    let Some(gv) = game_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ModCompatStatus::GameVersionUnknown;
+    };
+    if compatible_versions
+        .iter()
+        .any(|pat| crate::ets2::sii_parser::version_pattern_matches(pat, gv))
+    {
+        ModCompatStatus::Compatible
+    } else {
+        ModCompatStatus::Outdated
+    }
+}
+
+pub fn format_compat_tooltip(
+    compatible_versions: &[String],
+    game_version: Option<&str>,
+    game_short_name: &str,
+) -> String {
+    let declared = compatible_versions.join(", ");
+    match evaluate_mod_compatibility(compatible_versions, game_version) {
+        ModCompatStatus::Compatible => {
+            let gv = game_version.unwrap_or("unknown");
+            format!("Compatible with {game_short_name} {gv} (manifest: {declared}).")
+        }
+        ModCompatStatus::Outdated => {
+            let gv = game_version.unwrap_or("unknown");
+            format!(
+                "May be incompatible: mod targets {declared}, but your {game_short_name} is {gv}."
+            )
+        }
+        ModCompatStatus::Universal => {
+            "No compatible_versions restriction in manifest.sii (universal / any game version)."
+                .into()
+        }
+        ModCompatStatus::GameVersionUnknown => format!(
+            "Mod declares {declared}. Launch {game_short_name} once so game.log.txt reports your version."
+        ),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileLabelChange {
     pub package_id: String,
     pub from_display_name: String,
     pub to_display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OutdatedApplyMod {
+    pub package_id: String,
+    pub display_name: String,
+    pub compatible_versions: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteModResult {
+    pub package_id: String,
+    pub display_name: String,
+    pub removed_from_packs: usize,
+    pub affected_pack_ids: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub quarantine_dir: String,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub struct DroppedInstallReport {
+    pub installed: Vec<ModInfo>,
+    pub already_in_mod_dir: Vec<ModInfo>,
+    pub folder_collisions: Vec<(std::path::PathBuf, String)>,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +483,10 @@ pub struct ApplyDiffResult {
     pub duplicate_enabled: Vec<DuplicateRowConflict>,
     #[serde(default)]
     pub identity_conflicts: Vec<IdentityConflict>,
+    #[serde(default)]
+    pub outdated_enabled: Vec<OutdatedApplyMod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_game_version: Option<String>,
     #[serde(default)]
     pub label_changes: Vec<ProfileLabelChange>,
     #[serde(default)]

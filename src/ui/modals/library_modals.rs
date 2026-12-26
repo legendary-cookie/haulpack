@@ -8,14 +8,18 @@ use crate::ets2::share_codec::{
     canonical_package_keys, check_identity_conflict, find_enabled_pack_item_conflicts_indexed,
     format_conflict_rows_summary, normalize_package_identifier,
 };
-use crate::types::{ConflictReport, ModInfo, ModSource, Modpack, ModpackItem};
+use crate::types::{
+    evaluate_mod_compatibility, format_compat_tooltip, ArchiveType, ConflictReport,
+    ModCompatStatus, ModInfo, ModSource, Modpack, ModpackItem,
+};
 use crate::ui::load_order::render_mod_thumb;
 use crate::ui::modals::{
-    AddModsModalState, ArchiveBrowserState, CompareMergeModalState, ModalAction,
+    AddModsModalState, ArchiveBrowserState, CompareMergeModalState, DeleteModModalState,
+    FolderOverwriteModalState, ModalAction,
 };
 use crate::ui::theme::{
-    emerald_button, kpi_tile, modal_backdrop, palette, pill_badge, primary_button, quiet_badge,
-    secondary_button, segmented_control,
+    danger_button, emerald_button, kpi_tile, modal_backdrop, palette, pill_badge, primary_button,
+    quiet_badge, secondary_button, segmented_control,
 };
 use crate::ui::views::SourceFilterTab;
 
@@ -249,16 +253,33 @@ pub fn render_mod_details_modal(
                     }
                 });
             }
-            if !m.compatible_versions.is_empty() {
-                ui.label(
-                    RichText::new(format!(
-                        "Compatible versions: {}",
-                        m.compatible_versions.join(", ")
-                    ))
-                    .size(12.0)
-                    .color(p.text_muted),
-                );
-            }
+            let game_short = engine.paths.active_game.short_name();
+            let game_ver = engine.paths.ets2_version.as_deref();
+            let compat = evaluate_mod_compatibility(&m.compatible_versions, game_ver);
+            let compat_tip = format_compat_tooltip(&m.compatible_versions, game_ver, game_short);
+            ui.horizontal_wrapped(|ui| {
+                match compat {
+                    ModCompatStatus::Compatible => {
+                        pill_badge(
+                            ui,
+                            "Compatible",
+                            p.emerald,
+                            p.emerald_dim,
+                            p.emerald_border,
+                        );
+                    }
+                    ModCompatStatus::Outdated => {
+                        pill_badge(ui, "Outdated", p.accent, p.accent_dim, p.accent_border);
+                    }
+                    ModCompatStatus::Universal => {
+                        quiet_badge(ui, "Any Game Version");
+                    }
+                    ModCompatStatus::GameVersionUnknown => {
+                        quiet_badge(ui, "Game Version Unknown");
+                    }
+                }
+                ui.label(RichText::new(compat_tip).size(11.5).color(p.text_muted));
+            });
             ui.label(
                 RichText::new(format!("Package ID: {}", m.package_id))
                     .monospace()
@@ -292,7 +313,12 @@ pub fn render_mod_details_modal(
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if let Some(ref url) = m.workshop_url {
-                    if ui.add(primary_button(ctx, "Open Workshop")).clicked() {
+                    let ws_btn_label = if m.source == ModSource::Workshop {
+                        "Open / Unsubscribe on Steam"
+                    } else {
+                        "Open Workshop"
+                    };
+                    if ui.add(primary_button(ctx, ws_btn_label)).clicked() {
                         if let Err(e) = open_external_url(url) {
                             action = Some(ModalAction::Notify(e, true));
                         }
@@ -302,6 +328,22 @@ pub fn render_mod_details_modal(
                     if let Err(e) = engine.reveal_path(&m.file_path) {
                         action = Some(ModalAction::Notify(e, true));
                     }
+                }
+                if m.source == ModSource::Local {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let del_tip = if m.archive_type == ArchiveType::Directory {
+                            "Move this unpacked local mod folder to recoverable Mod Trash (.haulpack_trash)"
+                        } else {
+                            "Move this local mod file to recoverable Mod Trash (.haulpack_trash)"
+                        };
+                        if ui
+                            .add(danger_button(ctx, "Delete from Disk..."))
+                            .on_hover_text(del_tip)
+                            .clicked()
+                        {
+                            action = Some(ModalAction::RequestDeleteMod(m.package_id.clone()));
+                        }
+                    });
                 }
             });
 
@@ -825,9 +867,11 @@ pub fn render_downloads_modal(
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Detected ETS2/ATS mod archives in your Downloads folder.")
-                        .size(12.0)
-                        .color(p.text_muted),
+                    RichText::new(
+                        "Detected ETS2/ATS mod archives in your Downloads folder (installs and adds to active pack).",
+                    )
+                    .size(12.0)
+                    .color(p.text_muted),
                 );
                 if !scanning && !downloads.is_empty() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -889,6 +933,8 @@ pub fn render_downloads_modal(
                                                         inner.len()
                                                     ),
                                                 );
+                                            } else if matches!(d.kind, DownloadKind::ModFolder) {
+                                                quiet_badge(ui, "Unpacked Folder");
                                             }
                                             if !d.existing_package_ids.is_empty() {
                                                 pill_badge(
@@ -929,5 +975,283 @@ pub fn render_downloads_modal(
         });
 
     *open = keep_open;
+    action
+}
+
+pub fn render_delete_mod_modal(
+    ctx: &egui::Context,
+    state: &mut DeleteModModalState,
+    game_short_name: &str,
+) -> Option<ModalAction> {
+    if !state.open {
+        return None;
+    }
+    let p = palette(ctx);
+    modal_backdrop(ctx);
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.open = false;
+        return None;
+    }
+
+    let mut action = None;
+    let mut keep_open = state.open;
+    let mut close_now = false;
+
+    egui::Window::new("Delete Local Mod from Disk")
+        .order(egui::Order::Foreground)
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(500.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(p.semibold(&state.display_name, 15.0, p.text_primary));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                quiet_badge(
+                    ui,
+                    if state.is_dir {
+                        "Unpacked Folder"
+                    } else {
+                        "Local File"
+                    },
+                );
+                quiet_badge(
+                    ui,
+                    &format!("{:.1} MB", state.size_bytes as f64 / (1024.0 * 1024.0)),
+                );
+                pill_badge(
+                    ui,
+                    "Recoverable via Mod Trash (.haulpack_trash)",
+                    p.emerald,
+                    p.emerald_dim,
+                    p.emerald_border,
+                );
+            });
+            ui.add_space(6.0);
+            egui::Frame::NONE
+                .fill(p.inset)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&state.file_path)
+                                .monospace()
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                });
+
+            if !state.referenced_packs.is_empty() {
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(p.accent_dim)
+                    .stroke(Stroke::new(1.0_f32, p.accent_border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(p.semibold(
+                            format!(
+                                "Referenced by {} saved {game_short_name} modpack(s):",
+                                state.referenced_packs.len()
+                            ),
+                            12.0,
+                            p.accent,
+                        ));
+                        for (_, pname) in state.referenced_packs.iter().take(6) {
+                            ui.label(
+                                RichText::new(format!("• {pname}"))
+                                    .size(11.5)
+                                    .color(p.text_primary),
+                            );
+                        }
+                        if state.referenced_packs.len() > 6 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "...and {} more modpack(s)",
+                                    state.referenced_packs.len() - 6
+                                ))
+                                .size(11.0)
+                                .color(p.text_muted),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut state.remove_from_packs,
+                            format!(
+                                "Also remove this mod from all {} referenced modpack(s)",
+                                state.referenced_packs.len()
+                            ),
+                        );
+                    });
+            }
+
+            if state.game_running {
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(p.accent_dim)
+                    .stroke(Stroke::new(1.0_f32, p.accent_border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(p.semibold(
+                                format!(
+                                    "{game_short_name} is running. Close the game before deleting."
+                                ),
+                                12.0,
+                                p.accent,
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(secondary_button(ctx, "Re-check")).clicked() {
+                                        action = Some(ModalAction::RecheckDeleteModStatus);
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+
+            if let Some(ref err) = state.error {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(p.crimson_dim)
+                    .stroke(Stroke::new(1.0_f32, p.crimson_border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(RichText::new(err).size(11.5).color(p.crimson)).wrap(),
+                        );
+                    });
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(secondary_button(ctx, "Open Mod Trash"))
+                    .on_hover_text("Open the recoverable .haulpack_trash folder")
+                    .clicked()
+                {
+                    action = Some(ModalAction::OpenTrashFolder);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!state.game_running, danger_button(ctx, "Move to Mod Trash"))
+                        .clicked()
+                    {
+                        action = Some(ModalAction::ConfirmDeleteMod {
+                            package_id: state.package_id.clone(),
+                            remove_from_packs: state.remove_from_packs,
+                        });
+                    }
+                    if ui.add(secondary_button(ctx, "Cancel")).clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+        });
+
+    state.open = keep_open && !close_now;
+    action
+}
+
+pub fn render_folder_overwrite_modal(
+    ctx: &egui::Context,
+    state: &mut FolderOverwriteModalState,
+) -> Option<ModalAction> {
+    if !state.open || state.collisions.is_empty() {
+        return None;
+    }
+    let p = palette(ctx);
+    modal_backdrop(ctx);
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.open = false;
+        state.collisions.clear();
+        return None;
+    }
+
+    let mut action = None;
+    let mut keep_open = state.open;
+    let mut close_now = false;
+
+    egui::Window::new("Replace Existing Mod Folder(s)?")
+        .order(egui::Order::Foreground)
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(480.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(p.semibold(
+                format!(
+                    "{} non-empty folder(s) already exist in your local mod directory:",
+                    state.collisions.len()
+                ),
+                13.5,
+                p.text_primary,
+            ));
+            ui.add_space(6.0);
+            egui::Frame::NONE
+                .fill(p.accent_dim)
+                .stroke(Stroke::new(1.0_f32, p.accent_border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for (_, folder_name) in &state.collisions {
+                        ui.label(
+                            RichText::new(format!("• {folder_name}"))
+                                .monospace()
+                                .size(12.0)
+                                .color(p.text_primary),
+                        );
+                    }
+                });
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Replacing an existing unpacked mod folder removes its previous contents. Confirm only if you intend to replace those folders.",
+                    )
+                    .size(11.5)
+                    .color(p.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(danger_button(ctx, "Replace Folder(s)"))
+                        .clicked()
+                    {
+                        let paths = state.collisions.iter().map(|(p, _)| p.clone()).collect();
+                        action = Some(ModalAction::ConfirmFolderOverwrite {
+                            paths,
+                            add_to_active_pack: state.add_to_active_pack,
+                        });
+                        close_now = true;
+                    }
+                    if ui.add(secondary_button(ctx, "Cancel")).clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+        });
+
+    if !keep_open || close_now {
+        state.open = false;
+        state.collisions.clear();
+    }
     action
 }
