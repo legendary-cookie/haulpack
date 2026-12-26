@@ -879,7 +879,7 @@ fn linux_process_matches_game(comm: Option<&str>, cmdline: Option<&[u8]>, game: 
         )
     };
 
-    let comm_base = comm.map(&basename_lower);
+    let comm_base = comm.map(basename_lower);
     if let Some(ref cb) = comm_base {
         if is_server_bin(cb) {
             return false;

@@ -69,12 +69,11 @@ impl FileIdentity {
     /// Keeping entries with `ctime` younger than 25 ms ephemeral prevents false cache hits while
     /// preserving deterministic, time-independent `FileIdentity` equality.
     pub fn is_cacheable_now(&self) -> bool {
-        if !self.identity_certain {
-            return false;
-        }
         #[cfg(unix)]
         {
-            if !is_valid_unix_ctime(self.change_time_hi, self.change_time_lo) {
+            if !self.identity_certain
+                || !is_valid_unix_ctime(self.change_time_hi, self.change_time_lo)
+            {
                 return false;
             }
             let ctime_dur =
@@ -88,7 +87,7 @@ impl FileIdentity {
         }
         #[cfg(not(unix))]
         {
-            true
+            self.identity_certain
         }
     }
 }
