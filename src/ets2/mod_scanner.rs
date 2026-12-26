@@ -7,6 +7,8 @@ use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
 
 use crate::ets2::discovery::DiscoveredPaths;
+#[cfg(unix)]
+use crate::ets2::hashfs::is_valid_unix_ctime;
 use crate::ets2::hashfs::{
     cityhash64, compute_dir_fingerprint, compute_file_fingerprint, is_symlink_or_reparse_meta,
     probe_file_identity, DiskProbe, FileIdentity, HashFsArchive,
@@ -246,7 +248,6 @@ pub fn scan_dir_once(dir_path: &Path, max_files: usize) -> DirScanResult {
         id_buf.extend_from_slice(&rec.w4.to_le_bytes());
     }
     let paths_hash = cityhash64(&paths_buf);
-    let dir_identity_hash = cityhash64(&id_buf);
 
     let (root_w0, root_w1, root_w2, root_w3, root_w4, root_mtime_ok, root_mtime, root_fmt) =
         match root_meta {
@@ -285,6 +286,27 @@ pub fn scan_dir_once(dir_path: &Path, max_files: usize) -> DirScanResult {
         && (file_count > 0 || root_mtime_ok)
         && (mtime_secs > 0 || mtime_nanos > 0);
 
+    #[cfg(unix)]
+    let (change_time_hi, change_time_lo, dir_identity_hash, unix_ctimes_valid) = {
+        let mut all_valid = is_valid_unix_ctime(root_w2, root_w3);
+        let mut max_ctime = (root_w2, root_w3);
+        for rec in &file_records {
+            if !is_valid_unix_ctime(rec.w2, rec.w3) {
+                all_valid = false;
+            }
+            let child_ctime = (rec.w2, rec.w3);
+            if child_ctime > max_ctime {
+                max_ctime = child_ctime;
+            }
+        }
+        id_buf.extend_from_slice(&root_w2.to_le_bytes());
+        id_buf.extend_from_slice(&root_w3.to_le_bytes());
+        (max_ctime.0, max_ctime.1, cityhash64(&id_buf), all_valid)
+    };
+    #[cfg(not(unix))]
+    let (change_time_hi, change_time_lo, dir_identity_hash, unix_ctimes_valid) =
+        (root_w2, root_w3, cityhash64(&id_buf), true);
+
     let identity = FileIdentity {
         is_dir: true,
         mtime_secs,
@@ -295,10 +317,10 @@ pub fn scan_dir_once(dir_path: &Path, max_files: usize) -> DirScanResult {
         dir_identity_hash,
         volume_or_dev: root_w0,
         file_id_or_ino: root_w1,
-        change_time_hi: root_w2,
-        change_time_lo: root_w3,
+        change_time_hi,
+        change_time_lo,
         raw_write_time: root_w4,
-        identity_certain,
+        identity_certain: identity_certain && unix_ctimes_valid,
     };
 
     DirScanResult {
@@ -416,7 +438,6 @@ pub fn probe_dir_identity(dir_path: &Path) -> DiskProbe {
         id_buf.extend_from_slice(&fid.raw_write_time.to_le_bytes());
     }
     let paths_hash = cityhash64(&paths_buf);
-    let dir_identity_hash = cityhash64(&id_buf);
 
     let (root_w0, root_w1, root_w2, root_w3, root_w4) = meta_platform_identity_words(&root_meta);
     let (root_mtime, root_mtime_ok) = root_meta
@@ -440,6 +461,27 @@ pub fn probe_dir_identity(dir_path: &Path) -> DiskProbe {
         root_mtime_ok && (root_w2 != 0 || root_w4 != 0)
     };
 
+    #[cfg(unix)]
+    let (change_time_hi, change_time_lo, dir_identity_hash, unix_ctimes_valid) = {
+        let mut all_valid = is_valid_unix_ctime(root_w2, root_w3);
+        let mut max_ctime = (root_w2, root_w3);
+        for (_, fid) in &file_records {
+            if !is_valid_unix_ctime(fid.change_time_hi, fid.change_time_lo) {
+                all_valid = false;
+            }
+            let child_ctime = (fid.change_time_hi, fid.change_time_lo);
+            if child_ctime > max_ctime {
+                max_ctime = child_ctime;
+            }
+        }
+        id_buf.extend_from_slice(&root_w2.to_le_bytes());
+        id_buf.extend_from_slice(&root_w3.to_le_bytes());
+        (max_ctime.0, max_ctime.1, cityhash64(&id_buf), all_valid)
+    };
+    #[cfg(not(unix))]
+    let (change_time_hi, change_time_lo, dir_identity_hash, unix_ctimes_valid) =
+        (root_w2, root_w3, cityhash64(&id_buf), true);
+
     DiskProbe::Present(FileIdentity {
         is_dir: true,
         mtime_secs,
@@ -450,10 +492,10 @@ pub fn probe_dir_identity(dir_path: &Path) -> DiskProbe {
         dir_identity_hash,
         volume_or_dev: root_w0,
         file_id_or_ino: root_w1,
-        change_time_hi: root_w2,
-        change_time_lo: root_w3,
+        change_time_hi,
+        change_time_lo,
         raw_write_time: root_w4,
-        identity_certain,
+        identity_certain: identity_certain && unix_ctimes_valid,
     })
 }
 
@@ -666,6 +708,7 @@ fn read_zip_mod(
         workshop_id,
         file_path: file_path.to_string_lossy().into_owned(),
         has_icon: icon_rel_path.is_some(),
+        icon_rel_path: icon_rel_path.clone(),
         archive_type,
         size_bytes,
         modified_at,
@@ -757,6 +800,7 @@ fn read_directory_mod(
         workshop_id,
         file_path: dir_path.to_string_lossy().into_owned(),
         has_icon: icon_rel_path.is_some(),
+        icon_rel_path: icon_rel_path.clone(),
         archive_type: ArchiveType::Directory,
         size_bytes,
         modified_at,
@@ -834,10 +878,11 @@ pub fn scan_all_mods(
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let scan = scan_dir_once(&full_path, MAX_INTERNAL_PATHS);
+                    let cacheable_at_scan = scan.identity.is_cacheable_now();
                     let cached = match cache.get(&key) {
                         Some(c)
-                            if c.identity.identity_certain
-                                && scan.identity.identity_certain
+                            if cacheable_at_scan
+                                && c.identity.is_cacheable_now()
                                 && c.identity == scan.identity =>
                         {
                             c.clone()
@@ -851,7 +896,11 @@ pub fn scan_all_mods(
                                 known_titles,
                                 scan,
                             );
-                            cache.insert(key, c.clone());
+                            if cacheable_at_scan {
+                                cache.insert(key, c.clone());
+                            } else {
+                                cache.remove(&key);
+                            }
                             c
                         }
                     };
@@ -880,10 +929,14 @@ pub fn scan_all_mods(
                             DiskProbe::Present(id) => Some(id),
                             DiskProbe::Unreadable(_) => None,
                         };
+                        let cacheable_at_scan = live_id
+                            .as_ref()
+                            .map(|id| id.is_cacheable_now())
+                            .unwrap_or(false);
                         let cached = match (cache.get(&key), live_id.as_ref()) {
                             (Some(c), Some(id))
-                                if c.identity.identity_certain
-                                    && id.identity_certain
+                                if cacheable_at_scan
+                                    && c.identity.is_cacheable_now()
                                     && c.identity == *id =>
                             {
                                 c.clone()
@@ -897,7 +950,11 @@ pub fn scan_all_mods(
                                     known_titles,
                                     live_id,
                                 );
-                                cache.insert(key, c.clone());
+                                if cacheable_at_scan {
+                                    cache.insert(key, c.clone());
+                                } else {
+                                    cache.remove(&key);
+                                }
                                 c
                             }
                         };
@@ -994,10 +1051,11 @@ pub fn scan_all_mods(
                 let key = target.to_string_lossy().into_owned();
                 let cached = if target.is_dir() {
                     let scan = scan_dir_once(&target, MAX_INTERNAL_PATHS);
+                    let cacheable_at_scan = scan.identity.is_cacheable_now();
                     match cache.get(&key) {
                         Some(c)
-                            if c.identity.identity_certain
-                                && scan.identity.identity_certain
+                            if cacheable_at_scan
+                                && c.identity.is_cacheable_now()
                                 && c.identity == scan.identity =>
                         {
                             c.clone()
@@ -1011,7 +1069,11 @@ pub fn scan_all_mods(
                                 known_titles,
                                 scan,
                             );
-                            cache.insert(key, c.clone());
+                            if cacheable_at_scan {
+                                cache.insert(key, c.clone());
+                            } else {
+                                cache.remove(&key);
+                            }
                             c
                         }
                     }
@@ -1025,10 +1087,14 @@ pub fn scan_all_mods(
                         DiskProbe::Present(id) => Some(id),
                         DiskProbe::Unreadable(_) => None,
                     };
+                    let cacheable_at_scan = live_id
+                        .as_ref()
+                        .map(|id| id.is_cacheable_now())
+                        .unwrap_or(false);
                     match (cache.get(&key), live_id.as_ref()) {
                         (Some(c), Some(id))
-                            if c.identity.identity_certain
-                                && id.identity_certain
+                            if cacheable_at_scan
+                                && c.identity.is_cacheable_now()
                                 && c.identity == *id =>
                         {
                             c.clone()
@@ -1042,7 +1108,11 @@ pub fn scan_all_mods(
                                 known_titles,
                                 live_id,
                             );
-                            cache.insert(key, c.clone());
+                            if cacheable_at_scan {
+                                cache.insert(key, c.clone());
+                            } else {
+                                cache.remove(&key);
+                            }
                             c
                         }
                     }
@@ -1151,5 +1221,37 @@ mod tests {
         assert_eq!(mods[0].archive_type, ArchiveType::Directory);
         let ip = internal_paths.get(&mods[0].package_id).unwrap();
         assert!(ip.iter().any(|p| p == "manifest.sii"));
+    }
+
+    #[test]
+    fn retains_icon_rel_path_on_mod_info_even_without_scan_cache_hit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mod_dir = tmp.path().join("mods");
+        let unpacked = mod_dir.join("fresh_icon_mod");
+        fs::create_dir_all(&unpacked).unwrap();
+        fs::write(
+            unpacked.join("manifest.sii"),
+            "SiiNunit {\n mod_package : .p {\n display_name: \"Fresh Icon Mod\"\n icon: \"mod_icon.jpg\"\n }\n}\n",
+        )
+        .unwrap();
+        fs::write(unpacked.join("mod_icon.jpg"), b"FAKEJPGDATA").unwrap();
+
+        let paths = DiscoveredPaths {
+            active_game: crate::types::GameId::Ets2,
+            ets2_docs_dir: None,
+            local_mod_dir: Some(mod_dir),
+            steam_workshop_dir: None,
+            steam_userdata_dir: None,
+            ets2_version: Some("1.62".into()),
+        };
+        let mut cache = HashMap::new();
+        let (mods, _, _) = scan_all_mods(&paths, &HashMap::new(), &mut cache);
+        assert_eq!(mods.len(), 1);
+        assert!(mods[0].has_icon);
+        assert_eq!(mods[0].icon_rel_path.as_deref(), Some("mod_icon.jpg"));
+        // Even if the scan_cache did not retain a racy entry, icon bytes remain loadable directly from ModInfo
+        let bytes = get_mod_icon_bytes(&mods[0], mods[0].icon_rel_path.as_deref().unwrap())
+            .expect("icon bytes should load directly from current scan metadata");
+        assert_eq!(bytes, b"FAKEJPGDATA");
     }
 }

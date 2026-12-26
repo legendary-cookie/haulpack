@@ -1,6 +1,7 @@
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 
 use crate::ets2::engine::{open_external_url, Engine};
+use crate::ets2::share_codec::{canonical_materialized_package_id, format_conflict_rows_summary};
 use crate::ets2::sii_crypto::decrypt_sii_bytes;
 use crate::ets2::steam_api::extract_workshop_id_from_url;
 use crate::types::{ConvoyReadiness, ModSource, ModpackItem};
@@ -276,6 +277,48 @@ pub fn render_paste_modal(
                             );
                         }
                     }
+                    if prev.is_empty_pack {
+                        pill_badge(
+                            ui,
+                            "Empty Pack (0 mods)",
+                            p.crimson,
+                            p.crimson_dim,
+                            p.crimson_border,
+                        );
+                    }
+                    if prev.has_no_enabled_mods {
+                        pill_badge(
+                            ui,
+                            "No Enabled Mods",
+                            p.crimson,
+                            p.crimson_dim,
+                            p.crimson_border,
+                        );
+                    }
+                    if !prev.duplicate_conflicts.is_empty() {
+                        pill_badge(
+                            ui,
+                            &format!(
+                                "{} Duplicate Conflict(s)",
+                                prev.duplicate_conflicts.len()
+                            ),
+                            p.crimson,
+                            p.crimson_dim,
+                            p.crimson_border,
+                        );
+                    }
+                    if !prev.identity_conflicts.is_empty() {
+                        pill_badge(
+                            ui,
+                            &format!(
+                                "{} Identity Conflict(s)",
+                                prev.identity_conflicts.len()
+                            ),
+                            p.crimson,
+                            p.crimson_dim,
+                            p.crimson_border,
+                        );
+                    }
                     let enabled_total = prev.items.iter().filter(|i| i.enabled).count();
                     if enabled_total > crate::ets2::share_codec::MAX_CONVOY_SERVER_MODS {
                         pill_badge(
@@ -394,16 +437,41 @@ pub fn render_paste_modal(
                                 }
                             }
                         }
-                        if (missing_required > 0 || mismatch_count > 0 || prev.game_version_mismatch)
+                        if (missing_required > 0
+                            || mismatch_count > 0
+                            || prev.game_version_mismatch
+                            || !prev.duplicate_conflicts.is_empty()
+                            || !prev.identity_conflicts.is_empty()
+                            || prev.has_no_enabled_mods)
                             && ui
                                 .add(secondary_button(ctx, "Copy Convoy Checklist"))
                                 .clicked()
                         {
                             let mut lines = vec!["ALL TS Mod Manager Convoy Checklist:".to_string()];
+                            if prev.has_no_enabled_mods {
+                                lines.push(
+                                    "- [EMPTY] Pack has no enabled mods (all entries are disabled)"
+                                        .to_string(),
+                                );
+                            }
                             if prev.game_version_mismatch {
                                 lines.push(format!(
                                     "- [GAME] Pack expects game version {}",
                                     prev.game_version.as_deref().unwrap_or("?")
+                                ));
+                            }
+                            for dup in &prev.duplicate_conflicts {
+                                lines.push(format!(
+                                    "- [DUPLICATE] {} ({}) enabled on rows {}",
+                                    dup.display_name,
+                                    dup.package_id,
+                                    format_conflict_rows_summary(&dup.rows, 20)
+                                ));
+                            }
+                            for ic in &prev.identity_conflicts {
+                                lines.push(format!(
+                                    "- [METADATA] Row #{}: {}",
+                                    ic.row, ic.reason
                                 ));
                             }
                             for it in &prev.items {
@@ -457,6 +525,106 @@ pub fn render_paste_modal(
                     });
                 });
 
+                if prev.is_empty_pack {
+                    egui::Frame::NONE
+                        .fill(p.crimson_dim)
+                        .stroke(Stroke::new(1.0_f32, p.crimson_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(9))
+                        .show(ui, |ui| {
+                            ui.label(p.semibold(
+                                "This shared modpack is empty (0 mods) and cannot be imported or marked Convoy Ready.",
+                                12.0,
+                                p.crimson,
+                            ));
+                        });
+                }
+
+                if prev.has_no_enabled_mods {
+                    egui::Frame::NONE
+                        .fill(p.accent_dim)
+                        .stroke(Stroke::new(1.0_f32, p.accent_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(9))
+                        .show(ui, |ui| {
+                            ui.label(p.semibold(
+                                "No enabled mods: all entries in this shared pack are disabled, so it cannot be marked Convoy Ready.",
+                                12.0,
+                                p.accent,
+                            ));
+                        });
+                }
+
+                if !prev.duplicate_conflicts.is_empty() {
+                    egui::Frame::NONE
+                        .fill(p.crimson_dim)
+                        .stroke(Stroke::new(1.0_f32, p.crimson_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(p.semibold(
+                                format!(
+                                    "Import blocked: {} duplicate enabled package(s) detected after resolving aliases. Remove duplicates before importing:",
+                                    prev.duplicate_conflicts.len()
+                                ),
+                                12.0,
+                                p.crimson,
+                            ));
+                            egui::ScrollArea::vertical()
+                                .id_salt("paste_dup_conflicts_scroll")
+                                .max_height(110.0)
+                                .show(ui, |ui| {
+                                    for dup in &prev.duplicate_conflicts {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "• {} ({}) — conflicting rows {}",
+                                                dup.display_name,
+                                                dup.package_id,
+                                                format_conflict_rows_summary(&dup.rows, 10)
+                                            ))
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                        );
+                                    }
+                                });
+                        });
+                }
+
+                if !prev.identity_conflicts.is_empty() {
+                    egui::Frame::NONE
+                        .fill(p.crimson_dim)
+                        .stroke(Stroke::new(1.0_f32, p.crimson_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(p.semibold(
+                                format!(
+                                    "Import blocked: {} enabled row(s) have contradictory packageId / workshopId metadata:",
+                                    prev.identity_conflicts.len()
+                                ),
+                                12.0,
+                                p.crimson,
+                            ));
+                            egui::ScrollArea::vertical()
+                                .id_salt("paste_id_conflicts_scroll")
+                                .max_height(90.0)
+                                .show(ui, |ui| {
+                                    for ic in &prev.identity_conflicts {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "• Row #{}: {}",
+                                                ic.row, ic.reason
+                                            ))
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                        );
+                                    }
+                                });
+                        });
+                }
+
                 egui::ScrollArea::vertical()
                     .max_height(150.0)
                     .show(ui, |ui| {
@@ -494,6 +662,21 @@ pub fn render_paste_modal(
                                                 p.accent,
                                                 p.accent_dim,
                                                 p.accent_border,
+                                            );
+                                        }
+                                        if let Some(dup_grp) = item
+                                            .duplicate_conflict_group
+                                            .and_then(|g| prev.duplicate_conflicts.get(g))
+                                        {
+                                            pill_badge(
+                                                ui,
+                                                &format!(
+                                                    "DUPLICATE ({})",
+                                                    format_conflict_rows_summary(&dup_grp.rows, 4)
+                                                ),
+                                                p.crimson,
+                                                p.crimson_dim,
+                                                p.crimson_border,
                                             );
                                         }
                                         if item.version_mismatch {
@@ -579,7 +762,12 @@ pub fn render_paste_modal(
                 let can_import = state
                     .preview
                     .as_ref()
-                    .map(|pr| !pr.items.is_empty() && !pr.game_mismatch)
+                    .map(|pr| {
+                        !pr.items.is_empty()
+                            && !pr.game_mismatch
+                            && pr.duplicate_conflicts.is_empty()
+                            && pr.identity_conflicts.is_empty()
+                    })
                     .unwrap_or(false);
                 if ui
                     .add_enabled(can_import, primary_button(ctx, "Import Load Order"))
@@ -603,12 +791,12 @@ pub fn render_paste_modal(
                                     idx
                                 );
                                 ModpackItem {
-                                    package_id: i
-                                        .matched_mod
-                                        .as_ref()
-                                        .map(|m| m.package_id.clone())
-                                        .or_else(|| i.package_id.clone())
-                                        .unwrap_or(fallback_id),
+                                    package_id: canonical_materialized_package_id(
+                                        i.package_id.as_deref(),
+                                        i.workshop_id.as_deref(),
+                                        i.matched_mod.as_ref().map(|m| m.package_id.as_str()),
+                                    )
+                                    .unwrap_or(fallback_id),
                                     display_name: i
                                         .matched_mod
                                         .as_ref()
@@ -699,6 +887,10 @@ mod tests {
                 game_version_mismatch: false,
                 convoy_readiness: ConvoyReadiness::NotReady,
                 unverified_count: 0,
+                duplicate_conflicts: Vec::new(),
+                identity_conflicts: Vec::new(),
+                is_empty_pack: false,
+                has_no_enabled_mods: false,
                 items: vec![ShareParsedItem {
                     raw: "ats_mod".into(),
                     display_name: "ATS Mod".into(),
@@ -714,6 +906,8 @@ mod tests {
                     version_mismatch: false,
                     fingerprint_mismatch: false,
                     unverified: false,
+                    duplicate_conflict_group: None,
+                    identity_conflict_reason: None,
                 }],
             }),
             ..Default::default()
@@ -815,5 +1009,212 @@ mod tests {
             ),
             "Expected SwitchGame(Ats) when clicking Switch to ATS button at {switch_pt:?}"
         );
+    }
+
+    #[test]
+    fn duplicate_enabled_share_blocks_import_and_shows_conflicting_rows() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::new_empty_in(dir.path().to_path_buf());
+        let json_dup = r#"{
+            "game": "ets2",
+            "name": "Dup Pack",
+            "gameVersion": "1.62.4.2",
+            "items": [
+                {"packageId": "zurich", "displayName": "Zurich", "enabled": true},
+                {"packageId": "ZURICH", "displayName": "Zurich Dup", "enabled": true}
+            ]
+        }"#;
+        let prev = crate::ets2::share_codec::parse_shared_load_order(
+            json_dup,
+            &[],
+            GameId::Ets2,
+            Some("1.62.4.2"),
+        )
+        .unwrap();
+        assert_eq!(prev.convoy_readiness, ConvoyReadiness::NotReady);
+        assert_eq!(prev.duplicate_conflicts.len(), 1);
+        assert_eq!(prev.duplicate_conflicts[0].rows, vec![1, 2]);
+
+        let mut state = PasteModalState {
+            open: true,
+            input: json_dup.into(),
+            last_parsed_input: json_dup.into(),
+            preview: Some(prev),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        fn find_text_center(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_text_center(s, needle)),
+                _ => None,
+            }
+        }
+
+        let _ = ctx.run(raw.clone(), |ctx| {
+            let _ = render_paste_modal(ctx, &mut state, &engine, false, None);
+        });
+        raw.time = Some(0.1);
+        let out = ctx.run(raw.clone(), |ctx| {
+            let _ = render_paste_modal(ctx, &mut state, &engine, false, None);
+        });
+        let dup_badge = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_text_center(&cs.shape, "DUPLICATE (#1, #2)"));
+        assert!(
+            dup_badge.is_some(),
+            "Conflicting rows must display DUPLICATE (#1, #2) badge"
+        );
+
+        let import_pt = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_text_center(&cs.shape, "Import Load Order"))
+            .expect("Import Load Order button should be rendered");
+        let mut click_action = None;
+        raw.time = Some(0.2);
+        raw.events = vec![
+            egui::Event::PointerMoved(import_pt),
+            egui::Event::PointerButton {
+                pos: import_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: import_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(raw, |ctx| {
+            click_action = render_paste_modal(ctx, &mut state, &engine, false, None);
+        });
+        assert!(
+            click_action.is_none(),
+            "Disabled Import Load Order button must not fire when duplicate conflicts exist"
+        );
+    }
+
+    #[test]
+    fn paste_modal_blocks_contradictory_metadata_and_renders_large_duplicate_groups_cleanly() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::new_empty_in(dir.path().to_path_buf());
+
+        // 1. Contradictory metadata + 7 distinct duplicate conflict groups (all 7 accessible, not truncated at 6)
+        let mut items = Vec::new();
+        for g in 1..=7 {
+            items.push(format!(
+                r#"{{"packageId": "dup_{g}", "displayName": "Dup {g}", "enabled": true, "mpOptional": true}}"#
+            ));
+            items.push(format!(
+                r#"{{"packageId": "DUP_{g}", "displayName": "Dup {g} Copy", "enabled": true, "mpOptional": true}}"#
+            ));
+        }
+        items.push(r#"{"packageId": "example", "workshopId": "42", "mpOptional": true}"#.into());
+        let json_multi = format!(
+            r#"{{"game":"ets2","name":"Multi","gameVersion":"1.62.4.2","items":[{}]}}"#,
+            items.join(",")
+        );
+        let prev = crate::ets2::share_codec::parse_shared_load_order(
+            &json_multi,
+            &[],
+            GameId::Ets2,
+            Some("1.62.4.2"),
+        )
+        .unwrap();
+        assert_eq!(prev.duplicate_conflicts.len(), 7);
+        assert_eq!(prev.identity_conflicts.len(), 1);
+        assert_eq!(prev.convoy_readiness, ConvoyReadiness::NotReady);
+
+        let mut state = PasteModalState {
+            open: true,
+            input: json_multi.clone(),
+            last_parsed_input: json_multi,
+            preview: Some(prev),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            let _ = render_paste_modal(ctx, &mut state, &engine, false, None);
+        });
+        let out = ctx.run(raw.clone(), |ctx| {
+            let _ = render_paste_modal(ctx, &mut state, &engine, false, None);
+        });
+        fn collect_texts(shape: &egui::epaint::Shape, dst: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => dst.push(t.galley.text().to_string()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect_texts(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t.contains("7 Duplicate Conflict(s)")),
+            "Expected 7 Duplicate Conflict(s) badge"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("1 Identity Conflict(s)")),
+            "Expected 1 Identity Conflict(s) badge"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Dup 7 (dup_7)")),
+            "7th duplicate conflict group must be present (not truncated at 6)"
+        );
+
+        // 2. Disabled-only share shows No Enabled Mods and Not Ready
+        let disabled_json = r#"{"game":"ets2","name":"Disabled","gameVersion":"1.62.4.2","items":[{"packageId":"m1","enabled":false}]}"#;
+        let prev_dis = crate::ets2::share_codec::parse_shared_load_order(
+            disabled_json,
+            &[],
+            GameId::Ets2,
+            Some("1.62.4.2"),
+        )
+        .unwrap();
+        assert!(prev_dis.has_no_enabled_mods);
+        assert_eq!(prev_dis.convoy_readiness, ConvoyReadiness::NotReady);
+        let mut dis_state = PasteModalState {
+            open: true,
+            input: disabled_json.into(),
+            last_parsed_input: disabled_json.into(),
+            preview: Some(prev_dis),
+            ..Default::default()
+        };
+        let dis_out = ctx.run(raw, |ctx| {
+            let _ = render_paste_modal(ctx, &mut dis_state, &engine, false, None);
+        });
+        let mut dis_texts = Vec::new();
+        for cs in &dis_out.shapes {
+            collect_texts(&cs.shape, &mut dis_texts);
+        }
+        assert!(dis_texts.iter().any(|t| t == "No Enabled Mods"));
+        assert!(dis_texts.iter().any(|t| t == "Not Ready"));
     }
 }

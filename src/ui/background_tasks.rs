@@ -9,7 +9,7 @@ use eframe::egui;
 
 use crate::ets2::downloads::{scan_downloads_dir, DownloadCandidate};
 use crate::ets2::engine::{run_hash_jobs, HashJobResult, UpdateCheckResult};
-use crate::ets2::hashfs::DiskProbe;
+use crate::ets2::hashfs::{DiskProbe, FileIdentity};
 use crate::ets2::mod_scanner::probe_mod_disk_state;
 use crate::ets2::profile_clone::clone_profile_from_paths_cancellable;
 use crate::ets2::server_packages::{package_validated_server_bundle, ServerExportValidation};
@@ -52,6 +52,16 @@ pub(crate) struct CloneTask {
     pub target_name: String,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PasteEphemeralEntry {
+    pub identity: FileIdentity,
+    /// True when the file had a reliable identity (`identity_certain == true`) but was hashed
+    /// inside the Unix coarse-clock race window; schedules one post-window background rehash
+    /// once the race window elapses so same-tick edits are caught and clean archives promote.
+    pub needs_post_window_rehash: bool,
+    pub recorded_at: Instant,
+}
+
 /// Centralized coordinator owning all background task handles, generation counters,
 /// modal focus tracking, and Paste verification lifecycle state.
 pub(crate) struct AsyncCoordinator {
@@ -74,6 +84,12 @@ pub(crate) struct AsyncCoordinator {
     pub share_reverify_pending: bool,
     pub was_focused: bool,
     pub last_modal_disk_check: Instant,
+    /// Ephemeral file identities for the active Paste verification generation ONLY (kept strictly
+    /// separate from the persistent SHA-256 cache).
+    pub paste_ephemeral_identities: HashMap<String, PasteEphemeralEntry>,
+    /// Tracks identities that already completed their single post-window rehash for the active
+    /// Paste input so future-clock / skewed-timestamp files cannot spin in a rehash loop.
+    pub paste_ephemeral_retried: HashMap<String, FileIdentity>,
 }
 
 impl AsyncCoordinator {
@@ -101,6 +117,8 @@ impl AsyncCoordinator {
             share_reverify_pending: false,
             was_focused: true,
             last_modal_disk_check: Instant::now(),
+            paste_ephemeral_identities: HashMap::new(),
+            paste_ephemeral_retried: HashMap::new(),
         }
     }
 
@@ -125,6 +143,8 @@ impl AsyncCoordinator {
         }
         self.paste_verify_gen = self.paste_verify_gen.wrapping_add(1);
         self.paste_reverify_pending = false;
+        self.paste_ephemeral_identities.clear();
+        self.paste_ephemeral_retried.clear();
         match dismissed_input {
             Some(input) => {
                 self.paste_dismissed_input = input;
@@ -150,6 +170,7 @@ impl AsyncCoordinator {
     }
 
     pub(crate) fn bump_paste(&mut self) -> u64 {
+        self.paste_ephemeral_identities.clear();
         self.paste_verify_gen = self.paste_verify_gen.wrapping_add(1);
         self.paste_verify_gen
     }
@@ -429,10 +450,28 @@ impl HaulPackApp {
             return;
         }
 
+        let has_pending_ephemeral_rehash = focused
+            && self.paste_modal.open
+            && self.tasks.paste_hash_task.is_none()
+            && self
+                .tasks
+                .paste_ephemeral_identities
+                .values()
+                .any(|e| e.needs_post_window_rehash);
+
         // Schedule a future repaint while open & focused so idle disk mutations trigger automatically
-        // even without user pointer/keyboard events.
+        // even without user pointer/keyboard events, and wake promptly after a Unix 25 ms race window.
         if focused && self.tasks.paste_hash_task.is_none() && self.tasks.share_hash_task.is_none() {
-            ctx.request_repaint_after(Duration::from_secs(2));
+            if has_pending_ephemeral_rehash
+                && self.tasks.paste_ephemeral_identities.values().any(|e| {
+                    e.needs_post_window_rehash
+                        && e.recorded_at.elapsed() < Duration::from_millis(250)
+                })
+            {
+                ctx.request_repaint_after(Duration::from_millis(35));
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(2));
+            }
         }
 
         // Returning focus clears a prior cancellation dismissal so disk changes are always re-checked.
@@ -441,12 +480,15 @@ impl HaulPackApp {
         // before the user switched away can NEVER publish a stale `Convoy Ready` result.
         if regained_focus {
             self.tasks.paste_dismissed_input.clear();
+            self.tasks.paste_ephemeral_retried.clear();
             if self.tasks.paste_phase == VerifyPhase::Cancelled {
                 self.tasks.paste_phase = VerifyPhase::Idle;
             }
             if self.paste_modal.open {
                 if let Some(ref mut preview) = self.paste_modal.preview {
                     let has_required_to_verify = !preview.game_mismatch
+                        && preview.duplicate_conflicts.is_empty()
+                        && preview.identity_conflicts.is_empty()
                         && preview
                             .items
                             .iter()
@@ -474,9 +516,14 @@ impl HaulPackApp {
 
         let periodic_due =
             focused && self.tasks.last_modal_disk_check.elapsed() >= Duration::from_secs(2);
+        let ephemeral_rehash_due = has_pending_ephemeral_rehash
+            && self.tasks.last_modal_disk_check.elapsed() >= Duration::from_millis(30)
+            && self.tasks.paste_ephemeral_identities.values().any(|e| {
+                e.needs_post_window_rehash && e.recorded_at.elapsed() >= Duration::from_millis(30)
+            });
         let pending_reverify =
             focused && (self.tasks.paste_reverify_pending || self.tasks.share_reverify_pending);
-        if !regained_focus && !periodic_due && !pending_reverify {
+        if !regained_focus && !periodic_due && !pending_reverify && !ephemeral_rehash_due {
             return;
         }
         self.tasks.last_modal_disk_check = Instant::now();
@@ -489,7 +536,11 @@ impl HaulPackApp {
             && !self.paste_modal.input.trim().is_empty()
         {
             if let Some(ref prev) = self.paste_modal.preview {
-                if !prev.game_mismatch {
+                if !prev.game_mismatch
+                    && prev.duplicate_conflicts.is_empty()
+                    && prev.identity_conflicts.is_empty()
+                {
+                    let mut seen_ids = std::collections::HashSet::new();
                     let check_ids: Vec<String> = prev
                         .items
                         .iter()
@@ -500,16 +551,18 @@ impl HaulPackApp {
                                 .map(|m| m.package_id.clone())
                                 .or_else(|| it.package_id.clone())
                         })
+                        .filter(|id| seen_ids.insert(id.clone()))
                         .collect();
 
                     if !check_ids.is_empty() {
                         let must_reverify = regained_focus || self.tasks.paste_reverify_pending;
+                        let mut expired_post_window_keys: Vec<String> = Vec::new();
+                        let mut retried_ephemeral: Vec<(String, FileIdentity)> = Vec::new();
                         // Cheap per-file metadata/identity check (zero recursive directory walks,
                         // zero cache file reloads, and zero worker spawns when nothing changed).
                         // Periodic focused ticks catch single-file archive edits (including same-size
-                        // sub-second edits via handle identity) and directory removal; nested edits
-                        // inside unpacked directory mods are caught on window focus return or Force
-                        // Full Verification.
+                        // edits against both persistent and active-generation ephemeral identities)
+                        // and schedule one post-window rehash once a Unix coarse-clock window elapses.
                         let cheap_changed = !must_reverify
                             && prev.items.iter().any(|it| {
                                 if !it.enabled
@@ -523,6 +576,22 @@ impl HaulPackApp {
                                 };
                                 let p = Path::new(&m.file_path);
                                 if m.archive_type == crate::types::ArchiveType::Directory {
+                                    if let Some(eph) =
+                                        self.tasks.paste_ephemeral_identities.get(&m.file_path)
+                                    {
+                                        if !p.is_dir() {
+                                            return true;
+                                        }
+                                        if eph.needs_post_window_rehash
+                                            && eph.recorded_at.elapsed()
+                                                >= Duration::from_millis(30)
+                                        {
+                                            retried_ephemeral
+                                                .push((m.file_path.clone(), eph.identity.clone()));
+                                            return true;
+                                        }
+                                        return false;
+                                    }
                                     let has_verified =
                                         self.engine.verified_identities.contains_key(&m.file_path)
                                             || (!it.unverified && !it.fingerprint_mismatch);
@@ -536,9 +605,37 @@ impl HaulPackApp {
                                         }
                                         DiskProbe::Missing | DiskProbe::Unreadable(_) => true,
                                     }
+                                } else if let Some(eph) =
+                                    self.tasks.paste_ephemeral_identities.get(&m.file_path)
+                                {
+                                    match probe_mod_disk_state(p, false) {
+                                        DiskProbe::Present(live_id) => {
+                                            if live_id.size_bytes == 0 || live_id != eph.identity {
+                                                true
+                                            } else if eph.needs_post_window_rehash {
+                                                if live_id.is_cacheable_now() {
+                                                    retried_ephemeral.push((
+                                                        m.file_path.clone(),
+                                                        eph.identity.clone(),
+                                                    ));
+                                                    true
+                                                } else {
+                                                    if eph.recorded_at.elapsed()
+                                                        >= Duration::from_millis(250)
+                                                    {
+                                                        expired_post_window_keys
+                                                            .push(m.file_path.clone());
+                                                    }
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        DiskProbe::Missing | DiskProbe::Unreadable(_) => true,
+                                    }
                                 } else if !it.unverified && !it.fingerprint_mismatch {
-                                    // Verified via ephemeral/uncertain identity (no cached FileIdentity):
-                                    // only re-trigger on missing/0-byte/size change to avoid idle loops.
+                                    // Fallback when neither persistent nor ephemeral FileIdentity exists.
                                     match std::fs::metadata(p) {
                                         Ok(meta) => meta.len() == 0 || meta.len() != m.size_bytes,
                                         Err(_) => true,
@@ -547,7 +644,15 @@ impl HaulPackApp {
                                     false
                                 }
                             });
+                        for k in expired_post_window_keys {
+                            if let Some(eph) = self.tasks.paste_ephemeral_identities.get_mut(&k) {
+                                eph.needs_post_window_rehash = false;
+                            }
+                        }
                         if must_reverify || cheap_changed {
+                            for (fp, id) in retried_ephemeral {
+                                self.tasks.paste_ephemeral_retried.insert(fp, id);
+                            }
                             // Immediately downgrade stale Convoy Ready so a green badge NEVER lingers
                             // while background revalidation runs or if the user cancels it.
                             if let Some(ref mut preview) = self.paste_modal.preview {
@@ -830,6 +935,7 @@ impl HaulPackApp {
                             && task.game == self.engine.paths.active_game
                         {
                             let ephemeral = self.engine.apply_computed_hashes(computed);
+                            self.tasks.paste_ephemeral_identities.clear();
                             self.paste_modal.last_parsed_input = self.paste_modal.input.clone();
                             if self.paste_modal.input.trim().is_empty() {
                                 self.paste_modal.preview = None;
@@ -840,6 +946,31 @@ impl HaulPackApp {
                                     Some(&ephemeral),
                                 ) {
                                     Ok(prev) => {
+                                        let now = Instant::now();
+                                        let mut any_post_window = false;
+                                        for eh in ephemeral.values() {
+                                            let already_retried_same = self
+                                                .tasks
+                                                .paste_ephemeral_retried
+                                                .get(&eh.file_path)
+                                                == Some(&eh.identity);
+                                            let needs_rehash = eh.identity.identity_certain
+                                                && !already_retried_same;
+                                            if needs_rehash {
+                                                any_post_window = true;
+                                            }
+                                            self.tasks.paste_ephemeral_identities.insert(
+                                                eh.file_path.clone(),
+                                                PasteEphemeralEntry {
+                                                    identity: eh.identity.clone(),
+                                                    needs_post_window_rehash: needs_rehash,
+                                                    recorded_at: now,
+                                                },
+                                            );
+                                        }
+                                        if any_post_window {
+                                            ctx.request_repaint_after(Duration::from_millis(35));
+                                        }
                                         self.paste_modal.preview = Some(prev);
                                         self.paste_modal.parse_error = None;
                                     }
@@ -1722,5 +1853,802 @@ mod tests {
             "Switching games while server bundle packaging is active must be blocked"
         );
         assert_eq!(app.engine.paths.active_game, GameId::Ets2);
+    }
+
+    #[test]
+    fn apply_modal_refreshes_preview_and_requires_reconfirmation_when_profile_changes_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = make_engine(tmp.path(), "apply_stale");
+        let docs = engine.paths.ets2_docs_dir.clone().unwrap();
+        let prof_dir = docs.join("profiles").join("4d61696e");
+        fs::create_dir_all(&prof_dir).unwrap();
+        let sii_path = prof_dir.join("profile.sii");
+        let initial_sii = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Main\"\n active_mods: 1\n active_mods[0]: \"live_mod|Live Mod\"\n}\n}\n";
+        fs::write(&sii_path, initial_sii).unwrap();
+
+        let pack = Modpack {
+            id: "pack_apply".into(),
+            game: GameId::Ets2,
+            name: "Main Pack".into(),
+            description: String::new(),
+            game_version: Some("1.62.4.2".into()),
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "live_mod".into(),
+                display_name: "Live Mod".into(),
+                enabled: true,
+                source: Some(ModSource::Local),
+                workshop_id: None,
+                version: Some("1.0".into()),
+                note: None,
+            }],
+        };
+
+        let mut app = HaulPackApp::new_for_test(engine);
+        let initial_diff = app
+            .engine
+            .diff_profile("ets2:local:4d61696e", &pack)
+            .unwrap();
+        assert!(initial_diff.removed.is_empty());
+
+        app.apply_modal = crate::ui::modals::ApplyModalState {
+            open: true,
+            profile_id: "ets2:local:4d61696e".into(),
+            pack_id: pack.id.clone(),
+            game: GameId::Ets2,
+            pack_snapshot: Some(pack.clone()),
+            diff: Some(initial_diff),
+            error: None,
+        };
+
+        // Add Zurich to profile.sii on disk AFTER opening Apply preview
+        let with_zurich = "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Main\"\n active_mods: 2\n active_mods[0]: \"live_mod|Live Mod\"\n active_mods[1]: \"zurich|Zurich\"\n}\n}\n";
+        fs::write(&sii_path, with_zurich).unwrap();
+
+        // First confirmation MUST refuse overwrite, keep modal open, refresh diff showing - Zurich, and preserve disk file
+        app.handle_apply_confirmed_inner("ets2:local:4d61696e", &pack.id, true);
+        assert!(
+            app.apply_modal.open,
+            "Apply modal must stay open after stale-preview rejection so user sees refreshed diff"
+        );
+        assert!(
+            app.apply_modal
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("changed on disk"),
+            "Expected stale-preview warning banner, got: {:?}",
+            app.apply_modal.error
+        );
+        let refreshed = app.apply_modal.diff.as_ref().unwrap();
+        assert_eq!(refreshed.removed.len(), 1);
+        assert_eq!(refreshed.removed[0].package_id, "zurich");
+        assert_eq!(
+            fs::read_to_string(&sii_path).unwrap(),
+            with_zurich,
+            "Zurich must still be present on disk until user confirms the refreshed preview"
+        );
+
+        // Second confirmation AFTER seeing the refreshed diff MUST succeed and close the modal
+        app.handle_apply_confirmed_inner("ets2:local:4d61696e", &pack.id, true);
+        assert!(!app.apply_modal.open);
+        assert!(app.apply_modal.error.is_none());
+        let after_sii = fs::read_to_string(&sii_path).unwrap();
+        assert!(after_sii.contains("live_mod|Live Mod"));
+        assert!(!after_sii.contains("zurich|Zurich"));
+    }
+
+    #[test]
+    fn apply_recheck_encrypted_scsc_and_unreadable_refresh_preserve_stale_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = make_engine(tmp.path(), "apply_scsc_recheck");
+        let docs = engine.paths.ets2_docs_dir.clone().unwrap();
+        let prof_dir = docs.join("profiles").join("4d61696e");
+        fs::create_dir_all(&prof_dir).unwrap();
+        let sii_path = prof_dir.join("profile.sii");
+
+        let enc_v1 = crate::ets2::sii_crypto::encrypt_scsc_for_test(
+            "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Encrypted\"\n active_mods: 1\n active_mods[0]: \"live_mod|Live Mod\"\n}\n}\n",
+        );
+        fs::write(&sii_path, &enc_v1).unwrap();
+
+        let pack = Modpack {
+            id: "pack_scsc".into(),
+            game: GameId::Ets2,
+            name: "Main Pack".into(),
+            description: String::new(),
+            game_version: Some("1.62.4.2".into()),
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "live_mod".into(),
+                display_name: "Live Mod".into(),
+                enabled: true,
+                source: Some(ModSource::Local),
+                workshop_id: None,
+                version: Some("1.0".into()),
+                note: None,
+            }],
+        };
+
+        let mut app = HaulPackApp::new_for_test(engine);
+        let diff_v1 = app
+            .engine
+            .diff_profile("ets2:local:4d61696e", &pack)
+            .unwrap();
+        app.apply_modal = crate::ui::modals::ApplyModalState {
+            open: true,
+            profile_id: "ets2:local:4d61696e".into(),
+            pack_id: pack.id.clone(),
+            game: GameId::Ets2,
+            pack_snapshot: Some(pack.clone()),
+            diff: Some(diff_v1),
+            error: None,
+        };
+
+        // 1. Replace encrypted profile.sii with a new encrypted ScsC containing Zurich
+        let enc_v2 = crate::ets2::sii_crypto::encrypt_scsc_for_test(
+            "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Encrypted\"\n active_mods: 2\n active_mods[0]: \"live_mod|Live Mod\"\n active_mods[1]: \"zurich|Zurich\"\n}\n}\n",
+        );
+        fs::write(&sii_path, &enc_v2).unwrap();
+
+        // RecheckApplyStatus path must surface a stale-profile warning when digest changed
+        app.refresh_apply_preview_preserving_change_warning("ets2:local:4d61696e", &pack, None);
+        assert!(
+            app.apply_modal
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("changed on disk"),
+            "RecheckApplyStatus must warn when profile.sii digest changed, got {:?}",
+            app.apply_modal.error
+        );
+        assert_eq!(app.apply_modal.diff.as_ref().unwrap().removed.len(), 1);
+
+        // 2. Another encrypted change during a generic error refresh must retain BOTH messages
+        let enc_v3 = crate::ets2::sii_crypto::encrypt_scsc_for_test(
+            "SiiNunit\n{\nuser_profile : _nameless.1 {\n profile_name: \"Encrypted\"\n active_mods: 3\n active_mods[0]: \"live_mod|Live Mod\"\n active_mods[1]: \"zurich|Zurich\"\n active_mods[2]: \"extra|Extra\"\n}\n}\n",
+        );
+        fs::write(&sii_path, &enc_v3).unwrap();
+        app.refresh_apply_preview_preserving_change_warning(
+            "ets2:local:4d61696e",
+            &pack,
+            Some("ETS2 is currently running".into()),
+        );
+        let err_msg = app.apply_modal.error.as_deref().unwrap_or("");
+        assert!(err_msg.contains("ETS2 is currently running"));
+        assert!(err_msg.contains("changed on disk"));
+
+        // 3. Re-confirming against enc_v3 succeeds and backs up the exact encrypted ScsC bytes
+        app.handle_apply_confirmed_inner("ets2:local:4d61696e", &pack.id, true);
+        assert!(!app.apply_modal.open);
+        let backups = app.engine.list_backups();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0].file_path).unwrap(), enc_v3);
+
+        // 4. Unreadable/missing profile.sii on refresh clears diff cleanly and reports error
+        fs::remove_file(&sii_path).unwrap();
+        app.apply_modal.open = true;
+        app.refresh_apply_preview_preserving_change_warning("ets2:local:4d61696e", &pack, None);
+        assert!(app.apply_modal.diff.is_none());
+        assert!(app.apply_modal.error.is_some());
+    }
+
+    #[test]
+    fn duplicate_share_stays_not_ready_after_background_hashing_and_focus_return() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = make_engine(tmp.path(), "dup_bg_hash");
+        let pack = Modpack {
+            id: "dup_pack".into(),
+            game: GameId::Ets2,
+            name: "Dup Pack".into(),
+            description: String::new(),
+            game_version: Some("1.62.4.2".into()),
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![
+                ModpackItem {
+                    package_id: "live_mod".into(),
+                    display_name: "Live Mod".into(),
+                    enabled: true,
+                    source: Some(ModSource::Local),
+                    workshop_id: None,
+                    version: Some("1.0".into()),
+                    note: None,
+                },
+                ModpackItem {
+                    package_id: "LIVE_MOD".into(),
+                    display_name: "Live Mod Copy".into(),
+                    enabled: true,
+                    source: Some(ModSource::Local),
+                    workshop_id: None,
+                    version: Some("1.0".into()),
+                    note: None,
+                },
+            ],
+        };
+        engine.compute_full_fingerprints_for_pack(&pack);
+        let share_code = engine.export_share(&pack).unwrap().share_code;
+
+        let fresh_engine = make_engine(tmp.path(), "dup_bg_hash");
+        let mut app = HaulPackApp::new_for_test(fresh_engine);
+        let ctx = egui::Context::default();
+        app.paste_modal.open = true;
+        app.paste_modal.input = share_code.clone();
+        app.paste_modal.last_parsed_input = share_code.clone();
+        let initial = app.engine.parse_share(&share_code).unwrap();
+        assert_eq!(initial.convoy_readiness, ConvoyReadiness::NotReady);
+        assert_eq!(initial.duplicate_conflicts.len(), 1);
+        app.paste_modal.preview = Some(initial);
+
+        // Start background hashing and drive to completion
+        app.start_paste_hashing(&ctx, &["live_mod".into()], false);
+        for _ in 0..80 {
+            app.poll_background_tasks(&ctx);
+            if app.tasks.paste_hash_task.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(app.tasks.paste_hash_task.is_none());
+        let after_hash = app.paste_modal.preview.as_ref().unwrap();
+        assert_eq!(
+            after_hash.convoy_readiness,
+            ConvoyReadiness::NotReady,
+            "Background hashing completion must never promote a duplicate share to Ready"
+        );
+        assert_eq!(after_hash.duplicate_conflicts.len(), 1);
+
+        // Simulate window focus return and periodic tick: blocked duplicate previews must
+        // NEVER spawn automatic background verification or periodic probing, and must stay NotReady.
+        app.tasks.was_focused = false;
+        let raw_focus = egui::RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_focus.clone(), |ctx| {
+            app.check_open_modal_freshness(ctx);
+        });
+        assert!(
+            app.tasks.paste_hash_task.is_none(),
+            "Focus return must NOT launch background verification for a duplicate-blocked preview"
+        );
+        app.tasks.last_modal_disk_check = Instant::now() - Duration::from_secs(5);
+        let _ = ctx.run(raw_focus, |ctx| {
+            app.check_open_modal_freshness(ctx);
+        });
+        assert!(
+            app.tasks.paste_hash_task.is_none(),
+            "Periodic freshness tick must NOT launch background verification for a duplicate-blocked preview"
+        );
+        let after_focus = app.paste_modal.preview.as_ref().unwrap();
+        assert_eq!(after_focus.convoy_readiness, ConvoyReadiness::NotReady);
+        assert_eq!(after_focus.duplicate_conflicts.len(), 1);
+    }
+
+    #[test]
+    fn compare_merge_modal_normalizes_aliases_and_blocks_duplicate_enabled_merges() {
+        let active_pack = Modpack {
+            id: "a".into(),
+            game: GameId::Ets2,
+            name: "Active".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "base_mod".into(),
+                display_name: "Base Mod".into(),
+                enabled: true,
+                source: Some(ModSource::Local),
+                workshop_id: None,
+                version: None,
+                note: None,
+            }],
+        };
+        let other_with_dups = Modpack {
+            id: "b".into(),
+            game: GameId::Ets2,
+            name: "Legacy With Dups".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![
+                // Case-insensitive match of base_mod -> should NOT appear as missing
+                ModpackItem {
+                    package_id: "BASE_MOD".into(),
+                    display_name: "Base Mod Upper".into(),
+                    enabled: true,
+                    source: Some(ModSource::Local),
+                    workshop_id: None,
+                    version: None,
+                    note: None,
+                },
+                // Duplicate enabled external mods -> must block Merge & Prepend
+                ModpackItem {
+                    package_id: "dup_ext".into(),
+                    display_name: "Dup Ext".into(),
+                    enabled: true,
+                    source: Some(ModSource::Local),
+                    workshop_id: None,
+                    version: None,
+                    note: None,
+                },
+                ModpackItem {
+                    package_id: "DUP_EXT".into(),
+                    display_name: "Dup Ext Copy".into(),
+                    enabled: true,
+                    source: Some(ModSource::Local),
+                    workshop_id: None,
+                    version: None,
+                    note: None,
+                },
+            ],
+        };
+        let all_packs = vec![active_pack.clone(), other_with_dups];
+        let mods_by_id = HashMap::new();
+        let mods_by_norm_key = HashMap::new();
+        let mut state = crate::ui::modals::CompareMergeModalState {
+            open: true,
+            other_pack_id: Some("b".into()),
+        };
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        fn find_text_center(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_text_center(s, needle)),
+                _ => None,
+            }
+        }
+
+        let _ = ctx.run(raw.clone(), |ctx| {
+            let _ = crate::ui::modals::render_compare_merge_modal(
+                ctx,
+                &mut state,
+                &active_pack,
+                &all_packs,
+                &mods_by_id,
+                &mods_by_norm_key,
+            );
+        });
+        raw.time = Some(0.1);
+        let out = ctx.run(raw.clone(), |ctx| {
+            let _ = crate::ui::modals::render_compare_merge_modal(
+                ctx,
+                &mut state,
+                &active_pack,
+                &all_packs,
+                &mods_by_id,
+                &mods_by_norm_key,
+            );
+        });
+
+        let merge_pt = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_text_center(&cs.shape, "Merge Missing Mods (Append to Bottom)"))
+            .expect("Merge button should be rendered");
+        let mut act = None;
+        raw.time = Some(0.2);
+        raw.events = vec![
+            egui::Event::PointerMoved(merge_pt),
+            egui::Event::PointerButton {
+                pos: merge_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: merge_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(raw, |ctx| {
+            act = crate::ui::modals::render_compare_merge_modal(
+                ctx,
+                &mut state,
+                &active_pack,
+                &all_packs,
+                &mods_by_id,
+                &mods_by_norm_key,
+            );
+        });
+        assert!(
+            act.is_none(),
+            "Disabled Merge button must not fire when resulting pack has duplicate enabled mods"
+        );
+
+        // P3-3: Contradictory metadata in selected pack (different_package + workshopId 42)
+        // must be surfaced and block merging even when active pack holds workshopId 42.
+        let active_ws = Modpack {
+            id: "a_ws".into(),
+            game: GameId::Ets2,
+            name: "Active WS".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "mod_workshop_package.000000000000002A".into(),
+                display_name: "WS 42".into(),
+                enabled: true,
+                source: Some(ModSource::Workshop),
+                workshop_id: Some("42".into()),
+                version: None,
+                note: None,
+            }],
+        };
+        let other_contra = Modpack {
+            id: "b_contra".into(),
+            game: GameId::Ets2,
+            name: "Bad Source".into(),
+            description: String::new(),
+            game_version: None,
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![
+                ModpackItem {
+                    package_id: "different_package".into(),
+                    display_name: "Contradictory".into(),
+                    enabled: true,
+                    source: Some(ModSource::Workshop),
+                    workshop_id: Some("42".into()),
+                    version: None,
+                    note: None,
+                },
+                ModpackItem {
+                    package_id: "unrelated_ok".into(),
+                    display_name: "Unrelated OK".into(),
+                    enabled: true,
+                    source: Some(ModSource::Local),
+                    workshop_id: None,
+                    version: None,
+                    note: None,
+                },
+            ],
+        };
+        let ws_packs = vec![active_ws.clone(), other_contra];
+        let mut ws_state = crate::ui::modals::CompareMergeModalState {
+            open: true,
+            other_pack_id: Some("b_contra".into()),
+        };
+        let raw_ws = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_ws.clone(), |ctx| {
+            let _ = crate::ui::modals::render_compare_merge_modal(
+                ctx,
+                &mut ws_state,
+                &active_ws,
+                &ws_packs,
+                &mods_by_id,
+                &mods_by_norm_key,
+            );
+        });
+        let out_ws = ctx.run(raw_ws.clone(), |ctx| {
+            let _ = crate::ui::modals::render_compare_merge_modal(
+                ctx,
+                &mut ws_state,
+                &active_ws,
+                &ws_packs,
+                &mods_by_id,
+                &mods_by_norm_key,
+            );
+        });
+        fn collect_texts(shape: &egui::epaint::Shape, dst: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => dst.push(t.galley.text().to_string()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut ws_texts = Vec::new();
+        for cs in &out_ws.shapes {
+            collect_texts(&cs.shape, &mut ws_texts);
+        }
+        assert!(
+            ws_texts
+                .iter()
+                .any(|t| t.contains("Selected pack \"Bad Source\" row #1")),
+            "Contradictory source metadata must be surfaced in Compare & Merge, got: {ws_texts:?}"
+        );
+        let merge_pt_ws = out_ws
+            .shapes
+            .iter()
+            .find_map(|cs| find_text_center(&cs.shape, "Merge Missing Mods (Append to Bottom)"))
+            .expect("Merge button should be rendered");
+        let mut ws_act = None;
+        let mut click_ws = raw_ws;
+        click_ws.time = Some(0.5);
+        click_ws.events = vec![
+            egui::Event::PointerMoved(merge_pt_ws),
+            egui::Event::PointerButton {
+                pos: merge_pt_ws,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: merge_pt_ws,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(click_ws, |ctx| {
+            ws_act = crate::ui::modals::render_compare_merge_modal(
+                ctx,
+                &mut ws_state,
+                &active_ws,
+                &ws_packs,
+                &mods_by_id,
+                &mods_by_norm_key,
+            );
+        });
+        assert!(
+            ws_act.is_none(),
+            "Disabled Merge button must not fire when selected source pack has contradictory metadata"
+        );
+    }
+
+    #[test]
+    fn open_paste_modal_detects_same_size_edit_on_ephemeral_identity_while_focused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut host = make_engine(tmp.path(), "eph_host");
+        let peer = make_engine(tmp.path(), "eph_peer");
+
+        let pack = Modpack {
+            id: "p_eph".into(),
+            game: GameId::Ets2,
+            name: "Ephemeral Convoy".into(),
+            description: String::new(),
+            game_version: Some("1.62.4.2".into()),
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "live_mod".into(),
+                display_name: "Live Mod".into(),
+                enabled: true,
+                source: Some(ModSource::Local),
+                workshop_id: None,
+                version: Some("1.0".into()),
+                note: None,
+            }],
+        };
+        host.compute_full_fingerprints_for_pack(&pack);
+        let share_code = host.export_share(&pack).unwrap().share_code;
+
+        let mut app = HaulPackApp::new_for_test(peer);
+        let ctx = egui::Context::default();
+        let mod_path = PathBuf::from(&app.engine.mods_by_id.get("live_mod").unwrap().file_path);
+
+        // Drive focused Paste verification to Convoy Ready
+        app.paste_modal.open = true;
+        app.paste_modal.input = share_code.clone();
+        app.paste_modal.last_parsed_input = share_code.clone();
+        let focused_input = egui::RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(focused_input.clone(), |ctx| {
+            app.paste_modal.preview = Some(app.engine.parse_share(&app.paste_modal.input).unwrap());
+            app.start_paste_hashing(ctx, &["live_mod".into()], false);
+        });
+        for _ in 0..80 {
+            app.poll_background_tasks(&ctx);
+            if app.tasks.paste_hash_task.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.paste_modal.preview.as_ref().unwrap().convoy_readiness,
+            ConvoyReadiness::Ready
+        );
+
+        // Simulate an ephemeral (non-persisted) verification snapshot for this active generation:
+        // remove from persistent verified_identities and track only in paste_ephemeral_identities.
+        let key = mod_path.to_string_lossy().into_owned();
+        let live_id = match probe_mod_disk_state(&mod_path, false) {
+            DiskProbe::Present(id) => id,
+            other => panic!("expected present archive, got {other:?}"),
+        };
+        app.engine.verified_identities.remove(&key);
+        app.tasks.paste_ephemeral_identities.insert(
+            key.clone(),
+            PasteEphemeralEntry {
+                identity: live_id,
+                needs_post_window_rehash: false,
+                recorded_at: Instant::now(),
+            },
+        );
+
+        // When disk file is untouched, periodic focused check must NOT spawn an idle rehash loop
+        app.tasks.last_modal_disk_check = Instant::now() - Duration::from_secs(3);
+        let _ = ctx.run(focused_input.clone(), |ctx| {
+            app.check_open_modal_freshness(ctx);
+        });
+        assert!(
+            app.tasks.paste_hash_task.is_none(),
+            "Unchanged ephemeral archive must not trigger an idle rehash loop"
+        );
+
+        // Overwrite with DIFFERENT content of IDENTICAL length (same byte size!) and distinct mtime
+        let orig_len = fs::metadata(&mod_path).unwrap().len();
+        make_zip_mod(&mod_path, "test.sii", b"MUTATED_99999");
+        assert_eq!(fs::metadata(&mod_path).unwrap().len(), orig_len);
+        let f = fs::OpenOptions::new().write(true).open(&mod_path).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_555))
+            .unwrap();
+        drop(f);
+
+        // Focused periodic freshness check MUST detect the ephemeral FileIdentity change despite identical size
+        app.tasks.last_modal_disk_check = Instant::now() - Duration::from_secs(3);
+        let _ = ctx.run(focused_input.clone(), |ctx| {
+            app.check_open_modal_freshness(ctx);
+        });
+        assert!(
+            app.tasks.paste_hash_task.is_some(),
+            "Same-size overwrite on an ephemeral-verified archive must trigger focused rehash"
+        );
+        assert_ne!(
+            app.paste_modal.preview.as_ref().unwrap().convoy_readiness,
+            ConvoyReadiness::Ready,
+            "Convoy Ready must be downgraded immediately when ephemeral rehash starts"
+        );
+
+        for _ in 0..80 {
+            app.poll_background_tasks(&ctx);
+            if app.tasks.paste_hash_task.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let final_prev = app.paste_modal.preview.as_ref().unwrap();
+        assert_eq!(final_prev.convoy_readiness, ConvoyReadiness::NotReady);
+        assert!(final_prev.items[0].fingerprint_mismatch);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_paste_modal_rehashes_unix_racy_ephemeral_archive_after_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut host = make_engine(tmp.path(), "racy_host");
+        let peer = make_engine(tmp.path(), "racy_peer");
+
+        let pack = Modpack {
+            id: "p_racy".into(),
+            game: GameId::Ets2,
+            name: "Unix Racy Convoy".into(),
+            description: String::new(),
+            game_version: Some("1.62.4.2".into()),
+            target_profile_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            items: vec![ModpackItem {
+                package_id: "live_mod".into(),
+                display_name: "Live Mod".into(),
+                enabled: true,
+                source: Some(ModSource::Local),
+                workshop_id: None,
+                version: Some("1.0".into()),
+                note: None,
+            }],
+        };
+        host.compute_full_fingerprints_for_pack(&pack);
+        let share_code = host.export_share(&pack).unwrap().share_code;
+
+        let mut app = HaulPackApp::new_for_test(peer);
+        let ctx = egui::Context::default();
+        let mod_path = PathBuf::from(&app.engine.mods_by_id.get("live_mod").unwrap().file_path);
+        let key = mod_path.to_string_lossy().into_owned();
+
+        // Rewrite freshly right before verification so ctime is inside the Unix 25 ms race window
+        make_zip_mod(&mod_path, "test.sii", b"payload_12345");
+        let fixed_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_111);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&mod_path)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+
+        app.paste_modal.open = true;
+        app.paste_modal.input = share_code.clone();
+        app.paste_modal.last_parsed_input = share_code.clone();
+        let focused_input = egui::RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(focused_input.clone(), |ctx| {
+            app.paste_modal.preview = Some(app.engine.parse_share(&app.paste_modal.input).unwrap());
+            app.start_paste_hashing(ctx, &["live_mod".into()], false);
+        });
+        for _ in 0..80 {
+            app.poll_background_tasks(&ctx);
+            if app.tasks.paste_hash_task.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Fresh archive inside 25 ms window must NOT be persisted into verified_identities;
+        // it must be tracked ephemerally with needs_post_window_rehash = true.
+        assert_eq!(
+            app.paste_modal.preview.as_ref().unwrap().convoy_readiness,
+            ConvoyReadiness::Ready
+        );
+        assert!(
+            !app.engine.verified_identities.contains_key(&key),
+            "Racy archive must stay out of persistent verified_identities"
+        );
+        assert!(
+            app.tasks
+                .paste_ephemeral_identities
+                .get(&key)
+                .is_some_and(|e| e.needs_post_window_rehash),
+            "Racy archive must be scheduled for one post-window rehash"
+        );
+
+        // Immediately overwrite with same-length different content and restored mtime
+        make_zip_mod(&mod_path, "test.sii", b"TAMPERED_9999");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&mod_path)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+
+        // Wait past the 25 ms coarse-clock race window and tick focused freshness (NO focus loss)
+        std::thread::sleep(Duration::from_millis(40));
+        let _ = ctx.run(focused_input.clone(), |ctx| {
+            app.check_open_modal_freshness(ctx);
+        });
+        assert!(
+            app.tasks.paste_hash_task.is_some(),
+            "Post-window focused check must trigger background rehash for initially racy archive"
+        );
+
+        for _ in 0..80 {
+            app.poll_background_tasks(&ctx);
+            if app.tasks.paste_hash_task.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let final_prev = app.paste_modal.preview.as_ref().unwrap();
+        assert_eq!(final_prev.convoy_readiness, ConvoyReadiness::NotReady);
+        assert!(final_prev.items[0].fingerprint_mismatch);
     }
 }

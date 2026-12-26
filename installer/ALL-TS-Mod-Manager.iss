@@ -11,7 +11,7 @@
 AppId=HaulPack
 AppMutex=Local\HaulPack_SingleInstance_Mutex
 AppName=ALL TS Mod Manager
-AppVersion=1.3.1
+AppVersion=1.3.2
 AppPublisher=ALL TS Mod Manager
 DefaultDirName={localappdata}\Programs\ALL TS Mod Manager
 DefaultGroupName=ALL TS Mod Manager

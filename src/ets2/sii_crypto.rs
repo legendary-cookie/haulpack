@@ -53,15 +53,25 @@ fn decrypt_scsc_to_zlib_buf(buf: &[u8]) -> Result<(Vec<u8>, u32), String> {
     Ok((decrypted.to_vec(), declared_size))
 }
 
-pub fn decrypt_scsc_raw_payload(buf: &[u8]) -> Result<Vec<u8>, String> {
+pub fn decrypt_scsc_raw_payload_with_limit(
+    buf: &[u8],
+    max_inflated_bytes: u64,
+) -> Result<Vec<u8>, String> {
     let (decrypted, declared_size) = decrypt_scsc_to_zlib_buf(buf)?;
-    let mut decoder = ZlibDecoder::new(decrypted.as_slice()).take(MAX_SII_INFLATED_BYTES + 1);
+    if declared_size as u64 > max_inflated_bytes {
+        return Err(format!(
+            "Decrypted SII payload declared size ({declared_size} bytes) exceeds {max_inflated_bytes}-byte safety limit."
+        ));
+    }
+    let mut decoder = ZlibDecoder::new(decrypted.as_slice()).take(max_inflated_bytes + 1);
     let mut inflated = Vec::new();
     decoder
         .read_to_end(&mut inflated)
         .map_err(|e| format!("Zlib decompression failed: {e}"))?;
-    if inflated.len() as u64 > MAX_SII_INFLATED_BYTES {
-        return Err("Decrypted SII payload exceeds 32 MiB safety limit.".into());
+    if inflated.len() as u64 > max_inflated_bytes {
+        return Err(format!(
+            "Decrypted SII payload exceeds {max_inflated_bytes}-byte safety limit."
+        ));
     }
     if inflated.len() as u32 != declared_size {
         return Err(format!(
@@ -70,6 +80,11 @@ pub fn decrypt_scsc_raw_payload(buf: &[u8]) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(inflated)
+}
+
+#[cfg(test)]
+pub fn decrypt_scsc_raw_payload(buf: &[u8]) -> Result<Vec<u8>, String> {
+    decrypt_scsc_raw_payload_with_limit(buf, MAX_SII_INFLATED_BYTES)
 }
 
 /// Decrypts an `ScsC` file and inflates only up to `max_preview_bytes` so huge valid BSII
@@ -111,13 +126,16 @@ pub fn decrypt_scsc_header_preview(
     Ok((preview, declared_size, reached_eof))
 }
 
-pub fn decrypt_sii_bytes(buf: &[u8]) -> Result<DecryptedSii, String> {
+pub fn decrypt_sii_bytes_with_limit(
+    buf: &[u8],
+    max_inflated_bytes: u64,
+) -> Result<DecryptedSii, String> {
     if buf.len() < 8 {
         return Err("Invalid SII file: buffer too small.".into());
     }
 
     if &buf[0..4] == b"ScsC" {
-        let inflated = decrypt_scsc_raw_payload(buf)?;
+        let inflated = decrypt_scsc_raw_payload_with_limit(buf, max_inflated_bytes)?;
 
         if inflated.len() >= 4 && &inflated[0..4] == b"BSII" {
             return Err(
@@ -126,12 +144,11 @@ pub fn decrypt_sii_bytes(buf: &[u8]) -> Result<DecryptedSii, String> {
             );
         }
 
-        let raw_text =
+        let mut text =
             String::from_utf8(inflated).map_err(|e| format!("Invalid UTF-8 in SII: {e}"))?;
-        let text = raw_text
-            .strip_prefix('\u{FEFF}')
-            .map(str::to_string)
-            .unwrap_or(raw_text);
+        if text.starts_with('\u{FEFF}') {
+            text.drain(..'\u{FEFF}'.len_utf8());
+        }
         if !text.trim_start().starts_with("SiiNunit") {
             return Err("Decrypted ScsC payload is not a valid SiiNunit file.".into());
         }
@@ -144,13 +161,15 @@ pub fn decrypt_sii_bytes(buf: &[u8]) -> Result<DecryptedSii, String> {
     if &buf[0..4] == b"BSII" {
         return Err("Binary BSII SII files are not supported for direct text editing.".into());
     }
+    if buf.len() as u64 > max_inflated_bytes {
+        return Err(format!(
+            "SII file exceeds {max_inflated_bytes}-byte safety limit."
+        ));
+    }
 
-    let raw_text = String::from_utf8(buf.to_vec())
+    let slice = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(buf);
+    let text = String::from_utf8(slice.to_vec())
         .map_err(|e| format!("Unsupported or non-UTF-8 SII file: {e}"))?;
-    let text = raw_text
-        .strip_prefix('\u{FEFF}')
-        .map(str::to_string)
-        .unwrap_or(raw_text);
     if text.trim_start().starts_with("SiiNunit") {
         return Ok(DecryptedSii {
             text,
@@ -159,6 +178,10 @@ pub fn decrypt_sii_bytes(buf: &[u8]) -> Result<DecryptedSii, String> {
     }
 
     Err("Unsupported SII file format.".into())
+}
+
+pub fn decrypt_sii_bytes(buf: &[u8]) -> Result<DecryptedSii, String> {
+    decrypt_sii_bytes_with_limit(buf, MAX_SII_INFLATED_BYTES)
 }
 
 #[cfg(test)]
@@ -260,5 +283,37 @@ mod tests {
             decrypt_scsc_header_preview(&bad_boundary, 4096).is_err(),
             "4097-byte inflated stream claiming declared_size=4096 must be rejected"
         );
+    }
+
+    #[test]
+    fn enforces_caller_specific_inflated_limit_before_full_decompression() {
+        let custom_limit: u64 = 4 * 1024 * 1024;
+        // 5 MiB compressible SiiNunit payload: small on disk (< 64 KiB), > 4 MiB inflated, < 32 MiB global limit.
+        let five_mib = "SiiNunit\n{\n".to_string() + &" ".repeat(5 * 1024 * 1024) + "\n}\n";
+        let enc = encrypt_scsc_for_test(&five_mib);
+        assert!(enc.len() < 64 * 1024);
+
+        // Caller-bounded 4 MiB API rejects early on declared_size
+        let err_declared = decrypt_sii_bytes_with_limit(&enc, custom_limit)
+            .err()
+            .expect("5 MiB ScsC must be rejected under 4 MiB limit");
+        assert!(
+            err_declared.contains("declared size"),
+            "Expected early declared-size rejection, got: {err_declared}"
+        );
+
+        // Even if header declared_size is forged below limit, bounded .take(limit + 1) rejects during inflation
+        let mut forged = enc.clone();
+        forged[52..56].copy_from_slice(&1024u32.to_le_bytes());
+        let err_forged = decrypt_sii_bytes_with_limit(&forged, custom_limit)
+            .err()
+            .expect("Forged small declared_size over 4 MiB stream must be rejected");
+        assert!(
+            err_forged.contains("safety limit"),
+            "Expected bounded inflation rejection, got: {err_forged}"
+        );
+
+        // Default 32 MiB API still accepts the valid 5 MiB payload
+        assert!(decrypt_sii_bytes(&enc).is_ok());
     }
 }

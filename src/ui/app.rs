@@ -8,6 +8,7 @@ use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use crate::ets2::downloads::{scan_downloads_dir, DownloadCandidate};
 use crate::ets2::engine::Engine;
 use crate::ets2::game_config::{read_game_config, GameConfigValues};
+use crate::ets2::share_codec::build_normalized_mod_index;
 use crate::ets2::steam_api::fetch_workshop_metadata;
 use crate::types::{
     BackupEntry, ConflictReport, CrashLogReport, GameId, Modpack, ModpackItem, ProfileInfo,
@@ -68,6 +69,7 @@ pub struct HaulPackApp {
     pub(crate) game_config: GameConfigValues,
     pub(crate) crash_log: CrashLogReport,
     pub(crate) incompatible_mod_ids: HashSet<String>,
+    pub(crate) mods_by_norm_key: HashMap<String, String>,
     pub(crate) confirm_delete_pack_id: Option<String>,
     pub(crate) last_title_game: Option<GameId>,
 
@@ -130,6 +132,7 @@ impl HaulPackApp {
         let crash_log = engine.analyze_crash_log();
         let game_config = read_game_config(engine.paths.ets2_docs_dir.as_deref());
         let incompatible_mod_ids = engine.incompatible_mod_ids();
+        let mods_by_norm_key = build_normalized_mod_index(&engine.mods_by_id);
         let downloads_rx = if screenshot_out.is_none() {
             if let Some(dl_dir) = dirs::download_dir() {
                 let mods_snapshot = engine.mods_by_id.clone();
@@ -211,6 +214,7 @@ impl HaulPackApp {
             game_config,
             crash_log,
             incompatible_mod_ids,
+            mods_by_norm_key,
             confirm_delete_pack_id: None,
             last_title_game: None,
             library_state: LibraryState::default(),
@@ -250,6 +254,7 @@ impl HaulPackApp {
         let game_config = read_game_config(engine.paths.ets2_docs_dir.as_deref());
         let crash_log = engine.analyze_crash_log();
         let incompatible_mod_ids = engine.incompatible_mod_ids();
+        let mods_by_norm_key = build_normalized_mod_index(&engine.mods_by_id);
         Self {
             engine,
             status,
@@ -283,6 +288,7 @@ impl HaulPackApp {
             game_config,
             crash_log,
             incompatible_mod_ids,
+            mods_by_norm_key,
             confirm_delete_pack_id: None,
             last_title_game: None,
             library_state: LibraryState::default(),
@@ -385,6 +391,7 @@ impl HaulPackApp {
             self.crash_log = self.engine.analyze_crash_log();
         }
         self.incompatible_mod_ids = self.engine.incompatible_mod_ids();
+        self.mods_by_norm_key = build_normalized_mod_index(&self.engine.mods_by_id);
         if let Some(c) = ctx {
             self.spawn_downloads_scan(c);
         }

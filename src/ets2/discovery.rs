@@ -22,6 +22,7 @@ pub struct DiscoveredPaths {
 }
 
 pub fn hidden_command(program: &str) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -145,14 +146,141 @@ fn find_steam_install_dirs() -> Vec<PathBuf> {
     }
     #[cfg(not(windows))]
     if let Some(home) = dirs::home_dir() {
-        for rel in [".local/share/Steam", ".steam/steam", ".steam/root"] {
+        for rel in [
+            ".local/share/Steam",
+            ".steam/steam",
+            ".steam/root",
+            ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+        ] {
             let pb = home.join(rel);
             if !candidates.contains(&pb) {
                 candidates.push(pb);
             }
         }
     }
-    candidates.into_iter().filter(|p| p.exists()).collect()
+    let mut deduped = Vec::new();
+    let mut seen_canon = std::collections::HashSet::new();
+    for p in candidates {
+        if !p.exists() {
+            continue;
+        }
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen_canon.insert(key) {
+            deduped.push(p);
+        }
+    }
+    deduped
+}
+
+fn dir_has_any_entry(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .ok()
+        .and_then(|mut rd| rd.next())
+        .is_some()
+}
+
+fn docs_dir_has_game_data(docs: &Path) -> bool {
+    docs.join("game.log.txt").is_file()
+        || dir_has_any_entry(&docs.join("profiles"))
+        || dir_has_any_entry(&docs.join("mod"))
+}
+
+fn steam_userdata_has_game_profiles(userdata: &Path, app_id: &str) -> bool {
+    let Ok(users) = fs::read_dir(userdata) else {
+        return false;
+    };
+    for ent in users.flatten() {
+        let remote_profs = ent.path().join(app_id).join("remote").join("profiles");
+        if dir_has_any_entry(&remote_profs) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+struct SteamInstall {
+    root: PathBuf,
+    /// `root` itself followed by deduplicated existing library roots from
+    /// `<root>/steamapps/libraryfolders.vdf`.
+    libraries: Vec<PathBuf>,
+}
+
+fn collect_steam_installs(roots: Vec<PathBuf>) -> Vec<SteamInstall> {
+    let mut installs = Vec::with_capacity(roots.len());
+    for root in roots {
+        let mut libraries = Vec::new();
+        let mut seen_libs = std::collections::HashSet::new();
+        let root_key = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        seen_libs.insert(root_key);
+        libraries.push(root.clone());
+
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if vdf.exists() {
+            for lib in parse_library_folders_vdf(&vdf) {
+                let key = fs::canonicalize(&lib).unwrap_or_else(|_| lib.clone());
+                if seen_libs.insert(key) {
+                    libraries.push(lib);
+                }
+            }
+        }
+        installs.push(SteamInstall { root, libraries });
+    }
+    installs
+}
+
+fn steam_install_game_score(install: &SteamInstall, app_id: &str, folder_name: &str) -> u8 {
+    let mut score = 0u8;
+    let ud = install.root.join("userdata");
+    if ud.is_dir() {
+        score += 1;
+        if steam_userdata_has_game_profiles(&ud, app_id) {
+            score += 4;
+        }
+    }
+    let has_workshop = install.libraries.iter().any(|lib| {
+        let ws = lib
+            .join("steamapps")
+            .join("workshop")
+            .join("content")
+            .join(app_id);
+        dir_has_workshop_item(&ws)
+    });
+    if has_workshop {
+        score += 2;
+    }
+    let has_proton_docs = install.libraries.iter().any(|lib| {
+        let proton_docs = lib
+            .join("steamapps")
+            .join("compatdata")
+            .join(app_id)
+            .join("pfx")
+            .join("drive_c")
+            .join("users")
+            .join("steamuser")
+            .join("Documents")
+            .join(folder_name);
+        docs_dir_has_game_data(&proton_docs)
+    });
+    if has_proton_docs {
+        score += 2;
+    }
+    score
+}
+
+fn rank_steam_installs(
+    mut installs: Vec<SteamInstall>,
+    app_id: &str,
+    folder_name: &str,
+) -> Vec<SteamInstall> {
+    installs.sort_by(|a, b| {
+        steam_install_game_score(b, app_id, folder_name).cmp(&steam_install_game_score(
+            a,
+            app_id,
+            folder_name,
+        ))
+    });
+    installs
 }
 
 fn parse_library_folders_vdf(vdf_path: &Path) -> Vec<PathBuf> {
@@ -250,11 +378,6 @@ pub fn detect_ets2_version(ets2_docs_dir: Option<&Path>, game: GameId) -> Option
 pub fn discover_ets2_paths(settings: &AppSettings) -> DiscoveredPaths {
     let game = settings.active_game;
     let folder_name = game.docs_folder_name();
-    let app_id = game.steam_app_id();
-    let game_overrides = match game {
-        GameId::Ets2 => &settings.ets2_paths,
-        GameId::Ats => &settings.ats_paths,
-    };
 
     let mut docs_candidates = Vec::new();
     if let Some(reg_docs) = query_reg_value(
@@ -272,6 +395,64 @@ pub fn discover_ets2_paths(settings: &AppSettings) -> DiscoveredPaths {
         docs_candidates.push(home.join(".local").join("share").join(folder_name));
     }
 
+    discover_ets2_paths_with_roots(
+        settings,
+        docs_candidates,
+        find_steam_install_dirs(),
+        cfg!(not(windows)),
+    )
+}
+
+fn discover_ets2_paths_with_roots(
+    settings: &AppSettings,
+    mut docs_candidates: Vec<PathBuf>,
+    steam_roots: Vec<PathBuf>,
+    include_proton: bool,
+) -> DiscoveredPaths {
+    let game = settings.active_game;
+    let folder_name = game.docs_folder_name();
+    let app_id = game.steam_app_id();
+    let game_overrides = match game {
+        GameId::Ets2 => &settings.ets2_paths,
+        GameId::Ats => &settings.ats_paths,
+    };
+
+    let ranked_installs =
+        rank_steam_installs(collect_steam_installs(steam_roots), app_id, folder_name);
+    let mut proton_docs_origins: Vec<(PathBuf, usize)> = Vec::new();
+    if include_proton {
+        // Steam Deck / Linux Proton fallback: Windows ETS2/ATS running under Proton stores
+        // Documents inside steamapps/compatdata/<app_id>/pfx/drive_c/users/steamuser/Documents/.
+        for (install_idx, install) in ranked_installs.iter().enumerate() {
+            for lib in &install.libraries {
+                let proton_docs = lib
+                    .join("steamapps")
+                    .join("compatdata")
+                    .join(app_id)
+                    .join("pfx")
+                    .join("drive_c")
+                    .join("users")
+                    .join("steamuser")
+                    .join("Documents")
+                    .join(folder_name);
+                let canon_or_raw =
+                    fs::canonicalize(&proton_docs).unwrap_or_else(|_| proton_docs.clone());
+                let already_present = docs_candidates.iter().any(|existing| {
+                    fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == canon_or_raw
+                });
+                if !already_present {
+                    docs_candidates.push(proton_docs.clone());
+                }
+                if !proton_docs_origins
+                    .iter()
+                    .any(|(p, _)| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon_or_raw)
+                {
+                    proton_docs_origins.push((proton_docs, install_idx));
+                }
+            }
+        }
+    }
+
     let legacy_docs = if game == GameId::Ets2 {
         settings.ets2_docs_dir.as_deref()
     } else {
@@ -283,7 +464,15 @@ pub fn discover_ets2_paths(settings: &AppSettings) -> DiscoveredPaths {
         .or(legacy_docs)
         .map(PathBuf::from)
         .filter(|p| p.exists())
-        .or_else(|| docs_candidates.into_iter().find(|p| p.exists()));
+        .or_else(|| {
+            // Prefer an existing candidate that actually holds game profiles, mods, or logs so
+            // an empty native directory does not shadow a populated Steam Deck Proton prefix.
+            docs_candidates
+                .iter()
+                .find(|p| p.exists() && docs_dir_has_game_data(p))
+                .cloned()
+                .or_else(|| docs_candidates.into_iter().find(|p| p.exists()))
+        });
 
     let legacy_local_mod = if game == GameId::Ets2 {
         settings.local_mod_dir.as_deref()
@@ -317,44 +506,48 @@ pub fn discover_ets2_paths(settings: &AppSettings) -> DiscoveredPaths {
         .map(PathBuf::from)
         .filter(|p| p.exists());
 
+    // If the selected documents folder belongs to a specific Steam installation's Proton prefix,
+    // prioritize that originating installation's userdata AND libraries (Workshop) before any
+    // other Steam installation so profiles and Workshop mods stay aligned to the same install.
+    let proton_origin_idx = ets2_docs_dir.as_ref().and_then(|chosen_docs| {
+        let chosen_key = fs::canonicalize(chosen_docs).unwrap_or_else(|_| chosen_docs.clone());
+        proton_docs_origins
+            .iter()
+            .find(|(p, _)| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == chosen_key)
+            .map(|(_, idx)| *idx)
+    });
+    let mut ordered_install_indices: Vec<usize> = Vec::with_capacity(ranked_installs.len());
+    if let Some(origin_idx) = proton_origin_idx {
+        ordered_install_indices.push(origin_idx);
+    }
+    for idx in 0..ranked_installs.len() {
+        if Some(idx) != proton_origin_idx {
+            ordered_install_indices.push(idx);
+        }
+    }
+
     let mut empty_ws_fallback: Option<PathBuf> = None;
-    for steam_dir in find_steam_install_dirs() {
+    for idx in ordered_install_indices {
+        let install = &ranked_installs[idx];
         if steam_userdata_dir.is_none() {
-            let ud = steam_dir.join("userdata");
+            let ud = install.root.join("userdata");
             if ud.exists() {
                 steam_userdata_dir = Some(ud);
             }
         }
         if steam_workshop_dir.is_none() {
-            let direct_ws = steam_dir
-                .join("steamapps")
-                .join("workshop")
-                .join("content")
-                .join(app_id);
-            if direct_ws.exists() {
-                if dir_has_workshop_item(&direct_ws) {
-                    steam_workshop_dir = Some(direct_ws);
-                } else if empty_ws_fallback.is_none() {
-                    empty_ws_fallback = Some(direct_ws);
-                }
-            }
-            if steam_workshop_dir.is_none() {
-                let vdf = steam_dir.join("steamapps").join("libraryfolders.vdf");
-                if vdf.exists() {
-                    for lib in parse_library_folders_vdf(&vdf) {
-                        let ws = lib
-                            .join("steamapps")
-                            .join("workshop")
-                            .join("content")
-                            .join(app_id);
-                        if ws.exists() {
-                            if dir_has_workshop_item(&ws) {
-                                steam_workshop_dir = Some(ws);
-                                break;
-                            } else if empty_ws_fallback.is_none() {
-                                empty_ws_fallback = Some(ws);
-                            }
-                        }
+            for lib in &install.libraries {
+                let ws = lib
+                    .join("steamapps")
+                    .join("workshop")
+                    .join("content")
+                    .join(app_id);
+                if ws.exists() {
+                    if dir_has_workshop_item(&ws) {
+                        steam_workshop_dir = Some(ws);
+                        break;
+                    } else if empty_ws_fallback.is_none() {
+                        empty_ws_fallback = Some(ws);
                     }
                 }
             }
@@ -593,6 +786,164 @@ pub fn collect_known_workshop_titles(paths: &DiscoveredPaths) -> HashMap<String,
     titles
 }
 
+/// Finds the exact `argv` index of the script path executed by a CPython interpreter
+/// (`python3 [options] <script> [script_args...]`), rejecting `-c`, `-m`, `-`, and unknown
+/// flags so data arguments such as `python3 inspect.py /tmp/proton ...` are never misidentified.
+#[cfg(any(target_os = "linux", test))]
+fn find_python_script_index(args: &[String]) -> Option<usize> {
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-" || arg == "--" {
+            return None;
+        }
+        if !arg.starts_with('-') {
+            return Some(i);
+        }
+        if arg == "-W" || arg == "-X" || arg == "--check-hash-based-pycs" {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("-W")
+            || arg.starts_with("-X")
+            || arg.starts_with("--check-hash-based-pycs=")
+        {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            return None;
+        }
+        // Short flag cluster (e.g. `-u`, `-uB`, `-OO`, `-uW`, `-uWignore`, `-c`, `-m`).
+        let bytes = &arg.as_bytes()[1..];
+        let mut idx = 0usize;
+        let mut consumed_arg = false;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'b' | b'B' | b'd' | b'E' | b'i' | b'I' | b'O' | b'P' | b'q' | b'R' | b's'
+                | b'S' | b'u' | b'v' | b'x' => {
+                    idx += 1;
+                }
+                b'W' | b'X' => {
+                    // Remainder of this token is the value, or if at end of token the next argv is.
+                    if idx + 1 == bytes.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    consumed_arg = true;
+                    break;
+                }
+                b'c' | b'm' => return None,
+                _ => return None,
+            }
+        }
+        if !consumed_arg {
+            i += 1;
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_process_matches_game(comm: Option<&str>, cmdline: Option<&[u8]>, game: GameId) -> bool {
+    let exe_name = game.exe_name(); // e.g. "eurotrucks2.exe" or "amtrucks.exe"
+    let native_name = exe_name.strip_suffix(".exe").unwrap_or(exe_name);
+    let basename_lower = |raw: &str| {
+        raw.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let is_target_bin = |base: &str| base == native_name || base == exe_name;
+    let is_server_bin = |base: &str| {
+        base.starts_with("eurotrucks2_ser")
+            || base.starts_with("amtrucks_ser")
+            || base.contains("_server")
+    };
+    let is_wine_or_steam_launcher = |base: &str| {
+        matches!(
+            base,
+            "wine"
+                | "wine64"
+                | "wine-preloader"
+                | "wine64-preloader"
+                | "proton"
+                | "reaper"
+                | "steam-launch-wrapper"
+                | "pressure-vessel-wrap"
+                | "pressure-vessel-adverb"
+                | "srt-bwrap"
+                | "bwrap"
+        )
+    };
+
+    let comm_base = comm.map(&basename_lower);
+    if let Some(ref cb) = comm_base {
+        if is_server_bin(cb) {
+            return false;
+        }
+        if is_target_bin(cb) {
+            return true;
+        }
+    }
+
+    let Some(bytes) = cmdline else {
+        return false;
+    };
+    let args: Vec<String> = bytes
+        .split(|&b| b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let Some(argv0) = args.first() else {
+        return false;
+    };
+    let argv0_base = basename_lower(argv0);
+    if is_server_bin(&argv0_base) {
+        return false;
+    }
+    if is_target_bin(&argv0_base) {
+        return true;
+    }
+
+    // Only inspect launcher arguments when the process itself is a recognized Wine/Proton/Steam
+    // launcher or Python directly executing Proton's `proton` script, preventing false positives
+    // from editors, debuggers, or arbitrary Python scripts taking `/tmp/proton` as data args.
+    let scan_start = if is_wine_or_steam_launcher(&argv0_base)
+        || comm_base
+            .as_deref()
+            .map(is_wine_or_steam_launcher)
+            .unwrap_or(false)
+    {
+        1usize
+    } else if argv0_base.starts_with("python")
+        || comm_base
+            .as_deref()
+            .map(|c| c.starts_with("python"))
+            .unwrap_or(false)
+    {
+        match find_python_script_index(&args) {
+            Some(script_idx) if basename_lower(&args[script_idx]) == "proton" => script_idx + 1,
+            _ => return false,
+        }
+    } else {
+        return false;
+    };
+
+    for arg in args.iter().skip(scan_start) {
+        let base = basename_lower(arg);
+        if is_server_bin(&base) {
+            return false;
+        }
+        if is_target_bin(&base) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_ets2_running(game: GameId) -> bool {
     #[cfg(windows)]
     {
@@ -606,7 +957,27 @@ pub fn is_ets2_running(game: GameId) -> bool {
         }
         false
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return false;
+        };
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            let s = name.to_string_lossy();
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let p = ent.path();
+            let comm = fs::read_to_string(p.join("comm")).ok();
+            let cmdline = fs::read(p.join("cmdline")).ok();
+            if linux_process_matches_game(comm.as_deref(), cmdline.as_deref(), game) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = game;
         false
@@ -693,5 +1064,227 @@ mod tests {
         assert!(profiles[0].is_corrupted);
         assert!(profiles[0].profile_name.contains("Binary BSII"));
         assert!(profiles[0].unreadable_reason.is_some());
+    }
+
+    #[test]
+    fn linux_process_matcher_detects_native_and_proton_without_server_false_positive() {
+        assert!(linux_process_matches_game(
+            Some("eurotrucks2\n"),
+            None,
+            GameId::Ets2
+        ));
+        assert!(linux_process_matches_game(
+            Some("eurotrucks2.exe\n"),
+            None,
+            GameId::Ets2
+        ));
+        assert!(linux_process_matches_game(
+            Some("wine64-preloader"),
+            Some(b"Z:\\home\\deck\\.local\\share\\Steam\\steamapps\\common\\Euro Truck Simulator 2\\bin\\win_x64\\eurotrucks2.exe\0-nointro\0"),
+            GameId::Ets2
+        ));
+        assert!(linux_process_matches_game(
+            Some("amtrucks\n"),
+            None,
+            GameId::Ats
+        ));
+        assert!(!linux_process_matches_game(
+            Some("eurotrucks2_ser\n"),
+            Some(b"/opt/ets2/bin/linux_x64/eurotrucks2_server\0"),
+            GameId::Ets2
+        ));
+        assert!(!linux_process_matches_game(
+            Some("eurotrucks2\n"),
+            None,
+            GameId::Ats
+        ));
+        // P2-8: Editors, debuggers, arbitrary python scripts, and dedicated servers passing
+        // client executable names as arguments must NOT be mistaken for the running game.
+        assert!(!linux_process_matches_game(
+            Some("vim\n"),
+            Some(b"vim\0/tmp/eurotrucks2.exe\0"),
+            GameId::Ets2
+        ));
+        assert!(!linux_process_matches_game(
+            Some("python3\n"),
+            Some(b"python3\0inspect.py\0/tmp/eurotrucks2.exe\0"),
+            GameId::Ets2
+        ));
+        assert!(!linux_process_matches_game(
+            Some("python3\n"),
+            Some(b"python3\0inspect.py\0/tmp/proton\0/tmp/eurotrucks2.exe\0"),
+            GameId::Ets2
+        ));
+        assert!(!linux_process_matches_game(
+            Some("python3\n"),
+            Some(b"python3\0-W\0proton\0inspect.py\0/tmp/eurotrucks2.exe\0"),
+            GameId::Ets2
+        ));
+        assert!(!linux_process_matches_game(
+            Some("python3\n"),
+            Some(b"python3\0-c\0print('proton')\0/tmp/proton\0/tmp/eurotrucks2.exe\0"),
+            GameId::Ets2
+        ));
+        assert!(!linux_process_matches_game(
+            Some("eurotrucks2_ser\n"),
+            Some(b"/opt/ets2/eurotrucks2_server\0--client\0eurotrucks2.exe\0"),
+            GameId::Ets2
+        ));
+        // Positive Steam Deck Proton python launcher cases (with and without interpreter flags)
+        assert!(linux_process_matches_game(
+            Some("python3\n"),
+            Some(b"python3\0/home/deck/.local/share/Steam/steamapps/common/Proton 9.0/proton\0waitforexitandrun\0/home/deck/.local/share/Steam/steamapps/common/Euro Truck Simulator 2/bin/win_x64/eurotrucks2.exe\0"),
+            GameId::Ets2
+        ));
+        assert!(linux_process_matches_game(
+            Some("python3\n"),
+            Some(b"python3\0-u\0-X\0utf8\0/home/deck/.local/share/Steam/steamapps/common/Proton 9.0/proton\0waitforexitandrun\0/home/deck/.local/share/Steam/steamapps/common/Euro Truck Simulator 2/bin/win_x64/eurotrucks2.exe\0"),
+            GameId::Ets2
+        ));
+    }
+
+    #[test]
+    fn ranks_populated_steam_root_above_abandoned_native_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stale_native = tmp.path().join("native_steam");
+        let active_flatpak = tmp.path().join("flatpak_steam");
+        fs::create_dir_all(stale_native.join("userdata")).unwrap();
+        fs::create_dir_all(
+            active_flatpak
+                .join("userdata")
+                .join("12345")
+                .join("227300")
+                .join("remote")
+                .join("profiles")
+                .join("4d61696e"),
+        )
+        .unwrap();
+        let ranked = rank_steam_installs(
+            collect_steam_installs(vec![stale_native.clone(), active_flatpak.clone()]),
+            "227300",
+            "Euro Truck Simulator 2",
+        );
+        assert_eq!(ranked[0].root, active_flatpak);
+    }
+
+    #[test]
+    fn proton_origin_keeps_secondary_library_workshop_and_userdata_aligned_and_preserves_overrides()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_native_docs = tmp.path().join("empty_native_docs");
+        fs::create_dir_all(&empty_native_docs).unwrap();
+
+        // Installation 1 (native Steam): old cloud profiles + direct stale Workshop content (score = 1 + 4 + 2 = 7)
+        let native_steam = tmp.path().join("native_steam");
+        let native_ud = native_steam.join("userdata");
+        fs::create_dir_all(
+            native_ud
+                .join("11111")
+                .join("227300")
+                .join("remote")
+                .join("profiles")
+                .join("4f6c64"),
+        )
+        .unwrap();
+        let native_ws = native_steam
+            .join("steamapps")
+            .join("workshop")
+            .join("content")
+            .join("227300");
+        fs::create_dir_all(native_ws.join("100001")).unwrap();
+
+        // Installation 2 (Flatpak Steam): userdata + secondary SD-card VDF library holding BOTH
+        // the populated Proton prefix and current Workshop content (score = 1 + 2 + 2 = 5 < 7)
+        let flatpak_steam = tmp.path().join("flatpak_steam");
+        let flatpak_ud = flatpak_steam.join("userdata");
+        fs::create_dir_all(&flatpak_ud).unwrap();
+        fs::create_dir_all(flatpak_steam.join("steamapps")).unwrap();
+
+        let sd_library = tmp.path().join("sd_card_library");
+        let sd_proton_docs = sd_library
+            .join("steamapps")
+            .join("compatdata")
+            .join("227300")
+            .join("pfx")
+            .join("drive_c")
+            .join("users")
+            .join("steamuser")
+            .join("Documents")
+            .join("Euro Truck Simulator 2");
+        fs::create_dir_all(sd_proton_docs.join("profiles").join("4465636b")).unwrap();
+        let sd_ws = sd_library
+            .join("steamapps")
+            .join("workshop")
+            .join("content")
+            .join("227300");
+        fs::create_dir_all(sd_ws.join("2950904973")).unwrap();
+
+        let vdf_path = flatpak_steam.join("steamapps").join("libraryfolders.vdf");
+        let escaped_sd = sd_library.to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            &vdf_path,
+            format!("\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{escaped_sd}\"\n\t}}\n}}\n"),
+        )
+        .unwrap();
+
+        // Auto-discovery picks Flatpak's populated Proton docs and MUST align BOTH userdata AND
+        // Workshop to Flatpak's installation (secondary SD library) rather than native_steam's stale WS.
+        let discovered = discover_ets2_paths_with_roots(
+            &AppSettings::default(),
+            vec![empty_native_docs.clone()],
+            vec![native_steam.clone(), flatpak_steam.clone()],
+            true,
+        );
+        assert_eq!(
+            discovered.ets2_docs_dir.as_deref(),
+            Some(sd_proton_docs.as_path())
+        );
+        assert_eq!(
+            discovered.steam_userdata_dir.as_deref(),
+            Some(flatpak_ud.as_path())
+        );
+        assert_eq!(
+            discovered.steam_workshop_dir.as_deref(),
+            Some(sd_ws.as_path())
+        );
+
+        // Secondary-library evidence also raises Flatpak's rank above native when Flatpak has cloud profiles too
+        fs::create_dir_all(
+            flatpak_ud
+                .join("22222")
+                .join("227300")
+                .join("remote")
+                .join("profiles")
+                .join("436c6f7564"),
+        )
+        .unwrap();
+        let ranked = rank_steam_installs(
+            collect_steam_installs(vec![native_steam.clone(), flatpak_steam.clone()]),
+            "227300",
+            "Euro Truck Simulator 2",
+        );
+        assert_eq!(ranked[0].root, flatpak_steam);
+
+        // Manual overrides must always win over auto-discovered Proton-origin paths
+        let manual_ws = tmp.path().join("manual_ws");
+        fs::create_dir_all(&manual_ws).unwrap();
+        let mut manual_settings = AppSettings::default();
+        manual_settings.ets2_paths.steam_workshop_dir =
+            Some(manual_ws.to_string_lossy().into_owned());
+        manual_settings.steam_userdata_dir = Some(native_ud.to_string_lossy().into_owned());
+        let overridden = discover_ets2_paths_with_roots(
+            &manual_settings,
+            vec![empty_native_docs],
+            vec![native_steam, flatpak_steam],
+            true,
+        );
+        assert_eq!(
+            overridden.steam_workshop_dir.as_deref(),
+            Some(manual_ws.as_path())
+        );
+        assert_eq!(
+            overridden.steam_userdata_dir.as_deref(),
+            Some(native_ud.as_path())
+        );
     }
 }

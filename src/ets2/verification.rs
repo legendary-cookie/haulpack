@@ -38,6 +38,10 @@ pub enum HashJobOutcome {
         file_path: String,
         identity: FileIdentity,
         hash: String,
+        /// Snapshotted immediately BEFORE hashing so a file hashed inside a Unix coarse-clock
+        /// race window can NEVER be promoted to persistent cache if `apply_computed_hashes` runs
+        /// after the 25 ms window expires.
+        cacheable_at_start: bool,
     },
     Missing {
         file_path: String,
@@ -90,7 +94,7 @@ pub fn hydrate_cached_fingerprints(
             }
         }
         if let Some(cached) = sha_cache.get(&m.file_path) {
-            if cached.identity.identity_certain && is_valid_sha256_fingerprint(&cached.hash) {
+            if cached.identity.is_cacheable_now() && is_valid_sha256_fingerprint(&cached.hash) {
                 let is_dir = m.archive_type == ArchiveType::Directory;
                 let live_id = if is_dir {
                     match check_mod_availability_on_disk(m) {
@@ -101,7 +105,7 @@ pub fn hydrate_cached_fingerprints(
                     scan_cache.get(&m.file_path).map(|c| c.identity.clone())
                 };
                 if let Some(id) = live_id {
-                    if id.identity_certain && cached.identity == id {
+                    if id.is_cacheable_now() && cached.identity == id {
                         m.content_fingerprint = Some(cached.hash.clone());
                         verified_identities.insert(m.file_path.clone(), id);
                     }
@@ -141,8 +145,9 @@ pub fn run_hash_jobs(
                 reason,
             },
             DiskProbe::Present(before_id) => {
+                let cacheable_at_start = before_id.is_cacheable_now();
                 if !job.force
-                    && before_id.identity_certain
+                    && cacheable_at_start
                     && job.expected_identity.as_ref() == Some(&before_id)
                 {
                     HashJobOutcome::Unchanged {
@@ -172,6 +177,7 @@ pub fn run_hash_jobs(
                                     file_path: job.file_path.clone(),
                                     identity: after_id,
                                     hash,
+                                    cacheable_at_start,
                                 }
                             }
                             DiskProbe::Present(_) => HashJobOutcome::Unreadable {
@@ -198,12 +204,33 @@ pub fn run_hash_jobs(
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_REVALIDATE_DISK_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn revalidate_share_preview_against_disk(
     engine: &Engine,
     preview: &mut ShareImportPreview,
     ephemeral_fresh: Option<&HashMap<String, EphemeralHash>>,
     trust_worker_dir_state: bool,
 ) {
+    #[cfg(test)]
+    LAST_REVALIDATE_DISK_PROBES.with(|c| c.set(0));
+
+    // Previews already blocked by duplicate or identity conflicts skip expensive disk probing
+    // so large duplicate shares display their conflict warning immediately without I/O storms.
+    if !preview.duplicate_conflicts.is_empty() || !preview.identity_conflicts.is_empty() {
+        recompute_preview_readiness(
+            preview,
+            engine.paths.active_game,
+            engine.paths.ets2_version.as_deref(),
+        );
+        return;
+    }
+
+    let mut probe_cache: HashMap<(String, bool), DiskProbe> = HashMap::new();
+
     for item in &mut preview.items {
         if item.status != "matched" {
             continue;
@@ -212,7 +239,8 @@ pub fn revalidate_share_preview_against_disk(
             continue;
         };
         let is_dir = matched.archive_type == ArchiveType::Directory;
-        let probe = if trust_worker_dir_state && is_dir {
+        let use_worker_trust = trust_worker_dir_state && is_dir;
+        let probe = if use_worker_trust {
             // Avoid redundant recursive directory walks on the UI thread immediately after the
             // background worker already probed enabled required directory mods. Disabled or
             // mp_optional directory mods are never walked on the UI thread either; any stale
@@ -235,7 +263,16 @@ pub fn revalidate_share_preview_against_disk(
                 DiskProbe::Unreadable("Directory mod not verified by worker".into())
             }
         } else {
-            check_mod_availability_on_disk(matched)
+            let cache_key = (matched.file_path.clone(), false);
+            if let Some(cached) = probe_cache.get(&cache_key) {
+                cached.clone()
+            } else {
+                #[cfg(test)]
+                LAST_REVALIDATE_DISK_PROBES.with(|c| c.set(c.get() + 1));
+                let live = check_mod_availability_on_disk(matched);
+                probe_cache.insert(cache_key, live.clone());
+                live
+            }
         };
         match probe {
             DiskProbe::Missing => {
@@ -259,7 +296,7 @@ pub fn revalidate_share_preview_against_disk(
                 item.unverified = unv;
             }
             DiskProbe::Present(live_id) => {
-                let persistent_verified = live_id.identity_certain
+                let persistent_verified = live_id.is_cacheable_now()
                     && engine.verified_identities.get(&matched.file_path) == Some(&live_id);
                 let ephemeral_match = ephemeral_fresh
                     .and_then(|map| map.get(&matched.package_id))
@@ -351,7 +388,7 @@ pub fn invalidate_unavailable_or_stale_fingerprints(engine: &mut Engine, package
         let should_invalidate = match check_mod_availability_on_disk(m) {
             DiskProbe::Missing | DiskProbe::Unreadable(_) => true,
             DiskProbe::Present(live_id) => {
-                !live_id.identity_certain
+                !live_id.is_cacheable_now()
                     || engine.verified_identities.get(&file_path) != Some(&live_id)
             }
         };
@@ -456,7 +493,7 @@ pub fn collect_hash_jobs_for_ids_forced(
                 }
             }
             DiskProbe::Present(live_id) => {
-                let verified_matches = live_id.identity_certain
+                let verified_matches = live_id.is_cacheable_now()
                     && engine.verified_identities.get(&m.file_path) == Some(&live_id);
                 if !force && has_full && verified_matches {
                     continue;
@@ -514,6 +551,7 @@ pub fn apply_computed_hashes(
                 file_path,
                 identity,
                 hash,
+                cacheable_at_start,
             } => {
                 // Worker already probed `before_id` -> hashed -> probed `after_id == before_id`
                 // off the UI thread. Avoid redundant recursive directory walks on the UI thread:
@@ -528,7 +566,7 @@ pub fn apply_computed_hashes(
                         )
                 };
                 if valid_identity && is_valid_sha256_fingerprint(&hash) {
-                    if identity.identity_certain {
+                    if cacheable_at_start && identity.is_cacheable_now() {
                         sha_cache.insert(
                             file_path.clone(),
                             CachedSha256 {
@@ -619,7 +657,22 @@ pub fn compute_full_fingerprints_for_pack(engine: &mut Engine, pack: &Modpack) {
     invalidate_unavailable_or_stale_fingerprints(engine, &ids);
     let jobs = collect_hash_jobs_for_ids_forced(engine, &ids, false);
     let computed = run_hash_jobs(&jobs, None, None);
-    let _ = apply_computed_hashes(engine, computed);
+    let ephemeral = apply_computed_hashes(engine, computed);
+    // On Unix, files created/modified within the current coarse kernel clock tick (<25 ms)
+    // remain ephemeral until ctime ages past the racy window so cached hashes cannot miss a
+    // same-tick edit. Wait briefly and re-hash once so synchronous pack export callers receive
+    // full verified SHA-256 fingerprints on newly-written files.
+    #[cfg(unix)]
+    if ephemeral.values().any(|eh| eh.identity.identity_certain) {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let retry_jobs = collect_hash_jobs_for_ids_forced(engine, &ids, false);
+        if !retry_jobs.is_empty() {
+            let retry_computed = run_hash_jobs(&retry_jobs, None, None);
+            let _ = apply_computed_hashes(engine, retry_computed);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = ephemeral;
 }
 
 #[allow(dead_code)]
@@ -943,6 +996,161 @@ mod tests {
         assert_eq!(
             peer.parse_share_verified(&code).unwrap().convoy_readiness,
             ConvoyReadiness::NotReady
+        );
+    }
+
+    #[test]
+    fn large_duplicate_matched_directory_share_avoids_probe_and_description_amplification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        let mod_root = docs.join("mod").join("heavy_dir_mod");
+        fs::create_dir_all(&mod_root).unwrap();
+        let big_desc = "D".repeat(64 * 1024);
+        fs::write(mod_root.join("description.txt"), &big_desc).unwrap();
+        fs::write(
+            mod_root.join("manifest.sii"),
+            "SiiNunit\n{\nmod_package : .m {\n display_name: \"Heavy Dir\"\n package_version: \"1.0\"\n description_file: \"description.txt\"\n}\n}\n",
+        )
+        .unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let paths = crate::ets2::discovery::DiscoveredPaths {
+            active_game: GameId::Ets2,
+            ets2_docs_dir: Some(docs.clone()),
+            local_mod_dir: Some(docs.join("mod")),
+            steam_workshop_dir: None,
+            steam_userdata_dir: None,
+            ets2_version: Some("1.62.4.2".into()),
+        };
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id: HashMap<String, ModInfo> = mods
+            .iter()
+            .cloned()
+            .map(|m| (m.package_id.clone(), m))
+            .collect();
+        assert!(
+            mods_by_id["heavy_dir_mod"].description.len() >= 1024,
+            "Scanned directory mod should have populated description"
+        );
+        let engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        // 1. 5,000 enabled duplicate references -> 0 synchronous disk probes (blocked) + stripped descriptions
+        let dup_items: Vec<&str> = vec![r#"{"packageId":"heavy_dir_mod","enabled":true}"#; 5_000];
+        let dup_json = format!(
+            r#"{{"game":"ets2","gameVersion":"1.62.4.2","items":[{}]}}"#,
+            dup_items.join(",")
+        );
+        let prev_dup = engine.parse_share(&dup_json).unwrap();
+        assert_eq!(prev_dup.convoy_readiness, ConvoyReadiness::NotReady);
+        assert_eq!(prev_dup.duplicate_conflicts.len(), 1);
+        assert_eq!(prev_dup.duplicate_conflicts[0].rows.len(), 5_000);
+        assert_eq!(
+            LAST_REVALIDATE_DISK_PROBES.with(|c| c.get()),
+            0,
+            "Duplicate-blocked shares must skip synchronous disk probing"
+        );
+        assert!(
+            prev_dup
+                .items
+                .iter()
+                .all(|it| it.matched_mod.as_ref().unwrap().description.is_empty()),
+            "Preview matched_mod must strip heavy descriptions to prevent memory amplification"
+        );
+
+        // 2. 1 enabled + 4,999 disabled copies -> probe_cache ensures AT MOST 1 filesystem probe
+        let mut mixed_items = Vec::with_capacity(5_000);
+        mixed_items.push(r#"{"packageId":"heavy_dir_mod","enabled":true}"#);
+        mixed_items.resize(5_000, r#"{"packageId":"heavy_dir_mod","enabled":false}"#);
+        let mixed_json = format!(
+            r#"{{"game":"ets2","gameVersion":"1.62.4.2","items":[{}]}}"#,
+            mixed_items.join(",")
+        );
+        let prev_mixed = engine.parse_share(&mixed_json).unwrap();
+        assert!(prev_mixed.duplicate_conflicts.is_empty());
+        assert_eq!(
+            LAST_REVALIDATE_DISK_PROBES.with(|c| c.get()),
+            1,
+            "Probe cache must probe each distinct matched directory mod at most once per validation pass"
+        );
+    }
+
+    #[test]
+    fn non_cacheable_at_start_hash_never_persists_even_if_applied_after_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        let mod_dir = docs.join("mod");
+        fs::create_dir_all(&mod_dir).unwrap();
+        let scs_path = mod_dir.join("racy_mod.scs");
+        fs::write(&scs_path, build_synthetic_hashfs_v1(b"SiiNunit\n{\n}\n")).unwrap();
+        #[cfg(unix)]
+        std::thread::sleep(std::time::Duration::from_millis(35));
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let paths = crate::ets2::discovery::DiscoveredPaths {
+            active_game: GameId::Ets2,
+            ets2_docs_dir: Some(docs.clone()),
+            local_mod_dir: Some(mod_dir.clone()),
+            steam_workshop_dir: None,
+            steam_userdata_dir: None,
+            ets2_version: Some("1.62.4.2".into()),
+        };
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id: HashMap<String, ModInfo> = mods
+            .iter()
+            .cloned()
+            .map(|m| (m.package_id.clone(), m))
+            .collect();
+        let mut engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+
+        let DiskProbe::Present(live_id) = probe_mod_disk_state(&scs_path, false) else {
+            panic!("expected present file");
+        };
+        let fake_hash =
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+        let mut res = HashMap::new();
+        res.insert(
+            "racy_mod".into(),
+            HashJobOutcome::Computed {
+                file_path: scs_path.to_string_lossy().into_owned(),
+                identity: live_id,
+                hash: fake_hash.clone(),
+                cacheable_at_start: false,
+            },
+        );
+        let ephemeral = apply_computed_hashes(&mut engine, res);
+        assert!(
+            ephemeral.contains_key("racy_mod"),
+            "Non-cacheable-at-start hash must remain ephemeral"
+        );
+        assert!(
+            engine.verified_identities.is_empty(),
+            "Non-cacheable-at-start hash must not enter verified_identities"
+        );
+        assert!(
+            load_sha256_cache(&engine.store.data_dir).is_empty(),
+            "Non-cacheable-at-start hash must not persist to sha256_cache.json"
         );
     }
 }

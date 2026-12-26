@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -11,7 +12,7 @@ use zip::write::SimpleFileOptions;
 use crate::ets2::hashfs::is_symlink_or_reparse_meta;
 use crate::ets2::mod_scanner::workshop_id_to_package_id;
 use crate::ets2::share_codec::{sanitize_single_line, MAX_CONVOY_SERVER_MODS};
-use crate::ets2::sii_crypto::decrypt_sii_bytes;
+use crate::ets2::sii_crypto::decrypt_sii_bytes_with_limit;
 use crate::ets2::sii_parser::{brace_delta_outside_quotes, strip_line_comment, unquote};
 use crate::types::{GameId, ModInfo, Modpack};
 
@@ -19,6 +20,9 @@ const MAX_SERVER_SII_BYTES: u64 = 4 * 1024 * 1024;
 const MIN_SERVER_DAT_BYTES: u64 = 64;
 const MAX_SERVER_DAT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SERVER_DLC_COUNT: usize = 256;
+const MAX_SERVER_UNIT_ID_LEN: usize = 128;
+const MAX_SERVER_PACKAGE_NAME_LEN: usize = 512;
+const MAX_SERVER_TOTAL_MOD_BYTES: usize = 64 * 1024;
 const MAX_PAIR_TIMESTAMP_SKEW_SECS: u64 = 300;
 const DAT_VERIFICATION_SCOPE_NOTE: &str = "server_packages.dat checked for presence, readability, minimum size (>= 64 B), non-plaintext binary header, and export timestamp pairing. SCS proprietary binary road/map internals are packaged verbatim and verified by the dedicated server at startup.";
 
@@ -190,60 +194,227 @@ fn looks_like_hash_token(tok: &str) -> bool {
     matches!(t.len(), 16 | 32 | 40 | 64) && t.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn normalize_mod_package_token(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
-    let candidate = if let Some(ws_pkg) = parts
-        .iter()
-        .find(|p| p.to_ascii_lowercase().starts_with("mod_workshop_package."))
-    {
-        *ws_pkg
-    } else if parts.len() >= 2 && looks_like_hash_token(parts[0]) && !parts[1].is_empty() {
-        parts[1]
-    } else {
-        parts[0]
-    };
+fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+}
 
-    let lower = candidate.to_ascii_lowercase();
-    if let Some(ws_num) = lower
-        .strip_prefix("steam_workshop_id:")
-        .or_else(|| lower.strip_prefix("workshop_"))
-    {
-        if let Some(pkg) = workshop_id_to_package_id(ws_num.trim()) {
-            return pkg;
-        }
-    }
-    if lower.ends_with(".scs") || lower.ends_with(".zip") {
-        candidate[..candidate.len() - 4].to_string()
+fn strip_prefix_ascii_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if starts_with_ascii_ignore_case(s, prefix) {
+        // `prefix` is ASCII and matched verbatim at byte offsets `0..prefix.len()`,
+        // so `prefix.len()` is guaranteed to fall on a valid UTF-8 character boundary.
+        Some(&s[prefix.len()..])
     } else {
-        candidate.to_string()
+        None
     }
 }
 
-fn normalize_dlc_token(raw: &str) -> String {
+fn ends_with_ascii_ignore_case(s: &str, suffix: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes
+        .len()
+        .checked_sub(suffix.len())
+        .is_some_and(|start| bytes[start..].eq_ignore_ascii_case(suffix.as_bytes()))
+}
+
+fn normalize_mod_package_token(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
-    let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
-    if let Some(dlc) = parts
-        .iter()
-        .find(|p| p.to_ascii_lowercase().starts_with("dlc_"))
+    let mut first: Option<&str> = None;
+    let mut second: Option<&str> = None;
+    let mut ws_pkg: Option<&str> = None;
+    for part in trimmed.split('|').map(str::trim) {
+        if first.is_none() {
+            first = Some(part);
+        } else if second.is_none() {
+            second = Some(part);
+        }
+        if ws_pkg.is_none() && starts_with_ascii_ignore_case(part, "mod_workshop_package.") {
+            ws_pkg = Some(part);
+        }
+    }
+    let first = first.unwrap_or("");
+    let candidate = if let Some(wp) = ws_pkg {
+        wp
+    } else if let Some(sec) = second.filter(|s| !s.is_empty() && looks_like_hash_token(first)) {
+        sec
+    } else {
+        first
+    };
+
+    if let Some(ws_num) = strip_prefix_ascii_ignore_case(candidate, "steam_workshop_id:")
+        .or_else(|| strip_prefix_ascii_ignore_case(candidate, "workshop_"))
     {
-        return (*dlc).to_string();
+        if let Some(pkg) = workshop_id_to_package_id(ws_num.trim()) {
+            return Cow::Owned(pkg);
+        }
     }
-    if parts.len() >= 2 && looks_like_hash_token(parts[0]) && !parts[1].is_empty() {
-        return parts[1].to_string();
+    if ends_with_ascii_ignore_case(candidate, ".scs")
+        || ends_with_ascii_ignore_case(candidate, ".zip")
+    {
+        Cow::Borrowed(&candidate[..candidate.len() - 4])
+    } else {
+        Cow::Borrowed(candidate)
     }
-    parts[0].to_string()
+}
+
+fn normalize_dlc_token(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let mut first: Option<&str> = None;
+    let mut second: Option<&str> = None;
+    let mut dlc_tok: Option<&str> = None;
+    for part in trimmed.split('|').map(str::trim) {
+        if first.is_none() {
+            first = Some(part);
+        } else if second.is_none() {
+            second = Some(part);
+        }
+        if dlc_tok.is_none() && starts_with_ascii_ignore_case(part, "dlc_") {
+            dlc_tok = Some(part);
+        }
+    }
+    if let Some(dlc) = dlc_tok {
+        return Cow::Borrowed(dlc);
+    }
+    let first = first.unwrap_or("");
+    if let Some(sec) = second.filter(|s| !s.is_empty() && looks_like_hash_token(first)) {
+        return Cow::Borrowed(sec);
+    }
+    Cow::Borrowed(first)
+}
+
+/// Returns true only when `raw` (or its normalized form) carries an explicit Steam Workshop
+/// package identity (`mod_workshop_package.*`, `steam_workshop_id:*`, or `workshop_<digits>`),
+/// preserving ordinary non-numeric display/package names such as `"workshop_display"`.
+fn is_explicit_workshop_identity_token(raw: &str, normalized: &str) -> bool {
+    if starts_with_ascii_ignore_case(normalized, "mod_workshop_package.") {
+        return true;
+    }
+    for part in raw.trim().split('|').map(str::trim) {
+        if starts_with_ascii_ignore_case(part, "mod_workshop_package.")
+            || starts_with_ascii_ignore_case(part, "steam_workshop_id:")
+        {
+            return true;
+        }
+        if let Some(suffix) = strip_prefix_ascii_ignore_case(part, "workshop_") {
+            let trimmed_suffix = suffix.trim();
+            if !trimmed_suffix.is_empty() && trimmed_suffix.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_server_mod_detail_package_id(
+    unit_id: &str,
+    package_name: Option<&str>,
+    mod_id: Option<&str>,
+    workshop_mod: Option<bool>,
+) -> Result<String, String> {
+    if workshop_mod == Some(true) {
+        let raw_id = mod_id.ok_or_else(|| {
+            format!(
+                "Workshop server_mod_detail '{unit_id}' is missing mod_id in server_packages.sii."
+            )
+        })?;
+        let canonical_ws = parse_nonzero_workshop_package_id(raw_id)?;
+        if let Some(raw_pkg) = package_name {
+            let norm = normalize_mod_package_token(raw_pkg);
+            if is_explicit_workshop_identity_token(raw_pkg, &norm)
+                && !norm.eq_ignore_ascii_case(&canonical_ws)
+            {
+                return Err(format!(
+                    "Contradictory Workshop identity in server_mod_detail '{unit_id}': package_name '{raw_pkg}' conflicts with mod_id '{raw_id}'."
+                ));
+            }
+        }
+        Ok(canonical_ws)
+    } else {
+        let raw_pkg = package_name.ok_or_else(|| {
+            format!("server_mod_detail '{unit_id}' is missing package_name in server_packages.sii.")
+        })?;
+        let norm = normalize_mod_package_token(raw_pkg);
+        if norm.is_empty() || norm.len() > MAX_SERVER_PACKAGE_NAME_LEN {
+            return Err(format!(
+                "Invalid package_name in server_mod_detail '{unit_id}' in server_packages.sii."
+            ));
+        }
+        Ok(norm.into_owned())
+    }
+}
+
+fn is_valid_sii_unit_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SERVER_UNIT_ID_LEN
+        && id
+            .chars()
+            .all(|c| !c.is_whitespace() && !matches!(c, '"' | '{' | '}' | ':' | ';'))
+}
+
+fn parse_recognized_unit_header(line: &str) -> Result<Option<(&str, String)>, String> {
+    let Some((unit_type, rhs)) = line.split_once(':') else {
+        return Ok(None);
+    };
+    let ut = unit_type.trim();
+    if !matches!(
+        ut,
+        "server_packages_info" | "server_packages" | "server_mod_detail"
+    ) {
+        return Ok(None);
+    }
+    if has_brace_outside_quotes(line, b'}') {
+        return Err(format!(
+            "Malformed {ut} unit header (unexpected closing brace) in server_packages.sii."
+        ));
+    }
+    let Some((raw_id, after_open)) = rhs.split_once('{') else {
+        return Err(format!(
+            "Malformed {ut} unit header (missing '{{') in server_packages.sii."
+        ));
+    };
+    if !after_open.trim().is_empty() || after_open.contains('{') {
+        return Err(format!(
+            "Unexpected trailing tokens after '{{' on {ut} unit header in server_packages.sii."
+        ));
+    }
+    let unit_id = raw_id.trim();
+    if !is_valid_sii_unit_id(unit_id) {
+        return Err(format!(
+            "Invalid or missing unit identifier '{unit_id}' on {ut} block in server_packages.sii."
+        ));
+    }
+    Ok(Some((ut, unit_id.to_string())))
+}
+
+fn parse_nonzero_workshop_package_id(raw_id: &str) -> Result<String, String> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Invalid non-decimal Workshop mod_id '{trimmed}' in server_packages.sii."
+        ));
+    }
+    let id: u64 = trimmed
+        .parse()
+        .map_err(|_| format!("Out-of-range Workshop mod_id '{trimmed}' in server_packages.sii."))?;
+    if id == 0 {
+        return Err(
+            "Workshop server_mod_detail has invalid zero mod_id in server_packages.sii.".into(),
+        );
+    }
+    workshop_id_to_package_id(trimmed)
+        .ok_or_else(|| format!("Invalid Workshop mod_id '{trimmed}' in server_packages.sii."))
 }
 
 enum ArrayEntryParse {
     NotMatched,
-    Parsed(Option<usize>, String),
+    Parsed(Option<usize>, String, bool),
     Invalid(String),
 }
 
@@ -273,23 +444,25 @@ fn parse_strict_array_entry(line: &str, prefixes: &[&str]) -> ArrayEntryParse {
                 }
             }
         };
+        let rhs_trim = rhs.trim();
+        let is_quoted = rhs_trim.len() >= 2 && rhs_trim.starts_with('"') && rhs_trim.ends_with('"');
         let val = unquote(rhs);
         if val.trim().is_empty() {
             return ArrayEntryParse::Invalid(format!(
                 "Empty entry value for {prefix} in server_packages.sii."
             ));
         }
-        return ArrayEntryParse::Parsed(idx, val);
+        return ArrayEntryParse::Parsed(idx, val, is_quoted);
     }
     ArrayEntryParse::NotMatched
 }
 
-fn finalize_strict_array(
+fn finalize_strict_array<T>(
     label: &str,
-    entries: Vec<(Option<usize>, String)>,
+    entries: Vec<(Option<usize>, T)>,
     declared_count: Option<usize>,
     max_allowed: usize,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<T>, String> {
     if entries.len() > max_allowed {
         return Err(format!(
             "server_packages.sii {label} count ({}) exceeds limit ({max_allowed}).",
@@ -323,7 +496,7 @@ fn finalize_strict_array(
     }
     if has_indexed {
         let mut seen = HashSet::with_capacity(entries.len());
-        let mut indexed: Vec<(usize, String)> = Vec::with_capacity(entries.len());
+        let mut indexed: Vec<(usize, T)> = Vec::with_capacity(entries.len());
         for (idx_opt, val) in entries {
             let idx = idx_opt.unwrap();
             if !seen.insert(idx) {
@@ -374,7 +547,7 @@ pub fn parse_server_packages_sii(raw_bytes: &[u8]) -> Result<ParsedServerPackage
     if raw_bytes.len() as u64 > MAX_SERVER_SII_BYTES {
         return Err("server_packages.sii exceeds the 4 MiB safety limit.".into());
     }
-    let dec = decrypt_sii_bytes(raw_bytes)
+    let dec = decrypt_sii_bytes_with_limit(raw_bytes, MAX_SERVER_SII_BYTES)
         .map_err(|e| format!("Failed to read server_packages.sii: {e}"))?;
     let text = dec.text;
     if !text.contains("SiiNunit") {
@@ -388,7 +561,21 @@ pub fn parse_server_packages_sii(raw_bytes: &[u8]) -> Result<ParsedServerPackage
 
     let mut saw_sii_header = false;
     let mut server_unit_count = 0usize;
-    let mut in_server_unit = false;
+    #[derive(Default)]
+    struct ServerModDetail {
+        package_name: Option<String>,
+        mod_id: Option<String>,
+        workshop_mod: Option<bool>,
+    }
+    enum ActiveUnit {
+        None,
+        ServerInfo,
+        ModDetail {
+            unit_id: String,
+            detail: ServerModDetail,
+        },
+    }
+    let mut active_unit = ActiveUnit::None;
     let mut unit_depth = 0i32;
     let mut total_depth = 0i32;
 
@@ -403,7 +590,9 @@ pub fn parse_server_packages_sii(raw_bytes: &[u8]) -> Result<ParsedServerPackage
     let mut essential_dlc_entries: Vec<(Option<usize>, String)> = Vec::new();
     let mut non_essential_dlc_entries: Vec<(Option<usize>, String)> = Vec::new();
     let mut dlc_entries: Vec<(Option<usize>, String)> = Vec::new();
-    let mut mod_entries: Vec<(Option<usize>, String)> = Vec::new();
+    let mut mod_entries: Vec<(Option<usize>, (String, bool))> = Vec::new();
+    let mut declared_unit_ids: HashSet<String> = HashSet::new();
+    let mut mod_details: HashMap<String, String> = HashMap::new();
 
     for raw_line in text.lines() {
         let line = strip_line_comment(raw_line).trim();
@@ -430,27 +619,37 @@ pub fn parse_server_packages_sii(raw_bytes: &[u8]) -> Result<ParsedServerPackage
             return Err("server_packages.sii must begin with exact SiiNunit header.".into());
         }
 
-        if !in_server_unit {
-            if let Some((unit_type, rhs)) = line.split_once(':') {
-                let ut = unit_type.trim();
+        if matches!(active_unit, ActiveUnit::None) {
+            if let Some((ut, unit_id)) = parse_recognized_unit_header(line)? {
+                if depth_before != 1 || delta != 1 {
+                    return Err(format!(
+                        "Improperly nested {ut} unit header in server_packages.sii."
+                    ));
+                }
+                if !declared_unit_ids.insert(unit_id.clone()) {
+                    return Err(format!(
+                        "Duplicate SiiNunit identifier '{unit_id}' in server_packages.sii."
+                    ));
+                }
                 if matches!(ut, "server_packages_info" | "server_packages") {
-                    if depth_before != 1
-                        || !rhs.contains('{')
-                        || delta != 1
-                        || has_brace_outside_quotes(line, b'}')
-                    {
-                        return Err(
-                            "Malformed or improperly nested server_packages unit header in server_packages.sii."
-                                .into(),
-                        );
-                    }
                     server_unit_count += 1;
                     if server_unit_count > 1 {
                         return Err(
                             "Multiple server_packages blocks found in server_packages.sii.".into(),
                         );
                     }
-                    in_server_unit = true;
+                    active_unit = ActiveUnit::ServerInfo;
+                    unit_depth = 1;
+                } else {
+                    if mod_details.len() >= MAX_CONVOY_SERVER_MODS {
+                        return Err(format!(
+                            "server_packages.sii exceeds the {MAX_CONVOY_SERVER_MODS}-mod server_mod_detail limit."
+                        ));
+                    }
+                    active_unit = ActiveUnit::ModDetail {
+                        unit_id,
+                        detail: ServerModDetail::default(),
+                    };
                     unit_depth = 1;
                 }
             }
@@ -474,13 +673,85 @@ pub fn parse_server_packages_sii(raw_bytes: &[u8]) -> Result<ParsedServerPackage
                         .into(),
                 );
             }
-            in_server_unit = false;
+            let finished = std::mem::replace(&mut active_unit, ActiveUnit::None);
+            if let ActiveUnit::ModDetail { unit_id, detail } = finished {
+                let resolved_pkg = resolve_server_mod_detail_package_id(
+                    &unit_id,
+                    detail.package_name.as_deref(),
+                    detail.mod_id.as_deref(),
+                    detail.workshop_mod,
+                )?;
+                mod_details.insert(unit_id, resolved_pkg);
+            }
+            continue;
+        }
+
+        if let ActiveUnit::ModDetail {
+            ref unit_id,
+            ref mut detail,
+        } = active_unit
+        {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = unquote(v);
+                let val_trim = val.trim();
+                match key {
+                    "package_name" => {
+                        if detail.package_name.is_some() {
+                            return Err(format!(
+                                "Duplicate package_name in server_mod_detail '{unit_id}' in server_packages.sii."
+                            ));
+                        }
+                        if val_trim.is_empty() {
+                            return Err(format!(
+                                "Empty package_name in server_mod_detail '{unit_id}' in server_packages.sii."
+                            ));
+                        }
+                        if val_trim.len() > MAX_SERVER_PACKAGE_NAME_LEN {
+                            return Err(format!(
+                                "package_name in server_mod_detail '{unit_id}' exceeds {MAX_SERVER_PACKAGE_NAME_LEN} bytes."
+                            ));
+                        }
+                        detail.package_name = Some(val_trim.to_string());
+                    }
+                    "mod_id" => {
+                        if detail.mod_id.is_some() {
+                            return Err(format!(
+                                "Duplicate mod_id in server_mod_detail '{unit_id}' in server_packages.sii."
+                            ));
+                        }
+                        if val_trim.is_empty() || val_trim.len() > 64 {
+                            return Err(format!(
+                                "Invalid mod_id in server_mod_detail '{unit_id}' in server_packages.sii."
+                            ));
+                        }
+                        detail.mod_id = Some(val_trim.to_string());
+                    }
+                    "workshop_mod" => {
+                        if detail.workshop_mod.is_some() {
+                            return Err(format!(
+                                "Duplicate workshop_mod in server_mod_detail '{unit_id}' in server_packages.sii."
+                            ));
+                        }
+                        if val_trim.eq_ignore_ascii_case("true") {
+                            detail.workshop_mod = Some(true);
+                        } else if val_trim.eq_ignore_ascii_case("false") {
+                            detail.workshop_mod = Some(false);
+                        } else {
+                            return Err(format!(
+                                "Invalid workshop_mod value '{val_trim}' in server_mod_detail '{unit_id}' in server_packages.sii."
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             continue;
         }
 
         match parse_strict_array_entry(line, &["dlc_essential_list"]) {
-            ArrayEntryParse::Parsed(idx, val) => {
-                let norm = normalize_dlc_token(&val);
+            ArrayEntryParse::Parsed(idx, val, _) => {
+                let norm = normalize_dlc_token(&val).into_owned();
                 if norm.is_empty() {
                     return Err("Empty dlc_essential_list entry in server_packages.sii.".into());
                 }
@@ -497,8 +768,8 @@ pub fn parse_server_packages_sii(raw_bytes: &[u8]) -> Result<ParsedServerPackage
         }
 
         match parse_strict_array_entry(line, &["dlc_non_essential_list"]) {
-            ArrayEntryParse::Parsed(idx, val) => {
-                let norm = normalize_dlc_token(&val);
+            ArrayEntryParse::Parsed(idx, val, _) => {
+                let norm = normalize_dlc_token(&val).into_owned();
                 if norm.is_empty() {
                     return Err("Empty dlc_non_essential_list entry in server_packages.sii.".into());
                 }
@@ -515,8 +786,8 @@ pub fn parse_server_packages_sii(raw_bytes: &[u8]) -> Result<ParsedServerPackage
         }
 
         match parse_strict_array_entry(line, &["dlc_packages", "dlc_list"]) {
-            ArrayEntryParse::Parsed(idx, val) => {
-                let norm = normalize_dlc_token(&val);
+            ArrayEntryParse::Parsed(idx, val, _) => {
+                let norm = normalize_dlc_token(&val).into_owned();
                 if norm.is_empty() {
                     return Err("Empty DLC entry in server_packages.sii.".into());
                 }
@@ -533,17 +804,22 @@ pub fn parse_server_packages_sii(raw_bytes: &[u8]) -> Result<ParsedServerPackage
         }
 
         match parse_strict_array_entry(line, &["mod_packages", "mod_list"]) {
-            ArrayEntryParse::Parsed(idx, val) => {
-                let norm = normalize_mod_package_token(&val);
-                if norm.is_empty() {
+            ArrayEntryParse::Parsed(idx, val, is_quoted) => {
+                let raw_tok = val.trim();
+                if raw_tok.is_empty() {
                     return Err("Empty mod entry in server_packages.sii.".into());
+                }
+                if raw_tok.len() > MAX_SERVER_PACKAGE_NAME_LEN {
+                    return Err(format!(
+                        "Mod entry in server_packages.sii exceeds {MAX_SERVER_PACKAGE_NAME_LEN} bytes."
+                    ));
                 }
                 if mod_entries.len() >= MAX_CONVOY_SERVER_MODS {
                     return Err(format!(
                         "Exported server_packages.sii exceeds the {MAX_CONVOY_SERVER_MODS}-mod Convoy limit."
                     ));
                 }
-                mod_entries.push((idx, norm));
+                mod_entries.push((idx, (raw_tok.to_string(), is_quoted)));
                 continue;
             }
             ArrayEntryParse::Invalid(e) => return Err(e),
@@ -671,7 +947,7 @@ pub fn parse_server_packages_sii(raw_bytes: &[u8]) -> Result<ParsedServerPackage
                 .into(),
         );
     }
-    if in_server_unit || total_depth != 0 {
+    if !matches!(active_unit, ActiveUnit::None) || total_depth != 0 {
         return Err("Unclosed braces in server_packages.sii.".into());
     }
 
@@ -706,12 +982,47 @@ pub fn parse_server_packages_sii(raw_bytes: &[u8]) -> Result<ParsedServerPackage
         }
     }
 
-    let mod_mount_order = finalize_strict_array(
+    let raw_mod_mount_order = finalize_strict_array(
         "mod_packages",
         mod_entries,
         declared_mod_count,
         MAX_CONVOY_SERVER_MODS,
     )?;
+    let mut mod_mount_order = Vec::with_capacity(raw_mod_mount_order.len());
+    let mut used_detail_ids: HashSet<String> = HashSet::new();
+    let mut total_mod_bytes = 0usize;
+    for (raw, is_quoted) in raw_mod_mount_order {
+        let resolved = if is_quoted {
+            // Quoted flat-string entries (e.g. "hash|pkg" or legacy "_nameless.custom") are
+            // literal package specs and must never be reinterpreted as SiiNunit unit pointers.
+            normalize_mod_package_token(&raw).into_owned()
+        } else if let Some(detail_pkg) = mod_details.get(&raw) {
+            if !used_detail_ids.insert(raw.clone()) {
+                return Err(format!(
+                    "Duplicate server_mod_detail reference '{raw}' in server_packages.sii."
+                ));
+            }
+            detail_pkg.clone()
+        } else if !mod_details.is_empty() || raw.starts_with("_nameless.") || raw.starts_with('.') {
+            return Err(format!(
+                "Dangling server_mod_detail reference '{raw}' in server_packages.sii."
+            ));
+        } else {
+            normalize_mod_package_token(&raw).into_owned()
+        };
+        if resolved.is_empty() || resolved.len() > MAX_SERVER_PACKAGE_NAME_LEN {
+            return Err(format!(
+                "Empty or invalid mod entry '{raw}' in server_packages.sii."
+            ));
+        }
+        total_mod_bytes = total_mod_bytes.saturating_add(resolved.len());
+        if total_mod_bytes > MAX_SERVER_TOTAL_MOD_BYTES {
+            return Err(format!(
+                "Resolved mod entries in server_packages.sii exceed {MAX_SERVER_TOTAL_MOD_BYTES}-byte safety limit."
+            ));
+        }
+        mod_mount_order.push(resolved);
+    }
     // Reverse SCS mount order (0 = bottom/lowest priority) into UI order (0 = top/highest priority)
     let mod_package_ids: Vec<String> = mod_mount_order.into_iter().rev().collect();
 
@@ -966,9 +1277,11 @@ fn validate_and_optionally_load(
 
                     if let Some(ref roads_file) = parsed.roads_data_file_name {
                         let clean_roads = roads_file.trim();
-                        if !clean_roads.eq_ignore_ascii_case("server_packages.dat") {
+                        if !clean_roads.eq_ignore_ascii_case("server_packages.dat")
+                            && !clean_roads.eq_ignore_ascii_case("/home/server_packages.dat")
+                        {
                             errors.push(format!(
-                                "server_packages.sii references roads_data_file_name \"{clean_roads}\" instead of \"server_packages.dat\"."
+                                "server_packages.sii references roads_data_file_name \"{clean_roads}\" instead of \"server_packages.dat\" or \"/home/server_packages.dat\"."
                             ));
                         }
                     }
@@ -1619,5 +1932,136 @@ server_packages_info : _nameless.237.6540.3d10 {
         let refs_101: Vec<&str> = ids_101.iter().map(String::as_str).collect();
         let pack_101 = make_pack(&refs_101);
         assert!(!validate_server_packages_dir(&docs, &pack_101, &HashMap::new()).can_package());
+    }
+
+    #[test]
+    fn parses_real_ets2_server_mod_detail_units_and_home_roads_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        fs::create_dir_all(&docs).unwrap();
+
+        let ws_id = "2950904973";
+        let ws_pkg = workshop_id_to_package_id(ws_id).unwrap();
+        let real_export_sii = format!(
+            "SiiNunit\n{{\nserver_packages_info : _nameless.177.b0a1.27d8 {{\n version: 1\n dlc_essential_list: 0\n dlc_non_essential_list: 0\n mod_list: 3\n mod_list[0]: _nameless.177.b7e3.e058\n mod_list[1]: _nameless.177.b7e3.d158\n mod_list[2]: _nameless.177.b7e3.f220\n map_name: \"/map/europe.mbd\"\n map_dimensions: (-41984000, -16384000, 17408000, 32768000)\n roads_data_file_name: \"/home/server_packages.dat\"\n time_stamp: 1798202894\n time_compression: 15.560001\n}}\n\nserver_mod_detail : _nameless.177.b7e3.e058 {{\n package_name: wf_ets2_test\n mod_name: \"WorldForge: wf_ets2_test\"\n checksum: 14724326271861534598\n mod_id: 1540802886311102121\n workshop_mod: false\n optional_mod: false\n full_name: true\n}}\n\nserver_mod_detail : _nameless.177.b7e3.d158 {{\n package_name: zurich\n mod_name: \"WorldForge: zurich\"\n checksum: 5297983338499546955\n mod_id: 4885862578819382502\n workshop_mod: false\n optional_mod: false\n full_name: true\n}}\n\nserver_mod_detail : _nameless.177.b7e3.f220 {{\n package_name: \"workshop_display\"\n mod_name: \"Waze Navigation\"\n checksum: 9999\n mod_id: {ws_id}\n workshop_mod: true\n optional_mod: false\n full_name: true\n}}\n}}\n"
+        );
+        fs::write(docs.join("server_packages.sii"), &real_export_sii).unwrap();
+        fs::write(docs.join("server_packages.dat"), sample_binary_dat()).unwrap();
+
+        // UI priority order (index 0 = highest priority, reversed from mod_list[0..2])
+        let pack = make_pack(&[&ws_pkg, "zurich", "wf_ets2_test"]);
+        let val = validate_server_packages_dir(&docs, &pack, &HashMap::new());
+        assert!(
+            val.can_package(),
+            "Real ETS2 server_mod_detail + /home/server_packages.dat export must validate cleanly, got errors: {:?}",
+            val.errors
+        );
+        assert_eq!(
+            val.exported_mod_ids,
+            vec![
+                ws_pkg.clone(),
+                "zurich".to_string(),
+                "wf_ets2_test".to_string()
+            ]
+        );
+        assert!(!val.order_mismatch);
+
+        // Matching explicit workshop_<digits> package_name is also accepted cleanly
+        let matching_explicit_ws_sii =
+            real_export_sii.replace("\"workshop_display\"", &format!("\"workshop_{ws_id}\""));
+        let parsed_explicit = parse_server_packages_sii(matching_explicit_ws_sii.as_bytes())
+            .expect("matching explicit workshop_<digits> should parse cleanly");
+        assert_eq!(
+            parsed_explicit.mod_package_ids,
+            vec![ws_pkg, "zurich".to_string(), "wf_ets2_test".to_string()]
+        );
+    }
+
+    #[test]
+    fn rejects_dangling_duplicate_and_oversized_server_mod_details() {
+        let dangling_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 1\n mod_list[0]: _nameless.2\n}\nserver_mod_detail : _nameless.999 {\n package_name: zurich\n workshop_mod: false\n}\n}\n";
+        let err = parse_server_packages_sii(dangling_sii.as_bytes()).unwrap_err();
+        assert!(
+            err.contains("Dangling server_mod_detail"),
+            "Expected dangling reference error, got: {err}"
+        );
+
+        let dup_ref_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 2\n mod_list[0]: _nameless.2\n mod_list[1]: _nameless.2\n}\nserver_mod_detail : _nameless.2 {\n package_name: zurich\n workshop_mod: false\n}\n}\n";
+        assert!(parse_server_packages_sii(dup_ref_sii.as_bytes())
+            .unwrap_err()
+            .contains("Duplicate server_mod_detail reference"));
+
+        let huge_pkg = "a".repeat(MAX_SERVER_PACKAGE_NAME_LEN + 10);
+        let huge_sii = format!(
+            "SiiNunit\n{{\nserver_packages_info : _nameless.1 {{\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 1\n mod_list[0]: _nameless.2\n}}\nserver_mod_detail : _nameless.2 {{\n package_name: \"{huge_pkg}\"\n workshop_mod: false\n}}\n}}\n"
+        );
+        assert!(parse_server_packages_sii(huge_sii.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_and_contradictory_workshop_server_mod_details() {
+        let conflict_hex_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 1\n mod_list[0]: _nameless.2\n}\nserver_mod_detail : _nameless.2 {\n package_name: \"mod_workshop_package.0000000000000001\"\n mod_id: 2\n workshop_mod: true\n}\n}\n";
+        assert!(parse_server_packages_sii(conflict_hex_sii.as_bytes())
+            .unwrap_err()
+            .contains("Contradictory Workshop identity"));
+
+        let conflict_ws_num_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 1\n mod_list[0]: _nameless.2\n}\nserver_mod_detail : _nameless.2 {\n package_name: \"workshop_999\"\n mod_id: 2\n workshop_mod: true\n}\n}\n";
+        assert!(parse_server_packages_sii(conflict_ws_num_sii.as_bytes())
+            .unwrap_err()
+            .contains("Contradictory Workshop identity"));
+
+        let conflict_ws_zero_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 1\n mod_list[0]: _nameless.2\n}\nserver_mod_detail : _nameless.2 {\n package_name: \"workshop_0\"\n mod_id: 2\n workshop_mod: true\n}\n}\n";
+        assert!(parse_server_packages_sii(conflict_ws_zero_sii.as_bytes())
+            .unwrap_err()
+            .contains("Contradictory Workshop identity"));
+
+        let conflict_steam_ws_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 1\n mod_list[0]: _nameless.2\n}\nserver_mod_detail : _nameless.2 {\n package_name: \"steam_workshop_id:999\"\n mod_id: 2\n workshop_mod: true\n}\n}\n";
+        assert!(parse_server_packages_sii(conflict_steam_ws_sii.as_bytes())
+            .unwrap_err()
+            .contains("Contradictory Workshop identity"));
+
+        let bad_ws_id_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 1\n mod_list[0]: _nameless.2\n}\nserver_mod_detail : _nameless.2 {\n package_name: \"local_mod\"\n mod_id: garbage\n workshop_mod: true\n}\n}\n";
+        assert!(parse_server_packages_sii(bad_ws_id_sii.as_bytes()).is_err());
+
+        let bad_bool_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 1\n mod_list[0]: _nameless.2\n}\nserver_mod_detail : _nameless.2 {\n package_name: \"local_mod\"\n workshop_mod: maybe\n}\n}\n";
+        assert!(parse_server_packages_sii(bad_bool_sii.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_unit_ids_and_trailing_header_tokens() {
+        let shared_uid_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 1\n mod_list[0]: _nameless.1\n}\nserver_mod_detail : _nameless.1 {\n package_name: zurich\n workshop_mod: false\n}\n}\n";
+        assert!(parse_server_packages_sii(shared_uid_sii.as_bytes())
+            .unwrap_err()
+            .contains("Duplicate SiiNunit identifier"));
+
+        let trailing_tok_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_list: 1\n mod_list[0]: _nameless.2\n}\nserver_mod_detail : _nameless.2 { extra_garbage\n package_name: zurich\n}\n}\n";
+        assert!(parse_server_packages_sii(trailing_tok_sii.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn preserves_quoted_flat_mod_packages_as_literals() {
+        let quoted_flat_sii = "SiiNunit\n{\nserver_packages_info : _nameless.1 {\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n mod_packages: 2\n mod_packages[0]: \"_nameless.custom\"\n mod_packages[1]: \"foo\"\n}\nserver_mod_detail : foo {\n package_name: hijacked_mod\n workshop_mod: false\n}\n}\n";
+        let parsed_flat = parse_server_packages_sii(quoted_flat_sii.as_bytes()).unwrap();
+        assert_eq!(
+            parsed_flat.mod_package_ids,
+            vec!["foo".to_string(), "_nameless.custom".to_string()]
+        );
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_in_mod_and_dlc_token_normalizers() {
+        // 20 ASCII chars + 2-byte 'é' straddles byte offset 21 ("mod_workshop_package.".len())
+        let boundary_mod = "12345678901234567890\u{00E9}";
+        assert_eq!(normalize_mod_package_token(boundary_mod), boundary_mod);
+        // 3 ASCII chars + 2-byte 'é' straddles byte offset 4 ("dlc_".len())
+        let boundary_dlc = "abc\u{00E9}";
+        assert_eq!(normalize_dlc_token(boundary_dlc), boundary_dlc);
+        // End-to-end SII parse with both multibyte tokens must never panic
+        let utf8_sii = format!(
+            "SiiNunit\n{{\nserver_packages_info : _nameless.1 {{\n time_stamp: 1798202894\n map_name: \"/map/europe.mbd\"\n dlc_essential_list: 1\n dlc_essential_list[0]: \"{boundary_dlc}\"\n mod_packages: 1\n mod_packages[0]: \"{boundary_mod}.scs\"\n}}\n}}\n"
+        );
+        let parsed = parse_server_packages_sii(utf8_sii.as_bytes()).unwrap();
+        assert_eq!(parsed.essential_dlcs, vec![boundary_dlc.to_string()]);
+        assert_eq!(parsed.mod_package_ids, vec![boundary_mod.to_string()]);
     }
 }

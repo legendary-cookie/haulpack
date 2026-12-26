@@ -12,6 +12,7 @@ use eframe::egui;
 use crate::ets2::engine::Engine;
 use crate::ui::app::HaulPackApp;
 
+#[cfg(any(windows, test))]
 pub(crate) fn is_app_executable_name(file_name: &str) -> bool {
     let lower = file_name.trim().to_ascii_lowercase();
     let Some(stem) = lower.strip_suffix(".exe") else {

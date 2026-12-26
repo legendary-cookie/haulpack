@@ -4,6 +4,10 @@ use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 
 use crate::ets2::downloads::{DownloadCandidate, DownloadKind};
 use crate::ets2::engine::{open_external_url, Engine};
+use crate::ets2::share_codec::{
+    canonical_package_keys, check_identity_conflict, find_enabled_pack_item_conflicts_indexed,
+    format_conflict_rows_summary, normalize_package_identifier,
+};
 use crate::types::{ConflictReport, ModInfo, ModSource, Modpack, ModpackItem};
 use crate::ui::load_order::render_mod_thumb;
 use crate::ui::modals::{
@@ -477,6 +481,8 @@ pub fn render_compare_merge_modal(
     state: &mut CompareMergeModalState,
     active_pack: &Modpack,
     all_packs: &[Modpack],
+    mods_by_id: &HashMap<String, ModInfo>,
+    mods_by_norm_key: &HashMap<String, String>,
 ) -> Option<ModalAction> {
     if !state.open {
         return None;
@@ -551,39 +557,100 @@ pub fn render_compare_merge_modal(
                 return;
             };
 
-            let active_set: HashSet<&str> = active_pack
+            // Validate source pack identities BEFORE constructing comparison sets so
+            // contradictory rows in either pack can never be masked by intersecting keys.
+            let (_, active_src_id_conflicts) = find_enabled_pack_item_conflicts_indexed(
+                &active_pack.items,
+                mods_by_id,
+                mods_by_norm_key,
+            );
+            let (_, other_src_id_conflicts) = find_enabled_pack_item_conflicts_indexed(
+                &other.items,
+                mods_by_id,
+                mods_by_norm_key,
+            );
+
+            let item_keys = |i: &ModpackItem| -> Vec<String> {
+                let matched = mods_by_id.get(&i.package_id).or_else(|| {
+                    let norm = normalize_package_identifier(&i.package_id)?;
+                    let actual_id = mods_by_norm_key.get(&norm)?;
+                    mods_by_id.get(actual_id)
+                });
+                if check_identity_conflict(
+                    1,
+                    Some(i.package_id.as_str()),
+                    i.workshop_id.as_deref(),
+                    matched,
+                )
+                .is_some()
+                {
+                    // Contradictory rows compare only by explicit normalized package_id so a
+                    // bogus workshop_id cannot falsely classify them as already present.
+                    return normalize_package_identifier(&i.package_id)
+                        .into_iter()
+                        .collect();
+                }
+                canonical_package_keys(
+                    Some(i.package_id.as_str()),
+                    i.workshop_id.as_deref(),
+                    matched.map(|m| m.package_id.as_str()),
+                )
+            };
+            let active_key_set: HashSet<String> = active_pack
                 .items
                 .iter()
-                .map(|i| i.package_id.as_str())
+                .flat_map(item_keys)
                 .collect();
-            let other_set: HashSet<&str> =
-                other.items.iter().map(|i| i.package_id.as_str()).collect();
+            let other_key_set: HashSet<String> = other
+                .items
+                .iter()
+                .flat_map(item_keys)
+                .collect();
             let only_in_other: Vec<ModpackItem> = other
                 .items
                 .iter()
-                .filter(|i| !active_set.contains(i.package_id.as_str()))
+                .filter(|i| {
+                    let keys = item_keys(i);
+                    keys.is_empty() || !keys.iter().any(|k| active_key_set.contains(k))
+                })
                 .cloned()
                 .collect();
             let only_in_active: Vec<&ModpackItem> = active_pack
                 .items
                 .iter()
-                .filter(|i| !other_set.contains(i.package_id.as_str()))
+                .filter(|i| {
+                    let keys = item_keys(i);
+                    keys.is_empty() || !keys.iter().any(|k| other_key_set.contains(k))
+                })
                 .collect();
 
-            let shared_active: Vec<&str> = active_pack
+            let mut proposed_merged = active_pack.items.clone();
+            proposed_merged.extend(only_in_other.iter().cloned());
+            let (merge_dup_conflicts, merge_id_conflicts) =
+                find_enabled_pack_item_conflicts_indexed(
+                    &proposed_merged,
+                    mods_by_id,
+                    mods_by_norm_key,
+                );
+
+            let shared_active: Vec<String> = active_pack
                 .items
                 .iter()
-                .map(|i| i.package_id.as_str())
-                .filter(|id| other_set.contains(id))
+                .filter_map(|i| item_keys(i).into_iter().next())
+                .filter(|k| other_key_set.contains(k))
                 .collect();
-            let shared_other: Vec<&str> = other
+            let shared_other: Vec<String> = other
                 .items
                 .iter()
-                .map(|i| i.package_id.as_str())
-                .filter(|id| active_set.contains(id))
+                .filter_map(|i| item_keys(i).into_iter().next())
+                .filter(|k| active_key_set.contains(k))
                 .collect();
-            let order_diffs =
-                crate::ets2::engine::compute_lis_reordered_count(&shared_active, &shared_other);
+            let shared_active_refs: Vec<&str> = shared_active.iter().map(String::as_str).collect();
+            let shared_other_refs: Vec<&str> = shared_other.iter().map(String::as_str).collect();
+            let order_diffs = crate::ets2::engine::compute_lis_reordered_count(
+                &shared_active_refs,
+                &shared_other_refs,
+            );
 
             ui.add_space(4.0);
             ui.columns(3, |cols| {
@@ -629,9 +696,83 @@ pub fn render_compare_merge_modal(
                     });
             }
 
+            let has_source_id_conflicts =
+                !active_src_id_conflicts.is_empty() || !other_src_id_conflicts.is_empty();
+            if has_source_id_conflicts
+                || !merge_dup_conflicts.is_empty()
+                || !merge_id_conflicts.is_empty()
+            {
+                ui.add_space(4.0);
+                egui::Frame::NONE
+                    .fill(p.crimson_dim)
+                    .stroke(Stroke::new(1.0_f32, p.crimson_border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(9))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(p.semibold(
+                            "Merge blocked: duplicate enabled mods or contradictory metadata detected:",
+                            12.0,
+                            p.crimson,
+                        ));
+                        egui::ScrollArea::vertical()
+                            .id_salt("compare_merge_conflicts_scroll")
+                            .max_height(110.0)
+                            .show(ui, |ui| {
+                                for ic in &active_src_id_conflicts {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "• Active pack \"{}\" row #{}: {}",
+                                            active_pack.name, ic.row, ic.reason
+                                        ))
+                                        .size(11.5)
+                                        .color(p.text_primary),
+                                    );
+                                }
+                                for ic in &other_src_id_conflicts {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "• Selected pack \"{}\" row #{}: {}",
+                                            other.name, ic.row, ic.reason
+                                        ))
+                                        .size(11.5)
+                                        .color(p.text_primary),
+                                    );
+                                }
+                                for dup in &merge_dup_conflicts {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "• {} ({}) — rows {}",
+                                            dup.display_name,
+                                            dup.package_id,
+                                            format_conflict_rows_summary(&dup.rows, 10)
+                                        ))
+                                        .size(11.5)
+                                        .color(p.text_primary),
+                                    );
+                                }
+                                if !has_source_id_conflicts {
+                                    for ic in &merge_id_conflicts {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "• Row #{}: {}",
+                                                ic.row, ic.reason
+                                            ))
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                        );
+                                    }
+                                }
+                            });
+                    });
+            }
+
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_merge = !only_in_other.is_empty();
+                let can_merge = !only_in_other.is_empty()
+                    && !has_source_id_conflicts
+                    && merge_dup_conflicts.is_empty()
+                    && merge_id_conflicts.is_empty();
                 if ui
                     .add_enabled(
                         can_merge,

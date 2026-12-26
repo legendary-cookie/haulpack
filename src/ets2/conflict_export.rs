@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::ets2::engine::{shell_execute_open, write_bytes_atomic, Engine};
+#[cfg(windows)]
+use crate::ets2::engine::shell_execute_open;
+use crate::ets2::engine::{write_bytes_atomic, Engine};
 use crate::ets2::hashfs::{is_symlink_or_reparse_meta, HashFsArchive};
 use crate::ets2::mod_scanner::safe_resolve_under;
 
@@ -312,17 +314,23 @@ pub fn open_exported_diff_file(engine: &Engine, path: &Path) -> Result<(), Strin
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        let mut child = std::process::Command::new("open")
             .arg(&canon_target)
             .spawn()
             .map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open")
+        let mut child = std::process::Command::new("xdg-open")
             .arg(&canon_target)
             .spawn()
             .map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
     Ok(())
 }

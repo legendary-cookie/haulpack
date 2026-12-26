@@ -23,6 +23,7 @@ impl GameId {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn exe_name(&self) -> &'static str {
         match self {
             GameId::Ets2 => "eurotrucks2.exe",
@@ -77,6 +78,8 @@ pub struct ModInfo {
     pub workshop_url: Option<String>,
     pub file_path: String,
     pub has_icon: bool,
+    #[serde(skip)]
+    pub icon_rel_path: Option<String>,
     pub archive_type: ArchiveType,
     pub size_bytes: u64,
     pub modified_at: String,
@@ -220,6 +223,25 @@ pub enum ConvoyReadiness {
     NotReady,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateRowConflict {
+    pub package_id: String,
+    pub display_name: String,
+    /// 1-based row indices where this enabled package appears.
+    pub rows: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityConflict {
+    /// 1-based row index in the pack or share preview.
+    pub row: usize,
+    pub package_id: String,
+    pub workshop_id: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareParsedItem {
@@ -247,6 +269,12 @@ pub struct ShareParsedItem {
     pub unverified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mp_optional: Option<bool>,
+    /// Index into `ShareImportPreview::duplicate_conflicts` when this enabled row belongs to a conflict group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_conflict_group: Option<usize>,
+    /// Explicit parse-time identity conflict (e.g., multiple conflicting Workshop tokens on one text line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_conflict_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +296,14 @@ pub struct ShareImportPreview {
     pub game_version_mismatch: bool,
     #[serde(default)]
     pub game_mismatch: bool,
+    #[serde(default)]
+    pub duplicate_conflicts: Vec<DuplicateRowConflict>,
+    #[serde(default)]
+    pub identity_conflicts: Vec<IdentityConflict>,
+    #[serde(default)]
+    pub is_empty_pack: bool,
+    #[serde(default)]
+    pub has_no_enabled_mods: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,6 +385,12 @@ pub struct ApplyDiffResult {
     pub total_after: usize,
     #[serde(default)]
     pub missing_enabled: Vec<ProfileActiveMod>,
+    #[serde(default)]
+    pub duplicate_enabled: Vec<DuplicateRowConflict>,
+    #[serde(default)]
+    pub identity_conflicts: Vec<IdentityConflict>,
+    #[serde(default)]
+    pub profile_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

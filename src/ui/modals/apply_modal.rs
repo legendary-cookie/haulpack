@@ -1,5 +1,6 @@
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 
+use crate::ets2::share_codec::format_conflict_rows_summary;
 use crate::ui::modals::{ApplyModalState, ModalAction};
 use crate::ui::theme::{
     kpi_tile, modal_backdrop, palette, pill_badge, primary_button, secondary_button,
@@ -128,6 +129,76 @@ pub fn render_apply_modal(
                         });
                 }
 
+                if !diff.duplicate_enabled.is_empty() {
+                    egui::Frame::NONE
+                        .fill(p.crimson_dim)
+                        .stroke(Stroke::new(1.0_f32, p.crimson_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(p.semibold(
+                                format!(
+                                    "Blocked: {} duplicate enabled package(s) in this modpack. Disable or remove conflicting rows first:",
+                                    diff.duplicate_enabled.len()
+                                ),
+                                12.0,
+                                p.crimson,
+                            ));
+                            egui::ScrollArea::vertical()
+                                .id_salt("apply_dup_conflicts_scroll")
+                                .max_height(110.0)
+                                .show(ui, |ui| {
+                                    for dup in &diff.duplicate_enabled {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "• {} ({}) — rows {}",
+                                                dup.display_name,
+                                                dup.package_id,
+                                                format_conflict_rows_summary(&dup.rows, 10)
+                                            ))
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                        );
+                                    }
+                                });
+                        });
+                }
+
+                if !diff.identity_conflicts.is_empty() {
+                    egui::Frame::NONE
+                        .fill(p.crimson_dim)
+                        .stroke(Stroke::new(1.0_f32, p.crimson_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(p.semibold(
+                                format!(
+                                    "Blocked: {} enabled row(s) have contradictory packageId / workshopId metadata:",
+                                    diff.identity_conflicts.len()
+                                ),
+                                12.0,
+                                p.crimson,
+                            ));
+                            egui::ScrollArea::vertical()
+                                .id_salt("apply_id_conflicts_scroll")
+                                .max_height(90.0)
+                                .show(ui, |ui| {
+                                    for ic in &diff.identity_conflicts {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "• Row #{}: {}",
+                                                ic.row, ic.reason
+                                            ))
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                        );
+                                    }
+                                });
+                        });
+                }
+
                 ui.add_space(4.0);
                 ui.columns(3, |cols| {
                     kpi_tile(
@@ -195,17 +266,23 @@ pub fn render_apply_modal(
                 let can_apply = state
                     .diff
                     .as_ref()
-                    .map(|d| !d.ets2_running && d.missing_enabled.is_empty())
+                    .map(|d| {
+                        !d.ets2_running
+                            && d.missing_enabled.is_empty()
+                            && d.duplicate_enabled.is_empty()
+                            && d.identity_conflicts.is_empty()
+                    })
                     .unwrap_or(false);
                 if ui
                     .add_enabled(can_apply, primary_button(ctx, "Backup & Apply to Profile"))
                     .clicked()
                 {
+                    // Keep the modal open until confirmation succeeds so stale profile.sii diffs
+                    // refresh in place and require explicit re-confirmation before writing.
                     action = Some(ModalAction::ApplyConfirmed {
                         profile_id: state.profile_id.clone(),
                         pack_id: state.pack_id.clone(),
                     });
-                    close_now = true;
                 }
                 if ui.add(secondary_button(ctx, "Cancel")).clicked() {
                     close_now = true;

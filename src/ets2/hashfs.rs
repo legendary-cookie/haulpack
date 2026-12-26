@@ -9,7 +9,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub const SHA256_CACHE_VERSION: u32 = 2;
+pub const SHA256_CACHE_VERSION: u32 = 3;
+
+#[cfg(any(unix, test))]
+pub fn is_valid_unix_ctime(secs: i64, nanos: i64) -> bool {
+    secs > 0 && (0..1_000_000_000).contains(&nanos)
+}
 
 pub fn is_valid_sha256_fingerprint(s: &str) -> bool {
     let trimmed = s.trim();
@@ -23,18 +28,17 @@ pub fn is_valid_sha256_fingerprint(s: &str) -> bool {
 }
 
 pub fn is_symlink_or_reparse_meta(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -53,6 +57,40 @@ pub struct FileIdentity {
     pub change_time_lo: i64,
     pub raw_write_time: u64,
     pub identity_certain: bool,
+}
+
+impl FileIdentity {
+    /// Returns true if this file/directory identity is safe to persist into or trust from the
+    /// long-lived SHA-256 cache without re-hashing.
+    ///
+    /// On Unix (Linux ext4/btrfs/tmpfs), inode `ctime` is stamped from the coarse kernel timer
+    /// (`CLOCK_REALTIME_COARSE`, ~1-10 ms ticks). Two writes inside the same tick with identical
+    /// size and restored `mtime` can produce an identical `FileIdentity` ("racy-git" problem).
+    /// Keeping entries with `ctime` younger than 25 ms ephemeral prevents false cache hits while
+    /// preserving deterministic, time-independent `FileIdentity` equality.
+    pub fn is_cacheable_now(&self) -> bool {
+        if !self.identity_certain {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            if !is_valid_unix_ctime(self.change_time_hi, self.change_time_lo) {
+                return false;
+            }
+            let ctime_dur =
+                std::time::Duration::new(self.change_time_hi as u64, self.change_time_lo as u32);
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|now| now.checked_sub(ctime_dur))
+                .map(|age| age >= std::time::Duration::from_millis(25))
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -278,7 +316,10 @@ pub fn probe_file_identity(path: &Path) -> DiskProbe {
             change_time_hi: ctime_s,
             change_time_lo: ctime_ns,
             raw_write_time: 0,
-            identity_certain: mtime_ok && dev != 0 && ino != 0 && ctime_s > 0,
+            identity_certain: mtime_ok
+                && dev != 0
+                && ino != 0
+                && is_valid_unix_ctime(ctime_s, ctime_ns),
         })
     }
 
@@ -1503,5 +1544,16 @@ mod tests {
         assert!(mf_txt.contains("SiiNunit"));
         let icon = arc.read_entry("bc.jpg", 5 * 1024 * 1024).unwrap();
         assert!(icon.len() > 1000);
+    }
+
+    #[test]
+    fn validates_unix_ctime_seconds_and_nanoseconds_bounds() {
+        assert!(!is_valid_unix_ctime(0, 0));
+        assert!(!is_valid_unix_ctime(-1, 0));
+        assert!(!is_valid_unix_ctime(1, -1));
+        assert!(!is_valid_unix_ctime(1, 1_000_000_000));
+        assert!(!is_valid_unix_ctime(1_700_000_000, i64::MAX));
+        assert!(is_valid_unix_ctime(1, 0));
+        assert!(is_valid_unix_ctime(1_700_000_000, 999_999_999));
     }
 }
