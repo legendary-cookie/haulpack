@@ -3,7 +3,68 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::types::{CrashFileSummary, CrashLogEntry, CrashLogReport, ModInfo, SuspectMod};
+use crate::ets2::mod_sources::is_symlink_or_reparse_point;
+use crate::types::{
+    ClearCrashLogMode, ClearCrashLogResult, CrashFileSummary, CrashLogEntry, CrashLogReport,
+    ModInfo, SuspectMod,
+};
+
+/// Safely removes `game.crash.txt` (and `game.log.txt` when `AllLogs` is selected) inside
+/// `docs_dir`, refusing symlinks/junctions and non-regular files. Collects per-file errors
+/// instead of short-circuiting so callers can always refresh UI state after partial success.
+pub fn clear_crash_logs(
+    docs_dir: &Path,
+    mode: ClearCrashLogMode,
+) -> Result<ClearCrashLogResult, String> {
+    let docs_canon = fs::canonicalize(docs_dir)
+        .map_err(|e| format!("Cannot resolve game documents directory: {e}"))?;
+    if !docs_canon.is_dir() {
+        return Err("Game documents directory is not a valid folder.".into());
+    }
+
+    let remove_one = |file_name: &str| -> Result<bool, String> {
+        let target = docs_canon.join(file_name);
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("Cannot inspect {file_name}: {e}")),
+        };
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            return Err(format!(
+                "Refused to remove {file_name} because it is a symlink or non-regular file."
+            ));
+        }
+        fs::remove_file(&target).map_err(|e| {
+            format!("Failed removing {file_name} (make sure the game is closed): {e}")
+        })?;
+        Ok(true)
+    };
+
+    let mut errors = Vec::new();
+    let removed_crash = match remove_one("game.crash.txt") {
+        Ok(removed) => removed,
+        Err(e) => {
+            errors.push(e);
+            false
+        }
+    };
+    let removed_log = match mode {
+        ClearCrashLogMode::CrashFileOnly => false,
+        ClearCrashLogMode::AllLogs => match remove_one("game.log.txt") {
+            Ok(removed) => removed,
+            Err(e) => {
+                errors.push(e);
+                false
+            }
+        },
+    };
+
+    Ok(ClearCrashLogResult {
+        removed_log,
+        removed_crash,
+        errors,
+    })
+}
 
 pub fn analyze_crash_log(
     docs_dir: Option<&Path>,
@@ -616,5 +677,48 @@ Loaded mod_workshop_package.000000003F423FAF\n";
             summary.fault_module.as_deref(),
             Some("C:\\Games\\ETS2\\bin\\win_x64\\eurotrucks2.exe")
         );
+    }
+
+    #[test]
+    fn clear_crash_logs_supports_crash_only_and_all_logs_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        fs::create_dir_all(&docs).unwrap();
+        let crash_path = docs.join("game.crash.txt");
+        let log_path = docs.join("game.log.txt");
+        fs::write(&crash_path, "Crash log created on: Fri\n").unwrap();
+        fs::write(&log_path, "00:00:01.000 : <ERROR> bad mod\n").unwrap();
+
+        // 1. CrashFileOnly removes game.crash.txt while preserving game.log.txt
+        let res1 = clear_crash_logs(&docs, ClearCrashLogMode::CrashFileOnly).unwrap();
+        assert!(res1.removed_crash);
+        assert!(!res1.removed_log);
+        assert!(!crash_path.exists());
+        assert!(log_path.is_file());
+
+        // 2. Re-create crash file and test AllLogs clears both cleanly
+        fs::write(&crash_path, "Crash log created on: Sat\n").unwrap();
+        let res2 = clear_crash_logs(&docs, ClearCrashLogMode::AllLogs).unwrap();
+        assert!(res2.removed_crash);
+        assert!(res2.removed_log);
+        assert!(!crash_path.exists());
+        assert!(!log_path.exists());
+
+        // 3. Clearing when already empty succeeds cleanly as no-op
+        let res3 = clear_crash_logs(&docs, ClearCrashLogMode::AllLogs).unwrap();
+        assert!(!res3.removed_crash);
+        assert!(!res3.removed_log);
+        assert!(res3.errors.is_empty());
+
+        // 4. Partial failure (regular crash file + non-regular directory at game.log.txt)
+        // removes the valid file and reports the failed one instead of hiding partial progress.
+        fs::write(&crash_path, "Crash log created on: Sun\n").unwrap();
+        fs::create_dir_all(&log_path).unwrap();
+        let res4 = clear_crash_logs(&docs, ClearCrashLogMode::AllLogs).unwrap();
+        assert!(res4.removed_crash);
+        assert!(!res4.removed_log);
+        assert_eq!(res4.errors.len(), 1);
+        assert!(!crash_path.exists());
+        assert!(log_path.is_dir());
     }
 }

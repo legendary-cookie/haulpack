@@ -324,7 +324,7 @@ fn dir_has_workshop_item(ws_dir: &Path) -> bool {
     false
 }
 
-fn parse_numeric_version_key(ver: &str) -> Vec<u64> {
+pub(crate) fn parse_numeric_version_key(ver: &str) -> Vec<u64> {
     ver.split('.')
         .map(|seg| {
             let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -333,7 +333,16 @@ fn parse_numeric_version_key(ver: &str) -> Vec<u64> {
         .collect()
 }
 
-pub fn detect_ets2_version(ets2_docs_dir: Option<&Path>, game: GameId) -> Option<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedVersionSource {
+    GameLog,
+    ProfileBackup,
+}
+
+pub fn detect_ets2_version_with_source(
+    ets2_docs_dir: Option<&Path>,
+    game: GameId,
+) -> Option<(String, DetectedVersionSource)> {
     let docs = ets2_docs_dir?;
     if !docs.exists() {
         return None;
@@ -341,7 +350,7 @@ pub fn detect_ets2_version(ets2_docs_dir: Option<&Path>, game: GameId) -> Option
 
     let log_path = docs.join("game.log.txt");
     if log_path.exists() {
-        if let Some(head) = read_head_lossy_utf8(&log_path, 65_536) {
+        if let Some(head) = read_head_lossy_utf8(&log_path, 256 * 1024) {
             let prefix = game.log_init_prefix();
             if let Some(idx) = head.find(prefix) {
                 let after = &head[idx + prefix.len()..];
@@ -350,7 +359,7 @@ pub fn detect_ets2_version(ets2_docs_dir: Option<&Path>, game: GameId) -> Option
                     .take_while(|c| c.is_ascii_digit() || *c == '.')
                     .collect();
                 if !ver.is_empty() {
-                    return Some(ver);
+                    return Some((ver, DetectedVersionSource::GameLog));
                 }
             }
         }
@@ -368,11 +377,15 @@ pub fn detect_ets2_version(ets2_docs_dir: Option<&Path>, game: GameId) -> Option
         }
         versions.sort_by_key(|v| parse_numeric_version_key(v));
         if let Some(last) = versions.pop() {
-            return Some(last);
+            return Some((last, DetectedVersionSource::ProfileBackup));
         }
     }
 
     None
+}
+
+pub fn detect_ets2_version(ets2_docs_dir: Option<&Path>, game: GameId) -> Option<String> {
+    detect_ets2_version_with_source(ets2_docs_dir, game).map(|(v, _)| v)
 }
 
 pub fn discover_ets2_paths(settings: &AppSettings) -> DiscoveredPaths {

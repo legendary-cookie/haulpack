@@ -224,7 +224,9 @@ pub fn render_apply_modal(
                                     RichText::new(format!(
                                         "• {} (declares: {})",
                                         m.display_name,
-                                        m.compatible_versions.join(", ")
+                                        crate::types::format_compat_versions_summary(
+                                            &m.compatible_versions
+                                        )
                                     ))
                                     .size(11.0)
                                     .color(p.text_primary),

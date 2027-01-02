@@ -9,7 +9,9 @@ use uuid::Uuid;
 use crate::ets2::engine::shell_execute_open;
 use crate::ets2::engine::{write_bytes_atomic, Engine};
 use crate::ets2::hashfs::{is_symlink_or_reparse_meta, HashFsArchive};
-use crate::ets2::mod_scanner::safe_resolve_under;
+use crate::ets2::mod_scanner::{
+    parse_permissive_zip_central_dir, read_permissive_zip_entry, safe_resolve_under,
+};
 
 pub const MOD_TEXT_PREVIEW_LIMIT: usize = 512 * 1024;
 pub const MOD_EXTERNAL_DIFF_LIMIT: usize = 32 * 1024 * 1024;
@@ -65,27 +67,45 @@ pub fn read_mod_file_bytes_with_meta(
         }
         crate::types::ArchiveType::Zip => {
             let file = File::open(&mod_info.file_path).map_err(|e| e.to_string())?;
-            let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-            let mut found_idx = None;
-            for i in 0..archive.len() {
-                if let Ok(entry) = archive.by_index_raw(i) {
-                    if let Ok(n) = entry.name() {
-                        if n.replace('\\', "/").eq_ignore_ascii_case(cleaned) {
-                            found_idx = Some(i);
-                            break;
+            match zip::ZipArchive::new(file) {
+                Ok(mut archive) => {
+                    let mut found_idx = None;
+                    for i in 0..archive.len() {
+                        if let Ok(entry) = archive.by_index_raw(i) {
+                            if let Ok(n) = entry.name() {
+                                if n.replace('\\', "/").eq_ignore_ascii_case(cleaned) {
+                                    found_idx = Some(i);
+                                    break;
+                                }
+                            }
                         }
                     }
+                    let idx =
+                        found_idx.ok_or_else(|| format!("File not found in ZIP: {cleaned}"))?;
+                    let entry = archive.by_index(idx).map_err(|e| e.to_string())?;
+                    let total = Some(entry.size());
+                    let mut buf = Vec::new();
+                    entry
+                        .take(read_cap as u64)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| e.to_string())?;
+                    (buf, total)
+                }
+                Err(zip_err) => {
+                    let mut fallback =
+                        File::open(&mod_info.file_path).map_err(|e| e.to_string())?;
+                    let entries = parse_permissive_zip_central_dir(&mut fallback)
+                        .ok_or_else(|| zip_err.to_string())?;
+                    let entry = entries
+                        .iter()
+                        .find(|e| e.name.eq_ignore_ascii_case(cleaned))
+                        .ok_or_else(|| format!("File not found in ZIP: {cleaned}"))?;
+                    let total = (entry.uncomp_size > 0).then_some(entry.uncomp_size);
+                    let buf = read_permissive_zip_entry(&mut fallback, entry, read_cap)
+                        .ok_or_else(|| format!("Failed reading locked ZIP entry: {cleaned}"))?;
+                    (buf, total)
                 }
             }
-            let idx = found_idx.ok_or_else(|| format!("File not found in ZIP: {cleaned}"))?;
-            let entry = archive.by_index(idx).map_err(|e| e.to_string())?;
-            let total = Some(entry.size());
-            let mut buf = Vec::new();
-            entry
-                .take(read_cap as u64)
-                .read_to_end(&mut buf)
-                .map_err(|e| e.to_string())?;
-            (buf, total)
         }
         crate::types::ArchiveType::Hashfs => {
             let mut arc = HashFsArchive::open(Path::new(&mod_info.file_path))?;

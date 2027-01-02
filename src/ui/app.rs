@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 
 use crate::ets2::downloads::{scan_downloads_dir_cancellable, DownloadCandidate};
-use crate::ets2::engine::Engine;
+use crate::ets2::engine::{check_for_updates, Engine};
 use crate::ets2::game_config::{read_game_config, GameConfigValues};
 use crate::ets2::share_codec::build_normalized_mod_index;
 use crate::ets2::steam_api::fetch_workshop_metadata;
 use crate::types::{
-    BackupEntry, ConflictReport, CrashLogReport, GameId, Modpack, ModpackItem, ProfileInfo,
-    SystemStatus,
+    BackupEntry, CachedLibraryCompatCounts, ConflictReport, CrashLogReport, GameId, Modpack,
+    ModpackItem, ProfileInfo, SystemStatus,
 };
 use crate::ui::background_tasks::{AsyncCoordinator, DownloadsScanTask};
 use crate::ui::get_mods_view::GetModsState;
@@ -76,6 +76,11 @@ pub struct HaulPackApp {
     pub(crate) game_config: GameConfigValues,
     pub(crate) crash_log: CrashLogReport,
     pub(crate) incompatible_mod_ids: HashSet<String>,
+    pub(crate) library_compat_counts: CachedLibraryCompatCounts,
+    pub(crate) rescanning_library: bool,
+    pub(crate) startup_update_check_silent: bool,
+    pub(crate) dismissed_update_version: Option<String>,
+    pub(crate) has_recorded_panic: bool,
     pub(crate) mods_by_norm_key: HashMap<String, String>,
     pub(crate) confirm_delete_pack_id: Option<String>,
     pub(crate) last_title_game: Option<GameId>,
@@ -140,6 +145,8 @@ impl HaulPackApp {
         let crash_log = engine.analyze_crash_log();
         let game_config = read_game_config(engine.paths.ets2_docs_dir.as_deref());
         let incompatible_mod_ids = engine.incompatible_mod_ids();
+        let library_compat_counts =
+            CachedLibraryCompatCounts::compute(&engine.mods, status.ets2_version.as_deref());
         let mods_by_norm_key = build_normalized_mod_index(&engine.mods_by_id);
         let downloads_scan_task = if screenshot_out.is_none() {
             if let Some(dl_dir) = dirs::download_dir() {
@@ -190,6 +197,22 @@ impl HaulPackApp {
                     .load_texture("haulpack_logo", color_img, egui::TextureOptions::LINEAR)
             });
 
+        let mut tasks = AsyncCoordinator::new(downloads_scan_task, workshop_rx);
+        let initial_settings = engine.store.get_settings();
+        let dismissed_update_version = initial_settings.dismissed_update_version.clone();
+        let has_recorded_panic = crate::diagnostics::has_recorded_panic(&engine.store.data_dir);
+        let mut startup_update_check_silent = false;
+        if screenshot_out.is_none() && initial_settings.check_updates_on_startup {
+            let (tx, rx) = mpsc::channel();
+            let ctx_wake = cc.egui_ctx.clone();
+            tasks.update_check_rx = Some(rx);
+            startup_update_check_silent = true;
+            std::thread::spawn(move || {
+                let _ = tx.send(check_for_updates());
+                ctx_wake.request_repaint();
+            });
+        }
+
         let toast = engine
             .store
             .take_warning()
@@ -224,12 +247,17 @@ impl HaulPackApp {
             inspect_note_draft: String::new(),
             inspect_note_loaded_for: None,
             downloads: Vec::new(),
-            scanning_downloads: downloads_scan_task.is_some(),
+            scanning_downloads: tasks.downloads_scan_task.is_some(),
             show_downloads: false,
-            tasks: AsyncCoordinator::new(downloads_scan_task, workshop_rx),
+            tasks,
             game_config,
             crash_log,
             incompatible_mod_ids,
+            library_compat_counts,
+            rescanning_library: false,
+            startup_update_check_silent,
+            dismissed_update_version,
+            has_recorded_panic,
             mods_by_norm_key,
             confirm_delete_pack_id: None,
             last_title_game: None,
@@ -271,6 +299,11 @@ impl HaulPackApp {
         let game_config = read_game_config(engine.paths.ets2_docs_dir.as_deref());
         let crash_log = engine.analyze_crash_log();
         let incompatible_mod_ids = engine.incompatible_mod_ids();
+        let library_compat_counts =
+            CachedLibraryCompatCounts::compute(&engine.mods, status.ets2_version.as_deref());
+        let initial_settings = engine.store.get_settings();
+        let dismissed_update_version = initial_settings.dismissed_update_version;
+        let has_recorded_panic = crate::diagnostics::has_recorded_panic(&engine.store.data_dir);
         let mods_by_norm_key = build_normalized_mod_index(&engine.mods_by_id);
         Self {
             engine,
@@ -307,6 +340,11 @@ impl HaulPackApp {
             game_config,
             crash_log,
             incompatible_mod_ids,
+            library_compat_counts,
+            rescanning_library: false,
+            startup_update_check_silent: false,
+            dismissed_update_version,
+            has_recorded_panic,
             mods_by_norm_key,
             confirm_delete_pack_id: None,
             last_title_game: None,
@@ -364,6 +402,7 @@ impl HaulPackApp {
         self.downloads.clear();
         self.settings_draft.loaded = false;
         self.confirm_delete_pack_id = None;
+        self.crash_log_state.confirm_clear_logs = false;
         self.select_pack(None, false);
         self.sync_ui_from_engine(Some(ctx), true);
         self.spawn_workshop_fetch(ctx);
@@ -375,6 +414,7 @@ impl HaulPackApp {
 
     pub(crate) fn cancel_background_tasks_for_switch(&mut self) {
         self.tasks.cancel_all_for_game_switch();
+        self.rescanning_library = false;
         self.share_modal.packaging_server_bundle = false;
         self.profiles_state.cloning_name = None;
         self.scanning_downloads = false;
@@ -398,6 +438,10 @@ impl HaulPackApp {
         ctx: Option<&egui::Context>,
         refresh_crash_log: bool,
     ) {
+        // Any synchronous UI-thread engine update invalidates in-flight background rescans so an
+        // older worker snapshot can never overwrite newer deletes, installs, or log clears.
+        self.tasks.invalidate_library_rescan();
+        self.rescanning_library = false;
         let active_game = self.engine.paths.active_game;
         self.status = self.engine.status();
         self.profiles = self.engine.profiles();
@@ -420,6 +464,10 @@ impl HaulPackApp {
             self.crash_log = self.engine.analyze_crash_log();
         }
         self.incompatible_mod_ids = self.engine.incompatible_mod_ids();
+        self.library_compat_counts = CachedLibraryCompatCounts::compute(
+            &self.engine.mods,
+            self.status.ets2_version.as_deref(),
+        );
         self.mods_by_norm_key = build_normalized_mod_index(&self.engine.mods_by_id);
         if let Some(c) = ctx {
             self.spawn_downloads_scan(c);

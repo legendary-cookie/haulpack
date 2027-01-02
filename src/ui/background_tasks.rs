@@ -9,8 +9,8 @@ use eframe::egui;
 
 use crate::ets2::downloads::{scan_downloads_dir_cancellable, DownloadCandidate};
 use crate::ets2::engine::{
-    install_downloads_batch_into_dir, install_dropped_paths_into_dir, run_hash_jobs, HashJobResult,
-    RawBatchInstallReport, UpdateCheckResult,
+    install_downloads_batch_into_dir, install_dropped_paths_into_dir, run_hash_jobs,
+    BackgroundRescanOutput, Engine, HashJobResult, RawBatchInstallReport, UpdateCheckResult,
 };
 use crate::ets2::hashfs::{DiskProbe, FileIdentity};
 use crate::ets2::mod_scanner::probe_mod_disk_state;
@@ -64,6 +64,14 @@ pub(crate) struct DownloadsScanTask {
     pub gen: u64,
 }
 
+pub(crate) struct LibraryRescanTask {
+    pub rx: Receiver<BackgroundRescanOutput>,
+    pub game: GameId,
+    pub settings_gen: u64,
+    pub gen: u64,
+    pub notify_on_complete: bool,
+}
+
 pub(crate) struct DownloadUrlTask {
     pub rx: Receiver<Result<DirectDownloadOutcome, DirectDownloadError>>,
     pub downloaded_bytes: Arc<AtomicU64>,
@@ -105,6 +113,7 @@ pub(crate) struct PasteEphemeralEntry {
 /// modal focus tracking, and Paste verification lifecycle state.
 pub(crate) struct AsyncCoordinator {
     pub downloads_scan_task: Option<DownloadsScanTask>,
+    pub library_rescan_task: Option<LibraryRescanTask>,
     pub workshop_rx: Option<Receiver<HashMap<String, WorkshopMeta>>>,
     pub collection_rx: Option<Receiver<CollectionResult>>,
     pub update_check_rx: Option<Receiver<Result<UpdateCheckResult, String>>>,
@@ -115,6 +124,7 @@ pub(crate) struct AsyncCoordinator {
     pub download_url_task: Option<DownloadUrlTask>,
     pub local_install_task: Option<LocalInstallTask>,
     pub downloads_scan_gen: u64,
+    pub library_rescan_gen: u64,
     pub share_export_gen: u64,
     pub server_export_gen: u64,
     pub paste_verify_gen: u64,
@@ -149,6 +159,7 @@ impl AsyncCoordinator {
     ) -> Self {
         Self {
             downloads_scan_task,
+            library_rescan_task: None,
             workshop_rx,
             collection_rx: None,
             update_check_rx: None,
@@ -159,6 +170,7 @@ impl AsyncCoordinator {
             download_url_task: None,
             local_install_task: None,
             downloads_scan_gen: 0,
+            library_rescan_gen: 0,
             share_export_gen: 0,
             server_export_gen: 0,
             paste_verify_gen: 0,
@@ -255,8 +267,14 @@ impl AsyncCoordinator {
         self.local_install_gen
     }
 
+    pub(crate) fn invalidate_library_rescan(&mut self) {
+        self.library_rescan_gen = self.library_rescan_gen.wrapping_add(1);
+        self.library_rescan_task = None;
+    }
+
     pub(crate) fn bump_settings(&mut self) -> u64 {
         self.settings_gen = self.settings_gen.wrapping_add(1);
+        self.invalidate_library_rescan();
         self.settings_gen
     }
 
@@ -289,12 +307,36 @@ impl AsyncCoordinator {
             task.cancel.store(true, Ordering::SeqCst);
         }
         self.downloads_scan_gen = self.downloads_scan_gen.wrapping_add(1);
+        self.invalidate_library_rescan();
         self.workshop_rx = None;
         self.collection_rx = None;
     }
 }
 
 impl HaulPackApp {
+    pub(crate) fn spawn_library_rescan(&mut self, ctx: &egui::Context, notify_on_complete: bool) {
+        self.tasks.library_rescan_gen = self.tasks.library_rescan_gen.wrapping_add(1);
+        let gen = self.tasks.library_rescan_gen;
+        let game = self.engine.paths.active_game;
+        let settings_gen = self.tasks.settings_gen;
+        let (data_dir, settings, scan_cache) = self.engine.prepare_background_rescan();
+        let (tx, rx) = mpsc::channel();
+        let ctx_wake = ctx.clone();
+        self.rescanning_library = true;
+        std::thread::spawn(move || {
+            let out = Engine::run_background_rescan(data_dir, settings, scan_cache);
+            let _ = tx.send(out);
+            ctx_wake.request_repaint();
+        });
+        self.tasks.library_rescan_task = Some(LibraryRescanTask {
+            rx,
+            game,
+            settings_gen,
+            gen,
+            notify_on_complete,
+        });
+    }
+
     pub(crate) fn spawn_downloads_scan(&mut self, ctx: &egui::Context) {
         if let Some(dl_dir) = dirs::download_dir() {
             self.spawn_downloads_scan_in_dir(ctx, dl_dir);
@@ -1118,6 +1160,39 @@ impl HaulPackApp {
     }
 
     pub(crate) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        if let Some(ref task) = self.tasks.library_rescan_task {
+            match task.rx.try_recv() {
+                Ok(out) => {
+                    let finished = self.tasks.library_rescan_task.take();
+                    self.rescanning_library = false;
+                    if let Some(t) = finished {
+                        if t.gen == self.tasks.library_rescan_gen
+                            && t.game == self.engine.paths.active_game
+                            && t.settings_gen == self.tasks.settings_gen
+                        {
+                            self.engine.apply_background_rescan(out);
+                            self.textures.clear();
+                            self.sync_ui_from_engine(Some(ctx), true);
+                            self.spawn_workshop_fetch(ctx);
+                            if t.notify_on_complete {
+                                self.notify("Rescanned mods", false);
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.tasks.library_rescan_task = None;
+                    self.rescanning_library = false;
+                    self.notify("Library rescan worker exited unexpectedly.", true);
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+            }
+        }
+
         if let Some(ref scan) = self.tasks.downloads_scan_task {
             match scan.rx.try_recv() {
                 Ok(maybe_cands) => {
@@ -1450,14 +1525,22 @@ impl HaulPackApp {
                 Ok(res) => {
                     self.tasks.update_check_rx = None;
                     self.settings_draft.checking_updates = false;
-                    self.settings_draft.update_result = Some(res);
+                    let silent = self.startup_update_check_silent;
+                    self.startup_update_check_silent = false;
+                    if !silent || res.is_ok() {
+                        self.settings_draft.update_result = Some(res);
+                    }
                     ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.tasks.update_check_rx = None;
                     self.settings_draft.checking_updates = false;
-                    self.settings_draft.update_result =
-                        Some(Err("Update check worker exited unexpectedly.".into()));
+                    let silent = self.startup_update_check_silent;
+                    self.startup_update_check_silent = false;
+                    if !silent {
+                        self.settings_draft.update_result =
+                            Some(Err("Update check worker exited unexpectedly.".into()));
+                    }
                     ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -3611,6 +3694,8 @@ mod tests {
 
         // 2. Library view compatibility filter distinguishes Outdated, Universal, and Unknown (P3-02)
         app.library_state.compat_filter = crate::ui::views::CompatFilterTab::Outdated;
+        let counts_162 =
+            crate::types::CachedLibraryCompatCounts::compute(&app.engine.mods, Some("1.62.4.2"));
         let out_lib = ctx.run(raw.clone(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let _ = crate::ui::views::render_library_view(
@@ -3620,7 +3705,8 @@ mod tests {
                     &app.textures,
                     true,
                     &HashSet::new(),
-                    &app.incompatible_mod_ids,
+                    &counts_162,
+                    false,
                     0,
                     "ETS2",
                     Some("1.62.4.2"),
@@ -3635,6 +3721,7 @@ mod tests {
         assert!(!lib_texts.iter().any(|t| t.contains("Fresh Truck")));
 
         // P3-02: When game_version is None, a version-restricted mod MUST appear under Unknown, NOT Universal
+        let counts_none = crate::types::CachedLibraryCompatCounts::compute(&app.engine.mods, None);
         app.library_state.compat_filter = crate::ui::views::CompatFilterTab::Universal;
         let out_univ = ctx.run(raw.clone(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -3645,7 +3732,8 @@ mod tests {
                     &app.textures,
                     true,
                     &HashSet::new(),
-                    &app.incompatible_mod_ids,
+                    &counts_none,
+                    false,
                     0,
                     "ETS2",
                     None,
@@ -3670,7 +3758,8 @@ mod tests {
                     &app.textures,
                     true,
                     &HashSet::new(),
-                    &app.incompatible_mod_ids,
+                    &counts_none,
+                    false,
                     0,
                     "ETS2",
                     None,
@@ -4044,6 +4133,337 @@ mod tests {
         assert!(
             !batch_commit_flag.load(Ordering::SeqCst),
             "committing flag must reset to false after item commit completes"
+        );
+    }
+
+    #[test]
+    fn crash_log_clear_ui_and_workshop_compat_badges_work_end_to_end() {
+        use crate::ets2::discovery::discover_ets2_paths;
+        use crate::ets2::mod_scanner::scan_all_mods;
+        use crate::store::PackStore;
+        use crate::types::{AppSettings, ClearCrashLogMode, GamePathOverrides};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(
+            docs.join("game.log.txt"),
+            "00:00:01.000 : Euro Truck Simulator 2 init ver.1.62.4.2s\n00:00:05.000 : <ERROR> broken mod\n",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("game.crash.txt"),
+            "Crash log created on: Fri Dec 25 2026\nException code: C0000005\n",
+        )
+        .unwrap();
+
+        // Outdated Workshop mod with `informational: true` universal placeholder
+        let outdated_ws = ws_dir.join("1787041596");
+        fs::create_dir_all(outdated_ws.join("universal")).unwrap();
+        fs::create_dir_all(outdated_ws.join("160_content")).unwrap();
+        fs::write(
+            outdated_ws.join("versions.sii"),
+            "SiiNunit {\npackage_version_info : .universal {\n package_name: \"universal\"\n informational: true\n}\npackage_version_info : .160_content {\n package_name: \"160_content\"\n compatible_versions[]: \"1.60.*\"\n}\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            outdated_ws.join("universal/manifest.sii"),
+            "SiiNunit {\n mod_package : .m {\n display_name: \"Old Rain\"\n }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            outdated_ws.join("160_content/manifest.sii"),
+            "SiiNunit {\n mod_package : .m {\n display_name: \"Old Rain\"\n }\n}\n",
+        )
+        .unwrap();
+
+        // Compatible .scs-packaged Workshop mod
+        let compat_ws = ws_dir.join("648591060");
+        fs::create_dir_all(&compat_ws).unwrap();
+        fs::write(
+            compat_ws.join("versions.sii"),
+            "SiiNunit {\npackage_version_info : .sound {\n package_name: \"sound\"\n compatible_versions[]: \"1.62.*\"\n}\n}\n",
+        )
+        .unwrap();
+        make_zip_mod(&compat_ws.join("sound.scs"), "sound.sii", b"sound");
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings.clone()).unwrap();
+        let paths = discover_ets2_paths(&settings);
+        let mut scan_cache = HashMap::new();
+        let (mods, internal_paths_by_pkg, scan_warnings) =
+            scan_all_mods(&paths, &HashMap::new(), &mut scan_cache);
+        let mods_by_id = mods
+            .iter()
+            .map(|m| (m.package_id.clone(), m.clone()))
+            .collect();
+        let engine = Engine {
+            store,
+            paths,
+            mods,
+            mods_by_id,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities: HashMap::new(),
+            scan_warnings,
+        };
+        let mut app = HaulPackApp::new_for_test(engine);
+
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 860.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. Crash Log view shows Clear Logs initially and expands to Clear Crash Only + Clear All Logs on confirm
+        let out1 = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::ui::views::render_crash_log_view(
+                    ui,
+                    &mut app.crash_log_state,
+                    &app.crash_log,
+                    false,
+                    false,
+                );
+            });
+        });
+        let mut t1 = Vec::new();
+        for cs in &out1.shapes {
+            collect_texts(&cs.shape, &mut t1);
+        }
+        assert!(t1.iter().any(|t| t.contains("Clear Logs")));
+
+        app.crash_log_state.confirm_clear_logs = true;
+        let out2 = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::ui::views::render_crash_log_view(
+                    ui,
+                    &mut app.crash_log_state,
+                    &app.crash_log,
+                    false,
+                    false,
+                );
+            });
+        });
+        let mut t2 = Vec::new();
+        for cs in &out2.shapes {
+            collect_texts(&cs.shape, &mut t2);
+        }
+        assert!(t2.iter().any(|t| t.contains("Clear Crash Only")));
+        assert!(t2.iter().any(|t| t.contains("Clear All Logs")));
+
+        // 2. Clearing all logs empties crash report while preserving 1.62.4.2 compatibility badges!
+        app.engine
+            .clear_crash_logs_checked(ClearCrashLogMode::AllLogs, false)
+            .unwrap();
+        app.sync_ui_from_engine(None, true);
+        assert_eq!(app.crash_log.error_count, 0);
+        assert!(!app.crash_log.crash_file_exists);
+        assert_eq!(app.status.ets2_version.as_deref(), Some("1.62.4.2"));
+        assert_eq!(app.incompatible_mod_ids.len(), 1);
+
+        let out_lib = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::ui::views::render_library_view(
+                    ui,
+                    &mut app.library_state,
+                    &app.engine.mods,
+                    &app.textures,
+                    false,
+                    &HashSet::new(),
+                    &app.library_compat_counts,
+                    app.rescanning_library,
+                    0,
+                    "ETS2",
+                    app.status.ets2_version.as_deref(),
+                );
+            });
+        });
+        let mut lib_texts = Vec::new();
+        for cs in &out_lib.shapes {
+            collect_texts(&cs.shape, &mut lib_texts);
+        }
+        assert!(
+            lib_texts.iter().any(|t| {
+                t.contains("1 outdated")
+                    && t.contains("1 version-verified")
+                    && t.contains("ETS2 1.62.4.2")
+            }),
+            "Library summary must flag outdated Workshop mod even after clearing game.log.txt, got: {lib_texts:?}"
+        );
+        assert!(lib_texts.iter().any(|t| t == "Compatible (1)"));
+        assert!(lib_texts.iter().any(|t| t == "Outdated (1)"));
+    }
+
+    #[test]
+    fn async_library_rescan_cached_counts_diagnostics_and_update_banner_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(
+            docs.join("game.log.txt"),
+            "00:00:01.000 : Euro Truck Simulator 2 init ver.1.62.4.2s\n",
+        )
+        .unwrap();
+
+        let data_dir = tmp.path().join("data");
+        let store = crate::store::PackStore::new(Some(data_dir.clone()));
+        store
+            .save_settings(crate::types::AppSettings {
+                active_game: GameId::Ets2,
+                ets2_paths: crate::types::GamePathOverrides {
+                    docs_dir: Some(docs.to_string_lossy().into_owned()),
+                    local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                    steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let mut engine = Engine::new_empty_in(data_dir.clone());
+        engine.refresh();
+        let mut app = HaulPackApp::new_for_test(engine);
+        assert_eq!(app.engine.mods.len(), 0);
+        assert_eq!(app.library_compat_counts.all.compatible, 0);
+
+        // Add a new local mod on disk and rescan asynchronously off the UI thread
+        let mod_a = mod_dir.join("new_async_mod");
+        fs::create_dir_all(&mod_a).unwrap();
+        fs::write(
+            mod_a.join("manifest.sii"),
+            "SiiNunit {\n mod_package : .m {\n display_name: \"Async Scanned Mod\"\n compatible_versions[]: \"1.62.*\"\n }\n}\n",
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        app.spawn_library_rescan(&ctx, true);
+        assert!(app.rescanning_library);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.rescanning_library && Instant::now() < deadline {
+            app.poll_background_tasks(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.rescanning_library, "async rescan must complete");
+        assert_eq!(app.engine.mods.len(), 1);
+        assert_eq!(app.library_compat_counts.all.compatible, 1);
+        assert_eq!(app.library_compat_counts.local.compatible, 1);
+
+        // Silent startup update failure must not populate an error in Settings
+        app.startup_update_check_silent = true;
+        let (tx_err, rx_err) = mpsc::channel();
+        app.tasks.update_check_rx = Some(rx_err);
+        tx_err.send(Err("offline".into())).unwrap();
+        app.poll_background_tasks(&ctx);
+        assert!(app.settings_draft.update_result.is_none());
+
+        // Settings view renders Diagnostics & Support card + startup update toggle cleanly
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let cur = app.engine.store.get_settings();
+        let out_set = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::ui::views::render_settings_view(
+                    ui,
+                    &mut app.settings_draft,
+                    &cur,
+                    &app.status,
+                    &app.game_config,
+                    &app.engine.store.data_dir,
+                    true,
+                );
+            });
+        });
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut set_texts = Vec::new();
+        for cs in &out_set.shapes {
+            collect_texts(&cs.shape, &mut set_texts);
+        }
+        assert!(set_texts
+            .iter()
+            .any(|t| t.contains("Diagnostics & Support Logs")));
+        assert!(set_texts
+            .iter()
+            .any(|t| t.contains("Previous app panic recorded")));
+        assert!(set_texts
+            .iter()
+            .any(|t| t.contains("Check GitHub Releases for updates automatically")));
+
+        // P1-1 regression: an intervening synchronous refresh/delete MUST invalidate an in-flight
+        // background rescan so stale snapshots can never resurrect deleted mods.
+        let (stale_tx, stale_rx) = mpsc::channel();
+        let stale_gen = app.tasks.library_rescan_gen;
+        let stale_snapshot = Engine::run_background_rescan(
+            data_dir.clone(),
+            app.engine.store.get_settings(),
+            app.engine.scan_cache.clone(),
+        );
+        assert_eq!(stale_snapshot.mods.len(), 1);
+        app.tasks.library_rescan_task = Some(LibraryRescanTask {
+            rx: stale_rx,
+            game: GameId::Ets2,
+            settings_gen: app.tasks.settings_gen,
+            gen: stale_gen,
+            notify_on_complete: true,
+        });
+        app.rescanning_library = true;
+
+        // Delete the mod on disk and run a synchronous refresh + sync_ui_from_engine while stale rescan is in flight
+        fs::remove_dir_all(&mod_a).unwrap();
+        app.refresh_all();
+        assert_eq!(app.engine.mods.len(), 0);
+        assert!(!app.rescanning_library);
+
+        // Even when the stale background worker delivers its older 1-mod snapshot, it MUST be ignored
+        let _ = stale_tx.send(stale_snapshot);
+        app.poll_background_tasks(&ctx);
+        assert_eq!(
+            app.engine.mods.len(),
+            0,
+            "stale in-flight rescan must never resurrect a deleted mod"
         );
     }
 }

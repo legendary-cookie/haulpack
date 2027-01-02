@@ -12,8 +12,8 @@ use crate::ui::icons::{icon_button, paint_icon, Icon};
 use crate::ui::load_order::{render_load_order, LoadOrderAction};
 use crate::ui::modals::ApplyModalState;
 use crate::ui::theme::{
-    card_frame, clickable_badge, icon_action_button, palette, pill_badge, primary_button,
-    secondary_button, segmented_control, ActionVariant,
+    card_frame, clickable_badge, emerald_button, icon_action_button, palette, pill_badge,
+    primary_button, secondary_button, segmented_control, ActionVariant,
 };
 use crate::ui::views::{
     render_crash_log_view, render_library_view, render_profiles_view, render_settings_view,
@@ -177,6 +177,9 @@ impl HaulPackApp {
                         );
                     }
                     if resp.clicked() {
+                        if self.active_tab == ActiveTab::CrashLog && tab != ActiveTab::CrashLog {
+                            self.crash_log_state.confirm_clear_logs = false;
+                        }
                         if tab == ActiveTab::CrashLog && self.active_tab != ActiveTab::CrashLog {
                             self.crash_log = self.engine.analyze_crash_log();
                         }
@@ -546,6 +549,65 @@ impl HaulPackApp {
                     ui.add_space(8.0);
                 }
 
+                // Dismissible non-blocking update banner (uses cached dismissed version, zero per-frame disk I/O)
+                let banner_update = self
+                    .settings_draft
+                    .update_result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .filter(|res| {
+                        res.update_available
+                            && self.dismissed_update_version.as_deref()
+                                != Some(res.latest_version.as_str())
+                    })
+                    .cloned();
+                if let Some(upd) = banner_update {
+                    egui::Frame::NONE
+                        .fill(p.emerald_dim)
+                        .stroke(Stroke::new(1.0_f32, p.emerald_border))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(p.semibold(
+                                    format!(
+                                        "Update available: ALL TS Mod Manager v{} (installed: v{})",
+                                        upd.latest_version, upd.current_version
+                                    ),
+                                    12.0,
+                                    p.emerald,
+                                ));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.add(secondary_button(ctx, "Dismiss")).clicked() {
+                                            let mut s = self.engine.store.get_settings();
+                                            s.dismissed_update_version =
+                                                Some(upd.latest_version.clone());
+                                            match self.engine.store.save_settings(s) {
+                                                Ok(_) => {
+                                                    self.dismissed_update_version =
+                                                        Some(upd.latest_version.clone());
+                                                }
+                                                Err(e) => self.notify(e, true),
+                                            }
+                                        }
+                                        if ui
+                                            .add(emerald_button(ctx, "Download Release"))
+                                            .clicked()
+                                        {
+                                            if let Err(e) = open_external_url(&upd.release_url) {
+                                                self.notify(e, true);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
                 match self.active_tab {
                     ActiveTab::Library => {
                         let active_pack_snap = self.active_pack().cloned();
@@ -553,7 +615,6 @@ impl HaulPackApp {
                             .as_ref()
                             .map(|pk| pk.items.iter().map(|i| i.package_id.clone()).collect())
                             .unwrap_or_default();
-                        let incompat_ids = &self.incompatible_mod_ids;
                         let game_ver = self.status.ets2_version.as_deref();
                         if let Some(act) = render_library_view(
                             ui,
@@ -562,7 +623,8 @@ impl HaulPackApp {
                             &self.textures,
                             active_pack_snap.is_some(),
                             &active_ids,
-                            incompat_ids,
+                            &self.library_compat_counts,
+                            self.rescanning_library,
                             self.downloads.len(),
                             self.engine.paths.active_game.short_name(),
                             game_ver,
@@ -579,9 +641,9 @@ impl HaulPackApp {
                                     self.show_downloads = true;
                                 }
                                 ViewAction::RescanMods => {
-                                    self.engine.refresh();
-                                    self.sync_ui_from_engine(Some(ctx), true);
-                                    self.notify("Rescanned mods", false);
+                                    if !self.rescanning_library {
+                                        self.spawn_library_rescan(ctx, true);
+                                    }
                                 }
                                 ViewAction::OpenModsFolder => {
                                     if let Err(e) = self.engine.open_folder("mods") {
@@ -693,11 +755,37 @@ impl HaulPackApp {
                             &mut self.crash_log_state,
                             &self.crash_log,
                             has_active,
+                            self.status.ets2_running,
                         ) {
                             match act {
                                 ViewAction::RefreshCrashLog => {
+                                    self.status.ets2_running = self.engine.status().ets2_running;
                                     self.crash_log = self.engine.analyze_crash_log();
-                                    self.notify("Refreshed game.log.txt", false);
+                                    self.notify("Refreshed game logs", false);
+                                }
+                                ViewAction::ClearCrashLogs(mode) => {
+                                    match self.engine.clear_crash_logs(mode) {
+                                        Ok(res) => {
+                                            self.crash_log_state.confirm_clear_logs = false;
+                                            self.sync_ui_from_engine(None, true);
+                                            let msg = match (res.removed_crash, res.removed_log) {
+                                                (true, true) => {
+                                                    "Cleared game.crash.txt and game.log.txt"
+                                                }
+                                                (true, false) => "Cleared game.crash.txt",
+                                                (false, true) => "Cleared game.log.txt",
+                                                (false, false) => {
+                                                    "No crash or game log files were present"
+                                                }
+                                            };
+                                            self.notify(msg, false);
+                                        }
+                                        Err(e) => {
+                                            self.crash_log_state.confirm_clear_logs = false;
+                                            self.sync_ui_from_engine(None, true);
+                                            self.notify(e, true);
+                                        }
+                                    }
                                 }
                                 ViewAction::DisableSuspectMod(pkg_id) => {
                                     if let Some(mut pack) = self.active_pack().cloned() {
@@ -775,10 +863,116 @@ impl HaulPackApp {
                             &cur,
                             &self.status,
                             &self.game_config,
+                            &self.engine.store.data_dir,
+                            self.has_recorded_panic,
                         ) {
                             match act {
                                 ViewAction::ToggleTheme(light) => {
                                     self.set_theme(ctx, light);
+                                }
+                                ViewAction::ToggleStartupUpdateCheck(enabled) => {
+                                    let mut next = self.engine.store.get_settings();
+                                    next.check_updates_on_startup = enabled;
+                                    match self.engine.store.save_settings(next) {
+                                        Ok(_) => self.notify(
+                                            if enabled {
+                                                "Automatic startup update checks enabled"
+                                            } else {
+                                                "Automatic startup update checks disabled"
+                                            },
+                                            false,
+                                        ),
+                                        Err(e) => self.notify(e, true),
+                                    }
+                                }
+                                ViewAction::CopyDiagnostics => {
+                                    let report = crate::diagnostics::build_diagnostics_report(
+                                        &crate::diagnostics::DiagnosticsSnapshot {
+                                            data_dir: &self.engine.store.data_dir,
+                                            active_game: self.engine.paths.active_game,
+                                            status: &self.status,
+                                            compat_verified: self
+                                                .library_compat_counts
+                                                .all
+                                                .compatible,
+                                            compat_outdated: self
+                                                .library_compat_counts
+                                                .all
+                                                .outdated,
+                                            compat_universal: self
+                                                .library_compat_counts
+                                                .all
+                                                .universal,
+                                            compat_unknown: self.library_compat_counts.all.unknown,
+                                            pack_count: self.packs.len(),
+                                            backup_count: self.backups.len(),
+                                            scan_warnings: &self.engine.scan_warnings,
+                                            crash_log: &self.crash_log,
+                                            sanitize_paths: true,
+                                        },
+                                    );
+                                    match arboard::Clipboard::new() {
+                                        Ok(mut cb) => match cb.set_text(report) {
+                                            Ok(_) => self.notify(
+                                                "Copied sanitized diagnostics report to clipboard",
+                                                false,
+                                            ),
+                                            Err(e) => self.notify(
+                                                format!("Clipboard write failed: {e}"),
+                                                true,
+                                            ),
+                                        },
+                                        Err(e) => self
+                                            .notify(format!("Clipboard unavailable: {e}"), true),
+                                    }
+                                }
+                                ViewAction::ExportDiagnostics => {
+                                    let report = crate::diagnostics::build_diagnostics_report(
+                                        &crate::diagnostics::DiagnosticsSnapshot {
+                                            data_dir: &self.engine.store.data_dir,
+                                            active_game: self.engine.paths.active_game,
+                                            status: &self.status,
+                                            compat_verified: self
+                                                .library_compat_counts
+                                                .all
+                                                .compatible,
+                                            compat_outdated: self
+                                                .library_compat_counts
+                                                .all
+                                                .outdated,
+                                            compat_universal: self
+                                                .library_compat_counts
+                                                .all
+                                                .universal,
+                                            compat_unknown: self.library_compat_counts.all.unknown,
+                                            pack_count: self.packs.len(),
+                                            backup_count: self.backups.len(),
+                                            scan_warnings: &self.engine.scan_warnings,
+                                            crash_log: &self.crash_log,
+                                            sanitize_paths: true,
+                                        },
+                                    );
+                                    if let Some(dest) = rfd::FileDialog::new()
+                                        .set_file_name("all-ts-mod-manager-diagnostics.txt")
+                                        .add_filter("Text Report", &["txt"])
+                                        .save_file()
+                                    {
+                                        match std::fs::write(&dest, report.as_bytes()) {
+                                            Ok(_) => self.notify(
+                                                format!("Exported diagnostics to {}", dest.display()),
+                                                false,
+                                            ),
+                                            Err(e) => self.notify(
+                                                format!("Failed exporting diagnostics: {e}"),
+                                                true,
+                                            ),
+                                        }
+                                    }
+                                }
+                                ViewAction::OpenAppLogsFolder => {
+                                    if let Err(e) = self.engine.open_folder("logs") {
+                                        self.notify(e, true);
+                                    }
                                 }
                                 ViewAction::SaveSettings(next) => {
                                     let next_paths =
@@ -826,6 +1020,7 @@ impl HaulPackApp {
                                 ViewAction::CheckForUpdates => {
                                     if !self.settings_draft.checking_updates {
                                         self.settings_draft.checking_updates = true;
+                                        self.startup_update_check_silent = false;
                                         let (tx, rx) = mpsc::channel();
                                         let ctx_wake = ctx.clone();
                                         self.tasks.update_check_rx = Some(rx);

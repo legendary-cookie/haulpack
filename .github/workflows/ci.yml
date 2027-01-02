@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  check-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -28,5 +28,137 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
-      - name: Release build check
-        run: cargo build --release --locked
+      - name: Release build, CLI & portable smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -LiteralPath "target\release\haulpack.exe" -Destination "dist\ALL-TS-Mod-Manager.exe" -Force
+
+          $cargoToml = Get-Content -Raw -LiteralPath "Cargo.toml"
+          $cargoVer = ([regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $issText = Get-Content -Raw -LiteralPath "installer\ALL-TS-Mod-Manager.iss"
+          $issVer = ([regex]::Match($issText, '(?m)^AppVersion=(.+)$')).Groups[1].Value.Trim()
+          if (-not $cargoVer -or $cargoVer -ne $issVer) {
+            throw "Version mismatch: Cargo.toml=$cargoVer vs installer/ALL-TS-Mod-Manager.iss=$issVer"
+          }
+
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "allts_win_smoke"
+          New-Item -ItemType Directory -Force -Path $smokeRoot | Out-Null
+          $smokeExe = Join-Path $smokeRoot "ALL-TS-Mod-Manager.exe"
+          Copy-Item -LiteralPath "dist\ALL-TS-Mod-Manager.exe" -Destination $smokeExe -Force
+
+          $pv = Start-Process -FilePath $smokeExe -ArgumentList "--version" -Wait -PassThru
+          if ($pv.ExitCode -ne 0) { throw "--version failed (exit=$($pv.ExitCode))" }
+          $ph = Start-Process -FilePath $smokeExe -ArgumentList "--help" -Wait -PassThru
+          if ($ph.ExitCode -ne 0) { throw "--help failed (exit=$($ph.ExitCode))" }
+          $ps = Start-Process -FilePath $smokeExe -ArgumentList "--portable","--smoke-test" -Wait -PassThru
+          if ($ps.ExitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $smokeRoot "haulpack_data\backups"))) {
+            throw "Portable smoke test failed (exit=$($ps.ExitCode))"
+          }
+
+      - name: Build & verify Inno Setup silent install, upgrade, and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path -LiteralPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup --version=6.7.1 -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DExeSource=..\dist\ALL-TS-Mod-Manager.exe" "/DOutDir=..\dist" "installer\ALL-TS-Mod-Manager.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupExe = (Resolve-Path "dist\ALL-TS-Mod-Manager-Setup.exe").Path
+          $installDir = Join-Path $env:RUNNER_TEMP "allts_ci_installed"
+          $installData = Join-Path $env:RUNNER_TEMP "allts_ci_installed_data"
+          New-Item -ItemType Directory -Force -Path $installData | Out-Null
+
+          # 1. Clean silent install
+          $pInst = Start-Process -FilePath $setupExe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$installDir`"" -Wait -PassThru
+          if ($pInst.ExitCode -ne 0) { throw "Silent install failed (exit=$($pInst.ExitCode))" }
+          $installedExe = Join-Path $installDir "ALL-TS-Mod-Manager.exe"
+          $uninstExe = Join-Path $installDir "unins000.exe"
+          if (-not (Test-Path -LiteralPath $installedExe) -or -not (Test-Path -LiteralPath $uninstExe)) {
+            throw "Installed executable or uninstaller missing under $installDir"
+          }
+
+          # 2. Smoke test installed binary against isolated data dir
+          $env:HAULPACK_DATA_DIR = $installData
+          $pRun = Start-Process -FilePath $installedExe -ArgumentList "--smoke-test" -Wait -PassThru
+          if ($pRun.ExitCode -ne 0) { throw "Installed smoke test failed (exit=$($pRun.ExitCode))" }
+
+          # 3. Silent in-place upgrade over existing install directory
+          $pUpg = Start-Process -FilePath $setupExe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=`"$installDir`"" -Wait -PassThru
+          if ($pUpg.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $installedExe)) {
+            throw "In-place silent upgrade failed (exit=$($pUpg.ExitCode))"
+          }
+
+          # 4. Clean silent uninstall
+          $pUninst = Start-Process -FilePath $uninstExe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($pUninst.ExitCode -ne 0) { throw "Silent uninstall failed (exit=$($pUninst.ExitCode))" }
+          if (Test-Path -LiteralPath $installedExe) {
+            throw "Executable still present after silent uninstall: $installedExe"
+          }
+
+  check-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgl1-mesa-dev \
+            pkg-config
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Release build, CLI & portable smoke test
+        run: |
+          cargo build --release --locked
+          SMOKE_ROOT="$(mktemp -d)"
+          cp target/release/haulpack "$SMOKE_ROOT/all-ts-mod-manager"
+          chmod +x "$SMOKE_ROOT/all-ts-mod-manager"
+          VER_OUT="$("$SMOKE_ROOT/all-ts-mod-manager" --version)"
+          echo "$VER_OUT"
+          echo "$VER_OUT" | grep -q "ALL TS Mod Manager"
+          "$SMOKE_ROOT/all-ts-mod-manager" --help | grep -q -- "--portable"
+          "$SMOKE_ROOT/all-ts-mod-manager" --portable --smoke-test | grep -q "NATIVE_SMOKE_OK"
+          test -d "$SMOKE_ROOT/haulpack_data/backups"
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Trivy vulnerability, secret & misconfig scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln,secret,misconfig'
+          severity: 'HIGH,CRITICAL'
+          format: 'table'
+          exit-code: '1'

@@ -332,13 +332,21 @@ pub struct GamePathOverrides {
     pub steam_workshop_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     #[serde(default)]
     pub active_game: GameId,
     #[serde(default)]
     pub light_theme: bool,
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_update_version: Option<String>,
     #[serde(default)]
     pub ets2_paths: GamePathOverrides,
     #[serde(default)]
@@ -355,6 +363,25 @@ pub struct AppSettings {
     pub ets2_launch_args: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ats_launch_args: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            active_game: GameId::default(),
+            light_theme: false,
+            check_updates_on_startup: true,
+            dismissed_update_version: None,
+            ets2_paths: GamePathOverrides::default(),
+            ats_paths: GamePathOverrides::default(),
+            ets2_docs_dir: None,
+            local_mod_dir: None,
+            steam_workshop_dir: None,
+            steam_userdata_dir: None,
+            ets2_launch_args: String::new(),
+            ats_launch_args: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +409,49 @@ pub enum ModCompatStatus {
     GameVersionUnknown,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompatCountSummary {
+    pub compatible: usize,
+    pub outdated: usize,
+    pub universal: usize,
+    pub unknown: usize,
+}
+
+impl CompatCountSummary {
+    fn record(&mut self, status: ModCompatStatus) {
+        match status {
+            ModCompatStatus::Compatible => self.compatible += 1,
+            ModCompatStatus::Outdated => self.outdated += 1,
+            ModCompatStatus::Universal => self.universal += 1,
+            ModCompatStatus::GameVersionUnknown => self.unknown += 1,
+        }
+    }
+}
+
+/// Precomputed Mod Library compatibility breakdown cached whenever mods or game version change,
+/// avoiding repeated per-frame pattern parsing and vector allocations in the UI render loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CachedLibraryCompatCounts {
+    pub all: CompatCountSummary,
+    pub workshop: CompatCountSummary,
+    pub local: CompatCountSummary,
+}
+
+impl CachedLibraryCompatCounts {
+    pub fn compute(mods: &[ModInfo], game_version: Option<&str>) -> Self {
+        let mut out = Self::default();
+        for m in mods {
+            let status = evaluate_mod_compatibility(&m.compatible_versions, game_version);
+            out.all.record(status);
+            match m.source {
+                ModSource::Workshop => out.workshop.record(status),
+                ModSource::Local => out.local.record(status),
+            }
+        }
+        out
+    }
+}
+
 pub fn evaluate_mod_compatibility(
     compatible_versions: &[String],
     game_version: Option<&str>,
@@ -402,16 +472,42 @@ pub fn evaluate_mod_compatibility(
     }
 }
 
+pub fn format_compat_versions_summary(compatible_versions: &[String]) -> String {
+    if compatible_versions.len() <= 8 {
+        return compatible_versions.join(", ");
+    }
+    let mut sorted: Vec<&String> = compatible_versions.iter().collect();
+    sorted.sort_by_key(|v| {
+        v.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(|seg| {
+                let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse::<u32>().unwrap_or(u32::MAX)
+            })
+            .collect::<Vec<u32>>()
+    });
+    let head = [sorted[0].as_str(), sorted[1].as_str()];
+    let tail_start = sorted.len() - 4;
+    let tail: Vec<&str> = sorted[tail_start..].iter().map(|s| s.as_str()).collect();
+    format!(
+        "{}, …, {} ({} versions)",
+        head.join(", "),
+        tail.join(", "),
+        sorted.len()
+    )
+}
+
 pub fn format_compat_tooltip(
     compatible_versions: &[String],
     game_version: Option<&str>,
     game_short_name: &str,
 ) -> String {
-    let declared = compatible_versions.join(", ");
+    let declared = format_compat_versions_summary(compatible_versions);
     match evaluate_mod_compatibility(compatible_versions, game_version) {
         ModCompatStatus::Compatible => {
             let gv = game_version.unwrap_or("unknown");
-            format!("Compatible with {game_short_name} {gv} (manifest: {declared}).")
+            format!("Compatible with {game_short_name} {gv} (declared: {declared}).")
         }
         ModCompatStatus::Outdated => {
             let gv = game_version.unwrap_or("unknown");
@@ -420,8 +516,7 @@ pub fn format_compat_tooltip(
             )
         }
         ModCompatStatus::Universal => {
-            "No compatible_versions restriction in manifest.sii (universal / any game version)."
-                .into()
+            "No compatible_versions restriction declared (universal / any game version).".into()
         }
         ModCompatStatus::GameVersionUnknown => format!(
             "Mod declares {declared}. Launch {game_short_name} once so game.log.txt reports your version."
@@ -546,6 +641,19 @@ pub struct CrashFileSummary {
     pub fault_module: Option<String>,
     pub mod_references: Vec<String>,
     pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearCrashLogMode {
+    CrashFileOnly,
+    AllLogs,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClearCrashLogResult {
+    pub removed_log: bool,
+    pub removed_crash: bool,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

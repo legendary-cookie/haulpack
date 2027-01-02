@@ -1,6 +1,12 @@
 # ALL TS Mod Manager — Pure-Native ETS2 & ATS Modpack Manager
 
-**ALL TS Mod Manager `v1.4.0`** (formerly HaulPack) is a fast, standalone Windows & Linux desktop app (`ALL-TS-Mod-Manager.exe`, ~8 MB, pure-native Rust + `eframe`/`egui` — no Electron, no WebView2, no Node.js) inspired by Modrinth and CurseForge for **Euro Truck Simulator 2 (ETS2)** and **American Truck Simulator (ATS)**.
+**ALL TS Mod Manager `v1.5.0`** (formerly HaulPack) is a fast, standalone Windows & Linux desktop app (`ALL-TS-Mod-Manager.exe`, ~8 MB, pure-native Rust + `eframe`/`egui` — no Electron, no WebView2, no Node.js) inspired by Modrinth and CurseForge for **Euro Truck Simulator 2 (ETS2)** and **American Truck Simulator (ATS)**.
+
+## What's New in v1.5.0
+- **Real-World Steam Workshop & Locked-ZIP Compatibility Checker**: Fixed Workshop `versions.sii` `.scs` package resolution (exact + case-insensitive Linux fallback, never leaking overlays onto unrelated fallback archives), implemented official SCS Workshop Uploader order-independent `versions.sii` + `informational: true` rules so outdated or informational-only Workshop packs accurately flag **Outdated** instead of false **Any Ver**, added indexed SII array keys (`compatible_versions[0]:`), `1.62.X*` / `1.6*` wildcards, `ScsC`-encrypted manifest decoding, a bounded permissive Central Directory reader for SCS mod-locked `.scs`/`.zip` archives, and live compatibility breakdown counts (`Compatible (N)`, `Outdated (N)`, `Any Ver (N)`, `Ver ? (N)`) in Mod Library.
+- **Safe Crash & Game Log Clearing**: Added a running-game-guarded **Clear Logs** workflow in **Crash & Error Analyzer** with two-step inline confirmation (**Clear All Logs** | **Clear Crash Only** | **Cancel**), symlink/non-regular file rejection, partial-failure state refresh, and `(game, canonical docs_dir)` live-log version caching (`detected_game_versions.json`) so clearing `game.log.txt` preserves your detected game version even when older `steam_profiles(...).bak` backups exist.
+- **App Diagnostics, Panic Hook, Async Rescan & Update Banner**: Added a global panic hook + 1 MiB rolling `logs/app.log` + native Windows fatal startup error dialog, `--version` / `--help` CLI flags, a **Diagnostics & Support Logs** card in Settings (**Copy Sanitized Report** auto-redacting `<HOME>`, **Export Diagnostics...**, **Open Logs Folder**), non-blocking background Mod Library rescan (`LibraryRescanTask`) + cached compatibility counts + cached locked-ZIP icon locators, and an optional dismissible startup update banner.
+- **Multi-Platform Releases & CI Hardening**: Added `ubuntu-22.04` CI + published `ALL-TS-Mod-Manager-linux-x86_64.tar.gz` + `.sha256` release artifacts, CI silent Inno Setup install/upgrade/uninstall verification, CI Trivy vulnerability/secret/misconfig scanning, optional Authenticode `signtool` release support, [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), and [docs/RELEASING.md](docs/RELEASING.md).
 
 ## What's New in v1.4.0
 - **Full Drag-and-Drop, File Picker, & Folder Picker Mod Installation (`.scs`, `.zip`, Nested `.zip` Bundles, `.7z`, `.rar`, & Unpacked Mod Folders)**: Dragging or picking archives or unpacked SCS mod folders runs off the UI thread with end-to-end cancellation, per-directory mutation serialization, outside-`mod/` staging, batch-wide duplicate-destination rejection (preventing silent overwrites or downgrades across bundles), bidirectional folder-overlap rejection + explicit confirmation before replacing an existing non-empty folder, structural `.scs`/ZIP validation, bounded entry/listing/timeout guards (preferring `bsdtar` on Unix for `.7z`/`.rar`), and automatic addition to the initiating modpack.
@@ -36,15 +42,26 @@
 - **Hardening & Performance**: Full HashFS v2 multi-metadata chain support (correctly handling `0x01` texture entries + checked arithmetic), single-walk directory scanning, `ScsC` `.sii` decryption in Paste Modal **Load File**, direct Win32 `ShellExecuteW` URL launching, bounded PNG/image bomb decoding limits, LIS-based reorder counts, Shift-click / `Alt+Up/Down` / drag auto-scroll load-order controls, and hardened backup pruning containment.
 
 ## Download
-Download the latest portable `ALL-TS-Mod-Manager.exe` or Windows installer `ALL-TS-Mod-Manager-Setup.exe` (both with matching `.sha256` checksums) from [GitHub Releases](https://github.com/legendary-cookie/haulpack/releases/latest).
+Download the latest release and matching `.sha256` checksums from [GitHub Releases](https://github.com/legendary-cookie/haulpack/releases/latest):
+
+- **Windows (Installer):** `ALL-TS-Mod-Manager-Setup.exe` + `.sha256`
+- **Windows (Portable):** `ALL-TS-Mod-Manager.exe` + `.sha256` (pass `--portable` or place an empty `portable.txt` next to the `.exe`)
+- **Linux (`x86_64`):** `ALL-TS-Mod-Manager-linux-x86_64.tar.gz` + `.sha256` (built on Ubuntu 22.04 / glibc 2.35+; requires standard desktop GTK3 + OpenGL + X11/Wayland runtime libraries)
+
+> **Privacy & Startup Update Check:** ALL TS Mod Manager performs one lightweight HTTPS check against GitHub Releases on startup (`checkUpdatesOnStartup`, enabled by default and toggleable in **Settings**). No telemetry or analytics are collected.
+
+> **Windows SmartScreen & Checksum Verification:** Community releases are currently unsigned unless Authenticode signing secrets are configured (see [docs/RELEASING.md](docs/RELEASING.md)). Verify the SHA-256 checksum (`Get-FileHash .\ALL-TS-Mod-Manager.exe -Algorithm SHA256` on PowerShell, or `sha256sum -c` on Linux) against the published `.sha256` file before running.
 
 ## Screenshots
 
 ### Load-Order Workspace
 ![ALL TS Mod Manager Load-Order Workspace](docs/screenshots/workspace.png)
 
-### Mod Library (ZIP, Folder & Native HashFS v1/v2)
+### Mod Library (ZIP, Locked-ZIP, Folder & Native HashFS v1/v2)
 ![ALL TS Mod Manager Mod Library](docs/screenshots/library.png)
+
+### Get Mods Hub & Direct Downloads
+![ALL TS Mod Manager Get Mods Hub](docs/screenshots/getmods.png)
 
 ### Crash & Error Analyzer
 ![ALL TS Mod Manager Crash & Error Analyzer](docs/screenshots/crashlog.png)

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod diagnostics;
 mod ets2;
 mod store;
 mod types;
@@ -156,12 +157,51 @@ fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
+#[cfg(windows)]
+fn attach_parent_console_if_available() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        #[cfg(windows)]
+        attach_parent_console_if_available();
+        println!("{}", diagnostics::build_cli_version_line());
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        #[cfg(windows)]
+        attach_parent_console_if_available();
+        println!("{}", diagnostics::build_cli_help_text());
+        return Ok(());
+    }
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let portable_flag = args.iter().any(|a| a == "--portable");
+    let resolved_data_dir = store::resolve_data_dir(
+        None,
+        std::env::var_os("HAULPACK_DATA_DIR").map(PathBuf::from),
+        exe_dir.as_deref(),
+        portable_flag,
+    );
+    diagnostics::install_panic_hook(resolved_data_dir.clone());
 
     if args.iter().any(|a| a == "--smoke-test")
         || std::env::var("HAULPACK_SMOKE_TEST").as_deref() == Ok("1")
     {
+        #[cfg(windows)]
+        attach_parent_console_if_available();
         let engine = Engine::new_for_smoke_test();
         let status = engine.status();
         let profiles = engine.profiles();
@@ -218,7 +258,21 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let screenshot_mode = screenshot_out.is_some();
+    if !screenshot_mode {
+        diagnostics::append_app_log(
+            &resolved_data_dir,
+            "INFO",
+            &format!(
+                "Starting ALL TS Mod Manager v{} ({}/{})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        );
+    }
+
+    let result = eframe::run_native(
         "ALL TS Mod Manager",
         options,
         Box::new(move |cc| {
@@ -229,7 +283,14 @@ fn main() -> eframe::Result<()> {
                 auto_import_first,
             )))
         }),
-    )
+    );
+
+    if let Err(ref err) = result {
+        if !screenshot_mode {
+            diagnostics::show_fatal_startup_error(&resolved_data_dir, &err.to_string());
+        }
+    }
+    result
 }
 
 #[cfg(test)]

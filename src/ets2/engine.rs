@@ -16,11 +16,12 @@ pub use crate::ets2::conflict_export::ModFileTextRead;
 #[cfg(test)]
 pub use crate::ets2::conflict_export::MOD_TEXT_PREVIEW_LIMIT;
 use crate::ets2::conflicts::{analyze_modpack, auto_sort_mods};
-use crate::ets2::crash_log::analyze_crash_log;
+use crate::ets2::crash_log::{analyze_crash_log, clear_crash_logs};
 #[cfg(windows)]
 use crate::ets2::discovery::hidden_command;
 use crate::ets2::discovery::{
-    collect_known_workshop_titles, discover_ets2_paths, discover_profiles, is_ets2_running,
+    collect_known_workshop_titles, detect_ets2_version_with_source, discover_ets2_paths,
+    discover_profiles, is_ets2_running, parse_numeric_version_key, DetectedVersionSource,
     DiscoveredPaths,
 };
 #[cfg(test)]
@@ -36,7 +37,7 @@ use crate::ets2::hashfs::probe_file_identity;
 use crate::ets2::hashfs::{
     is_symlink_or_reparse_meta, is_valid_sha256_fingerprint, DiskProbe, FileIdentity,
 };
-use crate::ets2::mod_scanner::{get_mod_icon_bytes, scan_all_mods, CachedMod};
+use crate::ets2::mod_scanner::{get_mod_icon_bytes_with_hint, scan_all_mods, CachedMod};
 use crate::ets2::mod_sources::{
     is_symlink_or_reparse_point, move_mod_to_quarantine, quarantine_dir_for_local_mod_dir,
     rollback_quarantined_mod, validate_curated_external_url, QuarantinedMod,
@@ -66,9 +67,10 @@ use crate::store::PackStore;
 use crate::types::DroppedInstallReport;
 use crate::types::{
     evaluate_mod_compatibility, AppSettings, ApplyDiffResult, ApplyProfileResult, BackupEntry,
-    ConflictReport, CrashLogReport, DeleteModResult, GameId, ModCompatStatus, ModInfo, ModSource,
-    Modpack, ModpackItem, OutdatedApplyMod, ProfileActiveMod, ProfileInfo, ProfileLabelChange,
-    ShareExportResult, ShareImportPreview, SystemStatus,
+    ClearCrashLogMode, ClearCrashLogResult, ConflictReport, CrashLogReport, DeleteModResult,
+    GameId, ModCompatStatus, ModInfo, ModSource, Modpack, ModpackItem, OutdatedApplyMod,
+    ProfileActiveMod, ProfileInfo, ProfileLabelChange, ShareExportResult, ShareImportPreview,
+    SystemStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1286,6 +1288,75 @@ pub(crate) fn install_dropped_paths_into_dir(
     Ok(batch_res)
 }
 
+fn detected_game_version_cache_key(game: GameId, docs_dir: &Path) -> String {
+    let canon = fs::canonicalize(docs_dir).unwrap_or_else(|_| docs_dir.to_path_buf());
+    let raw = canon.to_string_lossy();
+    #[cfg(windows)]
+    let normalized = raw.to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let normalized = raw.into_owned();
+    format!("{}:{normalized}", game.short_name())
+}
+
+/// Synchronizes `paths.ets2_version` with `data_dir/detected_game_versions.json` keyed by
+/// `(active_game, canonical docs_dir)` so clearing `game.log.txt` preserves the last live
+/// `game.log.txt` version even when older `steam_profiles(...).bak` folders exist on disk.
+fn sync_detected_game_version_cache(
+    data_dir: &Path,
+    paths: &mut DiscoveredPaths,
+    allow_write: bool,
+) {
+    let Some(ref docs_dir) = paths.ets2_docs_dir else {
+        return;
+    };
+    let key = detected_game_version_cache_key(paths.active_game, docs_dir);
+    let cache_path = data_dir.join("detected_game_versions.json");
+    let mut map: HashMap<String, String> = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    match detect_ets2_version_with_source(Some(docs_dir), paths.active_game) {
+        Some((live_ver, DetectedVersionSource::GameLog)) => {
+            paths.ets2_version = Some(live_ver.clone());
+            if allow_write && map.get(&key).map(String::as_str) != Some(live_ver.as_str()) {
+                map.insert(key, live_ver);
+                if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
+                    let _ = fs::create_dir_all(data_dir);
+                    let _ = write_bytes_atomic(&cache_path, &bytes);
+                }
+            }
+        }
+        Some((bak_ver, DetectedVersionSource::ProfileBackup)) => {
+            if let Some(cached_ver) = map.get(&key).cloned().filter(|v| !v.trim().is_empty()) {
+                // Keep the cached GameLog version when the .bak folder is older (e.g. 1.49.bak),
+                // but allow a newer .bak folder (e.g. 1.63.bak after a game upgrade) to advance it.
+                if parse_numeric_version_key(&bak_ver) > parse_numeric_version_key(&cached_ver) {
+                    paths.ets2_version = Some(bak_ver);
+                } else {
+                    paths.ets2_version = Some(cached_ver);
+                }
+            } else if paths.ets2_version.is_none() {
+                paths.ets2_version = Some(bak_ver);
+            }
+        }
+        None => {
+            if let Some(cached_ver) = map.get(&key).cloned().filter(|v| !v.trim().is_empty()) {
+                paths.ets2_version = Some(cached_ver);
+            }
+        }
+    }
+}
+
+pub struct BackgroundRescanOutput {
+    pub paths: DiscoveredPaths,
+    pub mods: Vec<ModInfo>,
+    pub internal_paths_by_pkg: HashMap<String, Vec<String>>,
+    pub scan_cache: HashMap<String, CachedMod>,
+    pub verified_identities: HashMap<String, FileIdentity>,
+    pub scan_warnings: Vec<String>,
+}
+
 pub struct Engine {
     pub store: PackStore,
     pub paths: DiscoveredPaths,
@@ -1328,7 +1399,8 @@ impl Engine {
     }
 
     fn init_with_store(store: PackStore, run_orphan_cleanup: bool) -> Self {
-        let paths = discover_ets2_paths(&store.get_settings());
+        let mut paths = discover_ets2_paths(&store.get_settings());
+        sync_detected_game_version_cache(&store.data_dir, &mut paths, run_orphan_cleanup);
         let mut recovery_warnings = Vec::new();
         if run_orphan_cleanup {
             if let Some(ref docs) = paths.ets2_docs_dir {
@@ -1388,9 +1460,31 @@ impl Engine {
     }
 
     pub fn refresh(&mut self) {
-        self.paths = discover_ets2_paths(&self.store.get_settings());
-        let mut known_titles = collect_known_workshop_titles(&self.paths);
-        let ws_cache = load_cache(&self.store.data_dir);
+        let (data_dir, settings, scan_cache) = self.prepare_background_rescan();
+        let out = Self::run_background_rescan(data_dir, settings, scan_cache);
+        self.apply_background_rescan(out);
+    }
+
+    /// Captures a lightweight snapshot for running a full mod library rescan off the UI thread.
+    pub fn prepare_background_rescan(&self) -> (PathBuf, AppSettings, HashMap<String, CachedMod>) {
+        (
+            self.store.data_dir.clone(),
+            self.store.get_settings(),
+            self.scan_cache.clone(),
+        )
+    }
+
+    /// Executes full path discovery, game-version cache sync, mod scanning, and fingerprint
+    /// cache hydration on a background worker thread without blocking the UI loop.
+    pub fn run_background_rescan(
+        data_dir: PathBuf,
+        settings: AppSettings,
+        mut scan_cache: HashMap<String, CachedMod>,
+    ) -> BackgroundRescanOutput {
+        let mut paths = discover_ets2_paths(&settings);
+        sync_detected_game_version_cache(&data_dir, &mut paths, true);
+        let mut known_titles = collect_known_workshop_titles(&paths);
+        let ws_cache = load_cache(&data_dir);
         for (ws_id, meta) in &ws_cache {
             if let Ok(id_num) = ws_id.parse::<u64>() {
                 let pkg_id = format!("mod_workshop_package.{id_num:016X}");
@@ -1400,22 +1494,33 @@ impl Engine {
             }
         }
         let (mut mods, internal_paths_by_pkg, mut scan_warnings) =
-            scan_all_mods(&self.paths, &known_titles, &mut self.scan_cache);
-        scan_warnings.extend(inspect_pending_apply_warnings(&self.store.data_dir));
-        let verified_identities = hydrate_cached_fingerprints(
-            &self.store.data_dir,
-            &mut mods,
-            &self.scan_cache,
-            &ws_cache,
-        );
-        self.mods_by_id = mods
+            scan_all_mods(&paths, &known_titles, &mut scan_cache);
+        scan_warnings.extend(inspect_pending_apply_warnings(&data_dir));
+        let verified_identities =
+            hydrate_cached_fingerprints(&data_dir, &mut mods, &scan_cache, &ws_cache);
+        BackgroundRescanOutput {
+            paths,
+            mods,
+            internal_paths_by_pkg,
+            scan_cache,
+            verified_identities,
+            scan_warnings,
+        }
+    }
+
+    /// Commits a completed background rescan result into the live engine state in O(N) memory swap.
+    pub fn apply_background_rescan(&mut self, out: BackgroundRescanOutput) {
+        self.paths = out.paths;
+        self.mods_by_id = out
+            .mods
             .iter()
             .map(|m| (m.package_id.clone(), m.clone()))
             .collect();
-        self.mods = mods;
-        self.internal_paths_by_pkg = internal_paths_by_pkg;
-        self.verified_identities = verified_identities;
-        self.scan_warnings = scan_warnings;
+        self.mods = out.mods;
+        self.internal_paths_by_pkg = out.internal_paths_by_pkg;
+        self.scan_cache = out.scan_cache;
+        self.verified_identities = out.verified_identities;
+        self.scan_warnings = out.scan_warnings;
     }
 
     pub fn incompatible_mod_ids(&self) -> HashSet<String> {
@@ -1558,13 +1663,18 @@ impl Engine {
         if !mod_info.has_icon {
             return None;
         }
-        let icon_rel = mod_info.icon_rel_path.as_deref().or_else(|| {
-            self.scan_cache
-                .get(&mod_info.file_path)?
-                .icon_rel_path
-                .as_deref()
-        })?;
-        get_mod_icon_bytes(mod_info, icon_rel)
+        let cached = self.scan_cache.get(&mod_info.file_path);
+        let icon_rel = mod_info
+            .icon_rel_path
+            .as_deref()
+            .or_else(|| cached?.icon_rel_path.as_deref())?;
+        // Revalidate cheap live size before trusting a cached locked-ZIP local-header offset
+        let locked_hint = cached.and_then(|c| {
+            let hint = c.locked_zip_icon_entry.as_ref()?;
+            let live_len = fs::metadata(&mod_info.file_path).ok()?.len();
+            (live_len == c.identity.size_bytes).then_some(hint)
+        });
+        get_mod_icon_bytes_with_hint(mod_info, icon_rel, locked_hint)
     }
 
     #[cfg(test)]
@@ -2853,6 +2963,15 @@ impl Engine {
             "mods" => self.paths.local_mod_dir.clone(),
             "docs" => self.paths.ets2_docs_dir.clone(),
             "backups" => Some(self.store.backups_dir.clone()),
+            "logs" => {
+                let logs = crate::diagnostics::app_logs_dir(&self.store.data_dir);
+                if let Ok(m) = fs::symlink_metadata(&logs) {
+                    if is_symlink_or_reparse_point(&m) || !m.is_dir() {
+                        return Err("App logs path is a symlink or non-directory.".into());
+                    }
+                }
+                Some(logs)
+            }
             "trash" => {
                 let local = self
                     .paths
@@ -2903,6 +3022,53 @@ impl Engine {
 
     pub fn analyze_crash_log(&self) -> CrashLogReport {
         analyze_crash_log(self.paths.ets2_docs_dir.as_deref(), &self.mods_by_id)
+    }
+
+    pub fn clear_crash_logs(
+        &mut self,
+        mode: ClearCrashLogMode,
+    ) -> Result<ClearCrashLogResult, String> {
+        self.clear_crash_logs_checked(mode, is_ets2_running(self.paths.active_game))
+    }
+
+    pub(crate) fn clear_crash_logs_checked(
+        &mut self,
+        mode: ClearCrashLogMode,
+        game_running: bool,
+    ) -> Result<ClearCrashLogResult, String> {
+        if game_running {
+            return Err(format!(
+                "Cannot clear log files while {} is running. Close the game first.",
+                self.paths.active_game.short_name()
+            ));
+        }
+        let docs = self
+            .paths
+            .ets2_docs_dir
+            .clone()
+            .ok_or_else(|| "Game documents directory is not configured.".to_string())?;
+        // Ensure the currently detected version is cached before removing game.log.txt so
+        // compatibility checks retain the active game version until the next game launch.
+        sync_detected_game_version_cache(&self.store.data_dir, &mut self.paths, true);
+        let res = clear_crash_logs(&docs, mode)?;
+        // Re-sync detected game version without forcing a slow synchronous full-library mod rescan
+        // on the UI thread (the UI layer calls sync_ui_from_engine to refresh crash logs & invalidate rescans).
+        sync_detected_game_version_cache(&self.store.data_dir, &mut self.paths, false);
+        if !res.errors.is_empty() {
+            let mut cleared = Vec::new();
+            if res.removed_crash {
+                cleared.push("game.crash.txt");
+            }
+            if res.removed_log {
+                cleared.push("game.log.txt");
+            }
+            let detail = res.errors.join("; ");
+            if cleared.is_empty() {
+                return Err(detail);
+            }
+            return Err(format!("Cleared {}, but: {detail}", cleared.join(" and ")));
+        }
+        Ok(res)
     }
 
     pub fn reveal_path(&self, file_path: &str) -> Result<(), String> {
@@ -6525,5 +6691,92 @@ mod tests {
             diff.outdated_enabled[0].compatible_versions,
             vec!["1.50.*".to_string()]
         );
+    }
+
+    #[test]
+    fn clear_crash_logs_blocks_when_running_and_preserves_detected_game_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("ets2_docs");
+        let mod_dir = docs.join("mod");
+        let ws_dir = docs.join("ws");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(
+            docs.join("game.log.txt"),
+            "00:00:01.000 : Euro Truck Simulator 2 init ver.1.62.4.2s\n00:00:05.000 : <ERROR> boom\n",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("game.crash.txt"),
+            "Crash log created on: Fri Dec 25 2026\nException code: C0000005\n",
+        )
+        .unwrap();
+        // Also place an older steam_profiles backup folder to prove clearing game.log.txt
+        // prefers the cached live log version (1.62.4.2) instead of downgrading to 1.49.0.0s.
+        fs::create_dir_all(docs.join("steam_profiles(1.49.0.0s).bak")).unwrap();
+
+        let store = PackStore::new(Some(tmp.path().join("data")));
+        let settings = AppSettings {
+            active_game: GameId::Ets2,
+            ets2_paths: GamePathOverrides {
+                docs_dir: Some(docs.to_string_lossy().into_owned()),
+                local_mod_dir: Some(mod_dir.to_string_lossy().into_owned()),
+                steam_workshop_dir: Some(ws_dir.to_string_lossy().into_owned()),
+            },
+            ..Default::default()
+        };
+        store.save_settings(settings).unwrap();
+
+        let mut engine = Engine::init_with_store(store, false);
+        assert_eq!(engine.paths.ets2_version.as_deref(), Some("1.62.4.2"));
+        assert_eq!(engine.analyze_crash_log().error_count, 1);
+        assert!(engine.analyze_crash_log().crash_file_exists);
+
+        // Running game MUST block clearing
+        let err = engine
+            .clear_crash_logs_checked(ClearCrashLogMode::AllLogs, true)
+            .unwrap_err();
+        assert!(err.contains("running"));
+        assert!(docs.join("game.log.txt").is_file());
+        assert!(docs.join("game.crash.txt").is_file());
+
+        // Clearing all logs removes both files, resets crash report, AND preserves 1.62.4.2
+        let res = engine
+            .clear_crash_logs_checked(ClearCrashLogMode::AllLogs, false)
+            .unwrap();
+        assert!(res.removed_log);
+        assert!(res.removed_crash);
+        assert!(!docs.join("game.log.txt").exists());
+        assert!(!docs.join("game.crash.txt").exists());
+        let after = engine.analyze_crash_log();
+        assert!(!after.log_exists);
+        assert!(!after.crash_file_exists);
+        assert_eq!(after.error_count, 0);
+        assert_eq!(
+            engine.paths.ets2_version.as_deref(),
+            Some("1.62.4.2"),
+            "clearing game.log.txt must preserve cached detected version even when older .bak folders exist"
+        );
+
+        // Partial failure (crash file valid, game.log.txt is a directory) MUST refresh engine state
+        // and report both the cleared crash file and the failure on game.log.txt.
+        fs::write(
+            docs.join("game.crash.txt"),
+            "Crash log created on: Sat Dec 26 2026\nException code: C0000005\n",
+        )
+        .unwrap();
+        fs::create_dir_all(docs.join("game.log.txt")).unwrap();
+        engine.refresh();
+        assert!(engine.analyze_crash_log().crash_file_exists);
+        let partial_err = engine
+            .clear_crash_logs_checked(ClearCrashLogMode::AllLogs, false)
+            .unwrap_err();
+        assert!(partial_err.contains("Cleared game.crash.txt"));
+        assert!(partial_err.contains("game.log.txt"));
+        assert!(
+            !engine.analyze_crash_log().crash_file_exists,
+            "engine state must reflect partial deletion after error"
+        );
+        assert_eq!(engine.paths.ets2_version.as_deref(), Some("1.62.4.2"));
     }
 }

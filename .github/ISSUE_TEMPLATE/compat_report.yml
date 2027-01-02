@@ -1,0 +1,32 @@
+name: Mod Compatibility / Archive Parsing Report
+description: Report a mod whose version badge, manifest, or archive was misread
+labels: ["compatibility"]
+body:
+  - type: input
+    id: mod_source
+    attributes:
+      label: Mod Name & Source (Steam Workshop ID or Website)
+      placeholder: "e.g., Sound Fixes Pack (Workshop #648591060) or local .scs"
+    validations:
+      required: true
+  - type: input
+    id: game_version
+    attributes:
+      label: Detected Game Version
+      placeholder: "e.g., ETS2 1.62.4.2"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Expected vs Actual Badge / Behavior
+      placeholder: |
+        Expected: Compatible / Outdated
+        Actual: Any Ver / Ver ?
+    validations:
+      required: true
+  - type: textarea
+    id: manifests
+    attributes:
+      label: versions.sii / manifest.sii snippet (if available)
+      render: text

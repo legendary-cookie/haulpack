@@ -27,6 +27,18 @@ pub struct ParsedManifestSii {
 pub struct VersionPackageEntry {
     pub package_name: String,
     pub compatible_versions: Vec<String>,
+    pub informational: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkshopVersionSelection<'a> {
+    pub entry: &'a VersionPackageEntry,
+    /// Authoritative `compatible_versions` derived from `versions.sii`:
+    /// - `Some(versions)` when a version-restricted playable entry matched, OR when no playable
+    ///   entry matched (so the mod is Outdated/Unknown and displays all playable declared versions).
+    /// - `None` when a non-informational universal entry (empty `compatible_versions`) was selected,
+    ///   allowing `manifest.sii` to govern if it declares restrictions or remain Universal.
+    pub versions_sii_compat: Option<Vec<String>>,
 }
 
 pub(crate) fn unquote(val: &str) -> String {
@@ -793,37 +805,45 @@ pub fn rewrite_profile_active_mods(
     Ok(rewritten)
 }
 
+fn parse_sii_array_key(key_part: &str) -> Option<&str> {
+    let (base, bracket_rest) = key_part.split_once('[')?;
+    let inside = bracket_rest.trim().strip_suffix(']')?.trim();
+    if inside.is_empty() || inside.bytes().all(|b| b.is_ascii_digit()) {
+        Some(base.trim())
+    } else {
+        None
+    }
+}
+
 pub fn parse_manifest_sii(text: &str) -> ParsedManifestSii {
     let mut result = ParsedManifestSii::default();
+    let text = text.trim_start_matches('\u{feff}');
     for raw_line in text.lines() {
         let line = strip_line_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
-        if let Some((k, v)) = line.split_once("[]") {
-            if let Some((_, rhs)) = v.split_once(':') {
-                let val = unquote(rhs);
+        if let Some((k, v)) = line.split_once(':') {
+            let val = unquote(v);
+            if let Some(arr_key) = parse_sii_array_key(k) {
                 if val.is_empty() {
                     continue;
                 }
-                match k.trim() {
+                match arr_key {
                     "category" => result.categories.push(val),
                     "compatible_versions" => result.compatible_versions.push(val),
                     "dlc_dependencies" => result.dlc_dependencies.push(val),
                     _ => {}
                 }
+                continue;
             }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let val = unquote(v);
             match k.trim() {
                 "display_name" => result.display_name = Some(val),
                 "package_version" => result.package_version = Some(val),
                 "author" => result.author = Some(val),
                 "icon" => result.icon = Some(val),
                 "description_file" => result.description_file = Some(val),
-                "mp_mod_optional" => result.mp_optional = Some(val == "true"),
+                "mp_mod_optional" => result.mp_optional = Some(val.eq_ignore_ascii_case("true")),
                 _ => {}
             }
         }
@@ -834,6 +854,7 @@ pub fn parse_manifest_sii(text: &str) -> ParsedManifestSii {
 pub fn parse_versions_sii(text: &str) -> Vec<VersionPackageEntry> {
     let mut entries = Vec::new();
     let mut current: Option<VersionPackageEntry> = None;
+    let text = text.trim_start_matches('\u{feff}');
 
     for raw_line in text.lines() {
         let line = strip_line_comment(raw_line).trim();
@@ -847,6 +868,7 @@ pub fn parse_versions_sii(text: &str) -> Vec<VersionPackageEntry> {
                 let mut entry = VersionPackageEntry {
                     package_name: String::new(),
                     compatible_versions: Vec::new(),
+                    informational: false,
                 };
                 if let Some((_, after_brace)) = sub.split_once('{') {
                     let trimmed_after = after_brace.trim_end();
@@ -901,14 +923,30 @@ fn parse_version_inline_tokens(inner: &str, entry: &mut VersionPackageEntry) {
                 continue;
             }
         }
-        if let Some(after) = rest.strip_prefix("compatible_versions[]") {
+        if let Some(after) = rest.strip_prefix("informational") {
             if let Some(rhs) = after.trim_start().strip_prefix(':') {
                 let (val, rem) = take_sii_value(rhs);
-                if !val.is_empty() {
-                    entry.compatible_versions.push(val);
-                }
+                entry.informational = val.eq_ignore_ascii_case("true");
                 rest = rem;
                 continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("compatible_versions") {
+            let trimmed_after = after.trim_start();
+            if let Some(after_open) = trimmed_after.strip_prefix('[') {
+                if let Some((idx_part, after_close)) = after_open.split_once(']') {
+                    let idx_trim = idx_part.trim();
+                    if idx_trim.is_empty() || idx_trim.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Some(rhs) = after_close.trim_start().strip_prefix(':') {
+                            let (val, rem) = take_sii_value(rhs);
+                            if !val.is_empty() {
+                                entry.compatible_versions.push(val);
+                            }
+                            rest = rem;
+                            continue;
+                        }
+                    }
+                }
             }
         }
         if let Some(idx) = rest.find(char::is_whitespace) {
@@ -968,57 +1006,188 @@ fn version_segments(s: &str) -> Vec<&str> {
         .collect()
 }
 
+fn is_wildcard_version_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed == "*"
+        || trimmed.eq_ignore_ascii_case("x")
+        || (trimmed
+            .bytes()
+            .all(|b| matches!(b, b'*' | b'x' | b'X' | b's' | b'S'))
+            && trimmed.bytes().any(|b| matches!(b, b'*' | b'x' | b'X')))
+}
+
+fn segment_prefix_wildcard(raw_seg: &str) -> Option<&str> {
+    let trimmed = raw_seg.trim();
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 || digits_len >= trimmed.len() {
+        return None;
+    }
+    let tail = &trimmed[digits_len..];
+    if is_wildcard_version_segment(tail) {
+        Some(&trimmed[..digits_len])
+    } else {
+        None
+    }
+}
+
 /// Boundary-aware SCS `compatible_versions` matcher.
-/// Supports `"*"`, `"1.*"`, `"1.58.*"`, `"1.58"`, and `"1.58.1"` without false
-/// prefix collisions (e.g. `"1.50.*"` never matches `"1.5"`, and `"1.58"` never
-/// matches `"1.580"`).
+/// Supports `"*"`, `"1.*"`, `"1.58.*"`, `"1.58.x"`, `"1.58.X*"`, `"1.6*"`, `"1.58"`, and `"1.58.1"`
+/// without false prefix collisions (e.g. `"1.50.*"` never matches `"1.5"`, `"1.58"` never matches
+/// `"1.580"`, and `"*.62"` never matches `"1.58"`).
 pub fn version_pattern_matches(pattern: &str, game_ver: &str) -> bool {
     let pat = pattern.trim().trim_start_matches(['v', 'V']);
     let ver = game_ver.trim().trim_start_matches(['v', 'V']);
     if pat.is_empty() || ver.is_empty() {
         return false;
     }
-    if pat == "*" {
+    let raw_pat_segs: Vec<&str> = pat.split('.').map(str::trim).collect();
+    if !raw_pat_segs.is_empty()
+        && raw_pat_segs
+            .iter()
+            .all(|seg| is_wildcard_version_segment(seg))
+    {
         return true;
     }
-    let pat_segs = version_segments(pat);
     let ver_segs = version_segments(ver);
-    if pat_segs.is_empty() || ver_segs.is_empty() {
+    if raw_pat_segs.is_empty() || ver_segs.is_empty() {
         return false;
     }
 
-    for (idx, p_seg) in pat_segs.iter().enumerate() {
-        if *p_seg == "*" || p_seg.eq_ignore_ascii_case("x") {
-            return true;
+    for (idx, raw_p_seg) in raw_pat_segs.iter().enumerate() {
+        if is_wildcard_version_segment(raw_p_seg) {
+            // Only treat a wildcard segment as a trailing wildcard when no subsequent concrete
+            // segment contradicts it (so `"*.62"` does not blindly match `"1.58"`).
+            if raw_pat_segs[idx + 1..]
+                .iter()
+                .all(|s| is_wildcard_version_segment(s))
+            {
+                return true;
+            }
+            if ver_segs.get(idx).is_none() {
+                return false;
+            }
+            continue;
         }
+        if let Some(prefix) = segment_prefix_wildcard(raw_p_seg) {
+            if !ver_segs.get(idx).is_some_and(|v| v.starts_with(prefix)) {
+                return false;
+            }
+            if raw_pat_segs[idx + 1..]
+                .iter()
+                .all(|s| is_wildcard_version_segment(s))
+            {
+                return true;
+            }
+            continue;
+        }
+        let digits_len = raw_p_seg.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let p_seg = if digits_len > 0 && digits_len < raw_p_seg.len() {
+            &raw_p_seg[..digits_len]
+        } else {
+            *raw_p_seg
+        };
         match ver_segs.get(idx) {
-            Some(v_seg) if v_seg == p_seg => continue,
+            Some(v_seg) if *v_seg == p_seg => continue,
             _ => return false,
         }
     }
     true
 }
 
+fn collect_playable_declared_versions(entries: &[VersionPackageEntry]) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in entries {
+        if e.informational {
+            continue;
+        }
+        for v in &e.compatible_versions {
+            if !out.contains(v) {
+                out.push(v.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Resolves the active Steam Workshop package and authoritative `versions.sii` compatibility
+/// matching official SCS Workshop Uploader / ETS2 / ATS engine semantics (order-independent):
+/// 1. Explicit `compatible_versions[]` matches on playable (`!informational`) entries ALWAYS take
+///    precedence over the universal entry, regardless of block order in `versions.sii` (official
+///    Workshop mods commonly declare `.universal`/`.latest` first followed by older version blocks).
+/// 2. Otherwise fall back to the playable universal (`!informational` + empty `compatible_versions`)
+///    entry, deferring to its inner `manifest.sii`.
+/// 3. Otherwise (no playable entry matches `target_ets2_version`), report the union of all playable
+///    entries' `compatible_versions[]` (or an explicit `"no playable version"` sentinel when every
+///    entry is `informational: true`) so the mod is accurately flagged `Outdated` / `GameVersionUnknown`
+///    instead of false `Universal`, while selecting the `informational: true` entry for display metadata.
+pub fn select_workshop_version<'a>(
+    entries: &'a [VersionPackageEntry],
+    target_ets2_version: Option<&str>,
+) -> Option<WorkshopVersionSelection<'a>> {
+    if entries.is_empty() {
+        return None;
+    }
+    let target_ver = target_ets2_version.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(ver) = target_ver {
+        if let Some(exact) = entries.iter().find(|e| {
+            !e.informational
+                && e.compatible_versions
+                    .iter()
+                    .any(|p| version_pattern_matches(p, ver))
+        }) {
+            return Some(WorkshopVersionSelection {
+                entry: exact,
+                versions_sii_compat: Some(exact.compatible_versions.clone()),
+            });
+        }
+    }
+    if let Some(universal) = entries
+        .iter()
+        .find(|e| !e.informational && e.compatible_versions.is_empty())
+    {
+        return Some(WorkshopVersionSelection {
+            entry: universal,
+            versions_sii_compat: None,
+        });
+    }
+
+    let declared = collect_playable_declared_versions(entries);
+    let display_entry = if target_ver.is_some() {
+        entries
+            .iter()
+            .find(|e| e.informational)
+            .or_else(|| entries.iter().find(|e| !e.informational))
+            .or_else(|| entries.first())?
+    } else {
+        entries
+            .iter()
+            .find(|e| !e.informational)
+            .or_else(|| entries.first())?
+    };
+
+    let compat = if !declared.is_empty() {
+        Some(declared)
+    } else if entries.iter().all(|e| e.informational) {
+        Some(vec!["no playable package (informational only)".to_string()])
+    } else {
+        None
+    };
+
+    Some(WorkshopVersionSelection {
+        entry: display_entry,
+        versions_sii_compat: compat,
+    })
+}
+
+#[cfg(test)]
 pub fn select_workshop_version_entry<'a>(
     entries: &'a [VersionPackageEntry],
     target_ets2_version: Option<&str>,
 ) -> Option<&'a VersionPackageEntry> {
-    if entries.is_empty() {
-        return None;
-    }
-    if let Some(ver) = target_ets2_version {
-        if let Some(exact) = entries.iter().find(|e| {
-            e.compatible_versions
-                .iter()
-                .any(|p| version_pattern_matches(p, ver))
-        }) {
-            return Some(exact);
-        }
-    }
-    entries
-        .iter()
-        .find(|e| e.compatible_versions.is_empty())
-        .or_else(|| entries.first())
+    select_workshop_version(entries, target_ets2_version).map(|s| s.entry)
 }
 
 #[cfg(test)]
@@ -1335,5 +1504,107 @@ mod tests {
         )
         .unwrap();
         assert!(rw_multi.contains("active_mods[0]: \"m1|M1\""));
+    }
+
+    #[test]
+    fn parses_indexed_manifest_arrays_wildcards_and_informational_versions_sii() {
+        // Indexed SII array syntax + BOM in manifest.sii
+        let mf = "\u{feff}SiiNunit\n{\nmod_package : .p {\n display_name: \"Indexed Mod\"\n compatible_versions: 2\n compatible_versions[0]: \"1.61.*\"\n compatible_versions[1]: \"1.62.X*\"\n category[0]: \"truck\"\n dlc_dependencies[0]: \"dlc_east\"\n}\n}\n";
+        let parsed = parse_manifest_sii(mf);
+        assert_eq!(parsed.display_name.as_deref(), Some("Indexed Mod"));
+        assert_eq!(parsed.compatible_versions, vec!["1.61.*", "1.62.X*"]);
+        assert_eq!(parsed.categories, vec!["truck"]);
+        assert_eq!(parsed.dlc_dependencies, vec!["dlc_east"]);
+
+        // Wildcard patterns like "1.62.X*" and "1.6*" match 1.62.4.2 without false matches
+        assert!(version_pattern_matches("1.62.X*", "1.62.4.2"));
+        assert!(version_pattern_matches("1.62.x*", "1.62.4.2s"));
+        assert!(version_pattern_matches("1.62.*s", "1.62.4.2"));
+        assert!(version_pattern_matches("1.6*", "1.62.4.2"));
+        assert!(!version_pattern_matches("1.6*.9", "1.62.1"));
+        assert!(version_pattern_matches("1.6*.4", "1.62.4.2"));
+        assert!(!version_pattern_matches("1.6*", "1.58.1.0"));
+        assert!(!version_pattern_matches("*.62", "1.58.1.0"));
+        assert!(version_pattern_matches("*.62", "1.62.4.2"));
+        assert!(!version_pattern_matches("1.37.X*", "1.62.4.2"));
+        assert!(!version_pattern_matches("1.50.*", "1.5"));
+        assert!(!version_pattern_matches("1.58", "1.580"));
+
+        // Real SCS versions.sii with `informational: true` placeholder (like Realistic Rain / Sound Fixes)
+        let versions_txt = "\u{feff}SiiNunit\n{\npackage_version_info : .universal {\n package_name: \"universal\"\n informational: true\n}\npackage_version_info : .160_content {\n package_name: \"160_content\"\n compatible_versions[0]: \"1.60.*\"\n compatible_versions[]: \"1.61.*\"\n compatible_versions[]: \"1.62.*\"\n}\n}\n";
+        let entries = parse_versions_sii(versions_txt);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].informational);
+        assert!(!entries[1].informational);
+        assert_eq!(
+            entries[1].compatible_versions,
+            vec!["1.60.*", "1.61.*", "1.62.*"]
+        );
+
+        // Matching version (1.62.4.2) selects playable 160_content with authoritative compat list
+        let sel_match = select_workshop_version(&entries, Some("1.62.4.2")).unwrap();
+        assert_eq!(sel_match.entry.package_name, "160_content");
+        assert_eq!(
+            sel_match.versions_sii_compat.as_deref(),
+            Some(
+                &[
+                    "1.60.*".to_string(),
+                    "1.61.*".to_string(),
+                    "1.62.*".to_string()
+                ][..]
+            )
+        );
+
+        // Newer unsupported game version (1.63.0.0) MUST NOT treat `informational: true` as universal!
+        let sel_old = select_workshop_version(&entries, Some("1.63.0.0")).unwrap();
+        assert_eq!(sel_old.entry.package_name, "universal");
+        assert_eq!(
+            sel_old.versions_sii_compat.as_deref(),
+            Some(
+                &[
+                    "1.60.*".to_string(),
+                    "1.61.*".to_string(),
+                    "1.62.*".to_string()
+                ][..]
+            )
+        );
+
+        // Unknown game version (None or whitespace) still preserves playable declared versions (-> Ver ?)
+        let sel_unk = select_workshop_version(&entries, Some("   ")).unwrap();
+        assert_eq!(sel_unk.entry.package_name, "160_content");
+        assert!(sel_unk.versions_sii_compat.is_some());
+
+        // SCS universal-first order: explicit version match still wins over earlier .universal
+        let univ_first = parse_versions_sii(
+            "SiiNunit {\n package_version_info : .universal { package_name: \"latest\" }\n package_version_info : .v150 { package_name: \"pkg150\" compatible_versions[]: \"1.50.*\" }\n}\n",
+        );
+        assert_eq!(
+            select_workshop_version(&univ_first, Some("1.50.3.1"))
+                .unwrap()
+                .entry
+                .package_name,
+            "pkg150"
+        );
+        assert_eq!(
+            select_workshop_version(&univ_first, Some("1.62.4.2"))
+                .unwrap()
+                .entry
+                .package_name,
+            "latest"
+        );
+
+        // All-informational versions.sii MUST NOT resolve as Universal (Any Ver)
+        let info_only = parse_versions_sii(
+            "SiiNunit {\n package_version_info : .info { package_name: \"info\" informational: true }\n}\n",
+        );
+        let sel_info = select_workshop_version(&info_only, Some("1.62.4.2")).unwrap();
+        assert!(sel_info.versions_sii_compat.is_some());
+        assert_eq!(
+            crate::types::evaluate_mod_compatibility(
+                sel_info.versions_sii_compat.as_deref().unwrap(),
+                Some("1.62.4.2")
+            ),
+            crate::types::ModCompatStatus::Outdated
+        );
     }
 }

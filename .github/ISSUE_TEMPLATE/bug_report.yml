@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected behavior in ALL TS Mod Manager
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thanks for reporting an issue! You can copy a home-path-redacted diagnostics report
+        directly from **Settings -> Diagnostics & Support Logs -> Copy Sanitized Report**.
+  - type: input
+    id: version
+    attributes:
+      label: App Version & OS
+      placeholder: "e.g., v1.5.0 on Windows 11 / SteamOS"
+    validations:
+      required: true
+  - type: dropdown
+    id: game
+    attributes:
+      label: Game
+      options:
+        - Euro Truck Simulator 2 (ETS2)
+        - American Truck Simulator (ATS)
+        - Both
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized Diagnostics Report (optional)
+      description: Paste output from Settings -> Copy Sanitized Report (personal home paths are automatically redacted).
+      render: text

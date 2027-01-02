@@ -5,14 +5,15 @@ use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use crate::ets2::engine::{open_external_url, UpdateCheckResult};
 use crate::ets2::game_config::GameConfigValues;
 use crate::types::{
-    evaluate_mod_compatibility, format_compat_tooltip, AppSettings, BackupEntry, CrashLogReport,
-    ModCompatStatus, ModInfo, ModSource, ProfileInfo, SystemStatus,
+    evaluate_mod_compatibility, format_compat_tooltip, AppSettings, BackupEntry,
+    CachedLibraryCompatCounts, ClearCrashLogMode, CrashLogReport, ModCompatStatus, ModInfo,
+    ModSource, ProfileInfo, SystemStatus,
 };
 use crate::ui::icons::{icon_button, Icon};
 use crate::ui::load_order::render_mod_thumb;
 use crate::ui::theme::{
-    card_frame, emerald_button, icon_action_button, kpi_tile, palette, pill_badge, primary_button,
-    quiet_badge, secondary_button, segmented_control, ActionVariant,
+    card_frame, danger_button, emerald_button, icon_action_button, kpi_tile, palette, pill_badge,
+    primary_button, quiet_badge, secondary_button, segmented_control, ActionVariant,
 };
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,7 @@ pub enum CrashLevelTab {
 pub struct CrashLogState {
     pub query: String,
     pub level_filter: CrashLevelTab,
+    pub confirm_clear_logs: bool,
 }
 
 pub enum ViewAction {
@@ -96,8 +98,13 @@ pub enum ViewAction {
     SaveSettings(AppSettings),
     ApplyRecommendedConfig,
     CheckForUpdates,
+    ToggleStartupUpdateCheck(bool),
+    CopyDiagnostics,
+    ExportDiagnostics,
+    OpenAppLogsFolder,
     ToggleTheme(bool),
     RefreshCrashLog,
+    ClearCrashLogs(ClearCrashLogMode),
     DisableSuspectMod(String),
     Notify(String, bool),
 }
@@ -110,7 +117,8 @@ pub fn render_library_view(
     textures: &HashMap<String, Option<egui::TextureHandle>>,
     has_active_pack: bool,
     active_pack_ids: &HashSet<String>,
-    incompatible_ids: &HashSet<String>,
+    compat_counts: &CachedLibraryCompatCounts,
+    rescanning: bool,
     downloads_count: usize,
     game_short_name: &str,
     game_version: Option<&str>,
@@ -118,29 +126,56 @@ pub fn render_library_view(
     let p = palette(ui.ctx());
     let mut action = None;
 
+    let total_compat = compat_counts.all.compatible;
+    let total_outdated = compat_counts.all.outdated;
+    let total_universal = compat_counts.all.universal;
+    let total_unknown = compat_counts.all.unknown;
+
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(p.display("Mod Library", 24.0, p.text_primary));
             let compat_summary = match game_version {
-                Some(gv) if !incompatible_ids.is_empty() => format!(
-                    "{} installed mods · {} outdated for {game_short_name} {gv}",
+                Some(gv) if total_outdated > 0 => format!(
+                    "{} installed mods · {} outdated · {} version-verified · {} any-version ({game_short_name} {gv})",
                     mods.len(),
-                    incompatible_ids.len()
+                    total_outdated,
+                    total_compat,
+                    total_universal
                 ),
                 Some(gv) => format!(
-                    "{} installed mods · all declared manifests compatible with {game_short_name} {gv}",
-                    mods.len()
+                    "{} installed mods · {} version-verified · {} any-version · 0 outdated ({game_short_name} {gv})",
+                    mods.len(),
+                    total_compat,
+                    total_universal
+                ),
+                None if total_unknown > 0 => format!(
+                    "{} installed mods · {} need {game_short_name} version · {} any-version · launch {game_short_name} once to detect",
+                    mods.len(),
+                    total_unknown,
+                    total_universal
                 ),
                 None => format!(
-                    "{} installed mods · launch {game_short_name} once to detect game version compatibility",
-                    mods.len()
+                    "{} installed mods · {} any-version · launch {game_short_name} once to detect game version",
+                    mods.len(),
+                    total_universal
                 ),
             };
             ui.label(RichText::new(compat_summary).size(12.0).color(p.text_muted));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_action_button(ui, Icon::Refresh, "Rescan", ActionVariant::Primary, true)
-                .clicked()
+            let rescan_label = if rescanning {
+                "Rescanning..."
+            } else {
+                "Rescan"
+            };
+            if icon_action_button(
+                ui,
+                Icon::Refresh,
+                rescan_label,
+                ActionVariant::Primary,
+                !rescanning,
+            )
+            .clicked()
             {
                 action = Some(ViewAction::RescanMods);
             }
@@ -293,15 +328,44 @@ pub fn render_library_view(
             ],
             false,
         );
+        let tab_counts = match state.source_filter {
+            SourceFilterTab::All => compat_counts.all,
+            SourceFilterTab::Workshop => compat_counts.workshop,
+            SourceFilterTab::Local => compat_counts.local,
+        };
+        let tab_compat = tab_counts.compatible;
+        let tab_outdated = tab_counts.outdated;
+        let tab_universal = tab_counts.universal;
+        let tab_unknown = tab_counts.unknown;
+        let lbl_compat = if tab_compat > 0 {
+            format!("Compatible ({tab_compat})")
+        } else {
+            "Compatible".to_string()
+        };
+        let lbl_outdated = if tab_outdated > 0 {
+            format!("Outdated ({tab_outdated})")
+        } else {
+            "Outdated".to_string()
+        };
+        let lbl_universal = if tab_universal > 0 {
+            format!("Any Ver ({tab_universal})")
+        } else {
+            "Any Ver".to_string()
+        };
+        let lbl_unknown = if tab_unknown > 0 {
+            format!("Ver ? ({tab_unknown})")
+        } else {
+            "Ver ?".to_string()
+        };
         segmented_control(
             ui,
             &mut state.compat_filter,
             &[
                 (CompatFilterTab::All, "Any Status"),
-                (CompatFilterTab::Compatible, "Compatible"),
-                (CompatFilterTab::Outdated, "Outdated"),
-                (CompatFilterTab::Universal, "Any Ver"),
-                (CompatFilterTab::Unknown, "Ver ?"),
+                (CompatFilterTab::Compatible, lbl_compat.as_str()),
+                (CompatFilterTab::Outdated, lbl_outdated.as_str()),
+                (CompatFilterTab::Universal, lbl_universal.as_str()),
+                (CompatFilterTab::Unknown, lbl_unknown.as_str()),
             ],
             false,
         );
@@ -799,6 +863,8 @@ pub fn render_settings_view(
     current_settings: &AppSettings,
     status: &SystemStatus,
     game_cfg: &GameConfigValues,
+    data_dir: &std::path::Path,
+    has_recorded_panic: bool,
 ) -> Option<ViewAction> {
     let p = palette(ui.ctx());
     if !draft.loaded {
@@ -858,13 +924,16 @@ pub fn render_settings_view(
     ui.label(p.display("Settings", 24.0, p.text_primary));
     ui.label(
         RichText::new(format!(
-            "Configure theme appearance and optional directory overrides for {game_short} and Steam."
+            "Configure theme appearance, directory overrides, updates, and diagnostics for {game_short}."
         ))
         .size(12.0)
         .color(p.text_muted),
     );
     ui.add_space(8.0);
 
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
     // Appearance Card
     card_frame(ui.ctx()).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -1182,7 +1251,83 @@ pub fn render_settings_view(
                 }
             });
         });
+        ui.add_space(6.0);
+        let mut auto_check = current_settings.check_updates_on_startup;
+        if ui
+            .checkbox(
+                &mut auto_check,
+                RichText::new("Check GitHub Releases for updates automatically on startup")
+                    .size(11.5)
+                    .color(p.text_secondary),
+            )
+            .changed()
+        {
+            action = Some(ViewAction::ToggleStartupUpdateCheck(auto_check));
+        }
     });
+
+    ui.add_space(6.0);
+
+    // Diagnostics & Support Card
+    card_frame(ui.ctx()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(p.semibold("Diagnostics & Support Logs", 14.0, p.text_primary));
+            if has_recorded_panic {
+                pill_badge(
+                    ui,
+                    "Previous app panic recorded",
+                    p.accent,
+                    p.accent_dim,
+                    p.accent_border,
+                );
+            }
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "App logs & panic traces: {} (personal paths & Steam IDs are automatically redacted when copied)",
+                    crate::diagnostics::app_logs_dir(data_dir).display()
+                ))
+                .size(11.5)
+                .color(p.text_muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if icon_action_button(
+                ui,
+                Icon::Copy,
+                "Copy Sanitized Report",
+                ActionVariant::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                action = Some(ViewAction::CopyDiagnostics);
+            }
+            if ui
+                .add(secondary_button(ui.ctx(), "Export Diagnostics..."))
+                .clicked()
+            {
+                action = Some(ViewAction::ExportDiagnostics);
+            }
+            if icon_action_button(
+                ui,
+                Icon::Folder,
+                "Open Logs Folder",
+                ActionVariant::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                action = Some(ViewAction::OpenAppLogsFolder);
+            }
+        });
+    });
+    ui.add_space(8.0);
+        });
 
     action
 }
@@ -1192,41 +1337,104 @@ pub fn render_crash_log_view(
     state: &mut CrashLogState,
     report: &CrashLogReport,
     has_active_pack: bool,
+    game_running: bool,
 ) -> Option<ViewAction> {
     let p = palette(ui.ctx());
     let mut action = None;
 
+    let has_any_log = report.log_exists || report.crash_file_exists;
+    if !has_any_log {
+        state.confirm_clear_logs = false;
+    }
+
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(p.display("Crash & Error Analyzer", 24.0, p.text_primary));
-                if report.crash_file_exists {
-                    pill_badge(
-                        ui,
-                        "game.crash.txt present",
-                        p.crimson,
-                        p.crimson_dim,
-                        p.crimson_border,
-                    );
-                }
-            });
-            let summary = if !report.log_exists {
-                "No game.log.txt found yet. Launch the game at least once.".to_string()
-            } else {
-                format!(
-                    "Parsed latest game.log.txt · {} errors, {} warnings, {} suspect mod(s)",
-                    report.error_count,
-                    report.warning_count,
-                    report.suspects.len()
-                )
-            };
-            ui.label(RichText::new(summary).size(12.0).color(p.text_muted));
-        });
+        ui.label(p.display("Crash & Error Analyzer", 24.0, p.text_primary));
+        if report.crash_file_exists {
+            pill_badge(
+                ui,
+                "game.crash.txt present",
+                p.crimson,
+                p.crimson_dim,
+                p.crimson_border,
+            );
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_action_button(ui, Icon::Refresh, "Refresh", ActionVariant::Primary, true)
                 .clicked()
             {
                 action = Some(ViewAction::RefreshCrashLog);
+            }
+            if has_any_log {
+                if state.confirm_clear_logs {
+                    if ui.add(secondary_button(ui.ctx(), "Cancel")).clicked() {
+                        state.confirm_clear_logs = false;
+                    }
+                    if report.crash_file_exists && report.log_exists {
+                        if ui
+                            .add_enabled(
+                                !game_running,
+                                secondary_button(ui.ctx(), "Clear Crash Only"),
+                            )
+                            .on_hover_text("Removes game.crash.txt while keeping game.log.txt")
+                            .clicked()
+                        {
+                            state.confirm_clear_logs = false;
+                            action = Some(ViewAction::ClearCrashLogs(
+                                ClearCrashLogMode::CrashFileOnly,
+                            ));
+                        }
+                        if ui
+                            .add_enabled(
+                                !game_running,
+                                danger_button(ui.ctx(), "Clear All Logs"),
+                            )
+                            .on_hover_text(
+                                "Removes game.crash.txt and game.log.txt (detected game version is preserved)",
+                            )
+                            .clicked()
+                        {
+                            state.confirm_clear_logs = false;
+                            action = Some(ViewAction::ClearCrashLogs(ClearCrashLogMode::AllLogs));
+                        }
+                    } else if report.crash_file_exists {
+                        if ui
+                            .add_enabled(
+                                !game_running,
+                                danger_button(ui.ctx(), "Confirm Clear Crash"),
+                            )
+                            .clicked()
+                        {
+                            state.confirm_clear_logs = false;
+                            action = Some(ViewAction::ClearCrashLogs(
+                                ClearCrashLogMode::CrashFileOnly,
+                            ));
+                        }
+                    } else if ui
+                        .add_enabled(!game_running, danger_button(ui.ctx(), "Confirm Clear Log"))
+                        .clicked()
+                    {
+                        state.confirm_clear_logs = false;
+                        action = Some(ViewAction::ClearCrashLogs(ClearCrashLogMode::AllLogs));
+                    }
+                } else {
+                    let tip = if game_running {
+                        "Close the game before clearing log files."
+                    } else {
+                        "Clear game.crash.txt and/or game.log.txt"
+                    };
+                    if icon_action_button(
+                        ui,
+                        Icon::Trash,
+                        "Clear Logs",
+                        ActionVariant::Secondary,
+                        !game_running,
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                    {
+                        state.confirm_clear_logs = true;
+                    }
+                }
             }
             if report.log_exists
                 && icon_action_button(
@@ -1273,6 +1481,20 @@ pub fn render_crash_log_view(
             }
         });
     });
+    let summary = if !report.log_exists && !report.crash_file_exists {
+        "No game.log.txt or game.crash.txt found. Launch the game to generate fresh logs."
+            .to_string()
+    } else if !report.log_exists {
+        "No game.log.txt found yet, but an older game.crash.txt is present.".to_string()
+    } else {
+        format!(
+            "Parsed latest game.log.txt · {} errors, {} warnings, {} suspect mod(s)",
+            report.error_count,
+            report.warning_count,
+            report.suspects.len()
+        )
+    };
+    ui.label(RichText::new(summary).size(12.0).color(p.text_muted));
 
     ui.add_space(6.0);
 
