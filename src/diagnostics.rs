@@ -344,7 +344,7 @@ pub fn build_diagnostics_report(snap: &DiagnosticsSnapshot<'_>) -> String {
     let clean = |s: &str| redact_home_paths(s, home.as_deref());
     let opt_path = |p: &Option<String>| {
         p.as_deref()
-            .map(&clean)
+            .map(clean)
             .unwrap_or_else(|| "<not detected>".to_string())
     };
     let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
